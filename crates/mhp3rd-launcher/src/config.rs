@@ -12,6 +12,13 @@ pub enum AspectRatio {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowMode {
+    Windowed,
+    Borderless,
+    Fullscreen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FpsTarget {
     Fps30,
     Fps60,
@@ -88,6 +95,7 @@ pub struct LauncherConfig {
     pub msaa_samples: u32,
     pub anisotropic_filtering: u32,
     pub fullscreen: bool,
+    pub window_mode: Option<WindowMode>,
     pub vsync: bool,
     pub fps_target: FpsTarget,
     pub aspect_ratio: AspectRatio,
@@ -110,8 +118,9 @@ impl Default for LauncherConfig {
             msaa_samples: 4,
             anisotropic_filtering: 8,
             fullscreen: false,
+            window_mode: None,
             vsync: true,
-            fps_target: FpsTarget::Fps60,
+            fps_target: FpsTarget::Uncapped,
             aspect_ratio: AspectRatio::Native16x9,
             right_stick_camera: true,
             target_camera_lock: true,
@@ -127,6 +136,15 @@ impl Default for LauncherConfig {
 }
 
 impl LauncherConfig {
+    pub fn window_mode(&self) -> WindowMode {
+        self.window_mode.unwrap_or(if self.fullscreen {
+            WindowMode::Fullscreen
+        } else {
+            WindowMode::Windowed
+        })
+    }
+
+
     pub fn config_path() -> PathBuf {
         PathBuf::from("mhp3rd-unite.toml")
     }

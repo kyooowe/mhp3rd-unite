@@ -1,2 +1,2 @@
 [alias]
-start = "run -p mhp3rd-launcher"
+start = "run --release -p mhp3rd-launcher"

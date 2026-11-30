@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use config::{AspectRatio, FpsTarget, KeyBindings, LauncherConfig};
+use config::{AspectRatio, FpsTarget, KeyBindings, LauncherConfig, WindowMode};
 use eframe::egui;
+use gilrs::{Axis, Button, Gilrs};
 use mods::ModEntry;
 use psp_elf::PspElf;
 use psp_hle::cpu::CpuState;
@@ -40,6 +41,12 @@ struct RuntimeSession {
     cpu: CpuState,
     mem: PspMemory,
     fb_tex: Option<egui::TextureHandle>,
+    fb_pixels: Vec<egui::Color32>,
+    gilrs: Option<Gilrs>,
+    last_frame_at: Instant,
+    execution_pending: bool,
+    window_mode_applied: Option<WindowMode>,
+    window_aspect_applied: Option<AspectRatio>,
 }
 
 struct LauncherApp {
@@ -369,7 +376,13 @@ impl LauncherApp {
                     Ok(elf) => {
                         let mut mem = PspMemory::new();
                         let mut cpu = CpuState::new();
+                        cpu.logging_enabled = false;
                         cpu.load_elf(&elf, &mut mem);
+                        if let Some(ref iso_path) = self.config.iso_path {
+                            if let Ok(iso) = IsoReader::open(iso_path) {
+                                cpu.iso = Some(iso);
+                            }
+                        }
                         let msg = format!(
                             "Booted built-in runtime @ PC=0x{:08X} ({} import libraries, {} NID stubs)",
                             cpu.pc,
@@ -382,6 +395,12 @@ impl LauncherApp {
                             cpu,
                             mem,
                             fb_tex: None,
+                            fb_pixels: vec![egui::Color32::from_rgb(10, 12, 16); 480 * 272],
+                            gilrs: Gilrs::new().ok(),
+                            last_frame_at: Instant::now(),
+                            execution_pending: false,
+                            window_mode_applied: None,
+                            window_aspect_applied: None,
                         });
                         self.game_running_since = Some(Instant::now());
                     }
@@ -510,57 +529,113 @@ impl LauncherApp {
             return;
         };
 
-        if rt.cpu.running {
-            psp_hle::interp::run_frame(&mut rt.cpu, &mut rt.mem, 25_000);
-            for line in rt.cpu.hle_logs.drain(..) {
-                self.dev_logs.push(line);
+        let frame_interval = match self.config.fps_target {
+            config::FpsTarget::Fps30 => Some(Duration::from_micros(33_333)),
+            config::FpsTarget::Fps60 => Some(Duration::from_micros(16_667)),
+            config::FpsTarget::Fps120 => Some(Duration::from_micros(8_333)),
+            config::FpsTarget::Uncapped => None,
+        };
+        let is_loading_boot = rt.cpu.ge.prim_count < 100;
+        let frame_due = is_loading_boot || rt.execution_pending
+            || frame_interval
+                .map(|iv| rt.last_frame_at.elapsed() >= iv)
+                .unwrap_or(true);
+        if rt.cpu.running && frame_due {
+            if !rt.execution_pending {
+                if let Some(iv) = frame_interval {
+                    let now = Instant::now();
+                    if now.duration_since(rt.last_frame_at) > Duration::from_millis(50) {
+                        rt.last_frame_at = now;
+                    } else {
+                        rt.last_frame_at += iv;
+                    }
+                }
             }
+            let budget = if is_loading_boot { 1_500_000 } else { 300_000 };
+            psp_hle::interp::run_frame(&mut rt.cpu, &mut rt.mem, budget);
+            rt.execution_pending = rt.cpu.running && !rt.cpu.vblank_wait;
+            rt.cpu.hle_logs.clear();
         }
 
         let mut close_requested = false;
+        let parent_center = ctx.input(|i| i.viewport().outer_rect.map(|r| r.center()));
         let vp_id = egui::ViewportId::from_hash_of("mhp3rd_game_viewport");
+        let (initial_width, initial_height) = match self.config.aspect_ratio {
+            AspectRatio::Native16x9 => (960.0, 540.0),
+            AspectRatio::Ultrawide21x9 => (1260.0, 540.0),
+            AspectRatio::Stretch => (960.0, 544.0),
+        };
         let builder = egui::ViewportBuilder::default()
             .with_title("MHP3rd Unite — Built-in Runtime (480×272)")
-            .with_inner_size([960.0, 568.0])
+            .with_inner_size([initial_width, initial_height])
             .with_resizable(true);
 
         ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
+            let mode = self.config.window_mode();
+            if rt.window_mode_applied != Some(mode) {
+                rt.window_aspect_applied = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(mode == WindowMode::Windowed));
+                match mode {
+                    WindowMode::Windowed => {},
+                    WindowMode::Borderless => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true)),
+                    WindowMode::Fullscreen => ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true)),
+                }
+                rt.window_mode_applied = Some(mode);
+            }
+            let aspect_changed = rt.window_aspect_applied != Some(self.config.aspect_ratio);
+            if mode == WindowMode::Windowed && aspect_changed {
+                let (width, height) = match self.config.aspect_ratio {
+                    AspectRatio::Native16x9 => (960.0, 540.0),
+                    AspectRatio::Ultrawide21x9 => (1260.0, 540.0),
+                    AspectRatio::Stretch => (960.0, 544.0),
+                };
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(width, height)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(width, height)));
+                if let Some(center) = parent_center {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                        center - egui::vec2(width / 2.0, height / 2.0),
+                    ));
+                }
+                rt.window_aspect_applied = Some(self.config.aspect_ratio);
+            }
             if ctx.input(|i| i.viewport().close_requested()) {
                 close_requested = true;
             }
 
-            egui::TopBottomPanel::bottom("rt_bar").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(format!(
-                        "PC: 0x{:08X} | Insns: {} | FB: 0x{:08X} | {}",
-                        rt.cpu.pc,
-                        rt.cpu.insn_count,
-                        rt.cpu.display_fb_addr,
-                        if rt.cpu.running { "Running" } else { "Halted" }
-                    ));
-                });
-            });
+            poll_input_to_cpu(
+                ctx,
+                &self.config,
+                rt.gilrs.as_mut(),
+                &mut rt.cpu,
+            );
 
-            egui::CentralPanel::default().show(ctx, |ui| {
-                // Convert 480x272 RGBA8888 PSP framebuffer from PspMemory into egui texture
-                let mut pixels = vec![egui::Color32::from_rgb(10, 12, 16); 480 * 272];
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                .show(ctx, |ui| {
+                // Convert 480x272 PSP framebuffer from PspMemory into egui texture
                 let stride = rt.cpu.display_buf_width.max(480);
                 let fb = rt.cpu.display_fb_addr;
+                let fmt = rt.cpu.display_pixel_format;
                 for y in 0..272u32 {
                     for x in 0..480u32 {
-                        let addr = fb.wrapping_add((y * stride + x) * 4);
-                        let word = rt.mem.read_u32(addr);
-                        if word != 0 {
+                        let word = psp_hle::ge::decode_fb_pixel(&rt.mem, fb, stride, fmt, x, y);
+                        let c = if (word & 0x00FF_FFFF) != 0 {
                             let r = (word & 0xFF) as u8;
                             let g = ((word >> 8) & 0xFF) as u8;
                             let b = ((word >> 16) & 0xFF) as u8;
-                            pixels[(y * 480 + x) as usize] = egui::Color32::from_rgb(r, g, b);
-                        }
+                            egui::Color32::from_rgb(r, g, b)
+                        } else {
+                            egui::Color32::from_rgb(10, 12, 16)
+                        };
+                        rt.fb_pixels[(y * 480 + x) as usize] = c;
                     }
                 }
                 let img = egui::ColorImage {
                     size: [480, 272],
-                    pixels,
+                    pixels: rt.fb_pixels.clone(),
                 };
                 let tex = rt.fb_tex.get_or_insert_with(|| {
                     ctx.load_texture("psp_fb", img.clone(), egui::TextureOptions::NEAREST)
@@ -568,13 +643,51 @@ impl LauncherApp {
                 tex.set(img, egui::TextureOptions::NEAREST);
 
                 let avail = ui.available_size();
-                ui.image((tex.id(), avail));
+                let size = match self.config.aspect_ratio {
+                    AspectRatio::Stretch => avail,
+                    aspect => {
+                        let ratio = match aspect {
+                            AspectRatio::Native16x9 => 16.0 / 9.0,
+                            AspectRatio::Ultrawide21x9 => 21.0 / 9.0,
+                            AspectRatio::Stretch => unreachable!(),
+                        };
+                        let width = avail.x.min(avail.y * ratio);
+                        egui::vec2(width, width / ratio)
+                    }
+                };
+                let rect = egui::Rect::from_center_size(ui.max_rect().center(), size);
+                ui.painter().image(
+                    tex.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
             });
 
             if rt.cpu.running {
-                ctx.request_repaint();
+                if rt.execution_pending {
+                    ctx.request_repaint();
+                } else {
+                    match frame_interval {
+                        Some(iv) => ctx.request_repaint_after(
+                            iv.saturating_sub(rt.last_frame_at.elapsed()),
+                        ),
+                        None => ctx.request_repaint(),
+                    }
+                }
             }
         });
+
+        if rt.cpu.running {
+            if rt.execution_pending {
+                ctx.request_repaint();
+            } else {
+                match frame_interval {
+                    Some(iv) => ctx.request_repaint_after(iv.saturating_sub(rt.last_frame_at.elapsed())),
+                    None => ctx.request_repaint(),
+                }
+            }
+        }
 
         if close_requested {
             if let Some(started) = self.game_running_since.take() {
@@ -870,7 +983,8 @@ impl LauncherApp {
                     .spacing([24.0, 10.0])
                     .min_col_width(220.0)
                     .show(ui, |ui| {
-                        ui.label("Internal Resolution");
+                        ui.label("Internal Resolution (unavailable)");
+                        ui.add_enabled_ui(false, |ui| {
                         ui.horizontal(|ui| {
                             changed |= ui
                                 .add(
@@ -890,7 +1004,9 @@ impl LauncherApp {
                         });
                         ui.end_row();
 
-                        ui.label("Anti-Aliasing (MSAA)");
+                        });
+                        ui.label("Anti-Aliasing (MSAA, unavailable)");
+                        ui.add_enabled_ui(false, |ui| {
                         ui.horizontal(|ui| {
                             for s in [1u32, 2, 4, 8] {
                                 let lbl = if s == 1 { "Off".into() } else { format!("{s}x") };
@@ -901,7 +1017,9 @@ impl LauncherApp {
                         });
                         ui.end_row();
 
-                        ui.label("Anisotropic Filtering");
+                        });
+                        ui.label("Anisotropic Filtering (unavailable)");
+                        ui.add_enabled_ui(false, |ui| {
                         ui.horizontal(|ui| {
                             for a in [1u32, 2, 4, 8, 16] {
                                 let lbl = if a == 1 { "Off".into() } else { format!("{a}x") };
@@ -912,6 +1030,7 @@ impl LauncherApp {
                         });
                         ui.end_row();
 
+                        });
                         ui.label("Frame Rate Limit");
                         ui.horizontal(|ui| {
                             changed |= ui
@@ -943,10 +1062,24 @@ impl LauncherApp {
                         });
                         ui.end_row();
 
+                        ui.label("Window Mode");
+                        ui.horizontal(|ui| {
+                            let mut mode = self.config.window_mode();
+                            let mut mode_changed = false;
+                            mode_changed |= ui.selectable_value(&mut mode, WindowMode::Windowed, "Windowed").changed();
+                            mode_changed |= ui.selectable_value(&mut mode, WindowMode::Borderless, "Borderless").changed();
+                            mode_changed |= ui.selectable_value(&mut mode, WindowMode::Fullscreen, "Fullscreen").changed();
+                            if mode_changed {
+                                self.config.window_mode = Some(mode);
+                                self.config.fullscreen = mode == WindowMode::Fullscreen;
+                                changed = true;
+                            }
+                        });
+                        ui.end_row();
+
                         ui.label("Display Options");
                         ui.horizontal(|ui| {
-                            changed |= ui.checkbox(&mut self.config.fullscreen, "Fullscreen").changed();
-                            changed |= ui.checkbox(&mut self.config.vsync, "VSync").changed();
+                            changed |= ui.checkbox(&mut self.config.vsync, "VSync (restart required)").changed();
                         });
                         ui.end_row();
                     });
@@ -1397,6 +1530,7 @@ impl LauncherApp {
                                             let mut mem = PspMemory::new();
                                             mem.load_elf(&elf);
                                             let mut cpu = CpuState::new();
+                        cpu.logging_enabled = false;
                                             cpu.pc = elf.e_entry;
                                             self.log("INFO", format!("Loaded ELF into PspMemory (SP=0x{:08X}, PC=0x{:08X})", cpu.gpr[29], cpu.pc));
                                         }
@@ -1529,6 +1663,98 @@ impl LauncherApp {
     }
 }
 
+fn poll_input_to_cpu(
+    ctx: &egui::Context,
+    config: &LauncherConfig,
+    gilrs: Option<&mut Gilrs>,
+    cpu: &mut CpuState,
+) {
+    // PSP SceCtrlButtons bitmasks
+    const PSP_SELECT: u32 = 0x0000_0001;
+    const PSP_START: u32 = 0x0000_0008;
+    const PSP_UP: u32 = 0x0000_0010;
+    const PSP_RIGHT: u32 = 0x0000_0020;
+    const PSP_DOWN: u32 = 0x0000_0040;
+    const PSP_LEFT: u32 = 0x0000_0080;
+    const PSP_L: u32 = 0x0000_0100;
+    const PSP_R: u32 = 0x0000_0200;
+    const PSP_TRIANGLE: u32 = 0x0000_1000;
+    const PSP_CIRCLE: u32 = 0x0000_2000;
+    const PSP_CROSS: u32 = 0x0000_4000;
+    const PSP_SQUARE: u32 = 0x0000_8000;
+
+    let mut buttons = 0u32;
+    let mut lx = 128i32;
+    let mut ly = 128i32;
+
+    // 1. Keyboard input mapped from config.controls.bindings
+    ctx.input(|i| {
+        let is_down = |action: &str| -> bool {
+            let Some(key_name) = config.controls.bindings.get(action) else {
+                return false;
+            };
+            i.keys_down.iter().any(|k| format!("{k:?}") == *key_name)
+        };
+        if is_down("Cross (Evade / Confirm)") { buttons |= PSP_CROSS; }
+        if is_down("Circle (Gather / Cancel)") { buttons |= PSP_CIRCLE; }
+        if is_down("Square (Use Item / Sheathe)") { buttons |= PSP_SQUARE; }
+        if is_down("Triangle (Attack)") { buttons |= PSP_TRIANGLE; }
+        if is_down("L Trigger (Camera Reset / Target)") { buttons |= PSP_L; }
+        if is_down("R Trigger (Sprint / Guard)") { buttons |= PSP_R; }
+        if is_down("Start (Menu)") { buttons |= PSP_START; }
+        if is_down("Select (Kick / Gesture)") { buttons |= PSP_SELECT; }
+        if is_down("Camera Up (D-Pad Up)") { buttons |= PSP_UP; }
+        if is_down("Camera Down (D-Pad Down)") { buttons |= PSP_DOWN; }
+        if is_down("Camera Left (D-Pad Left)") { buttons |= PSP_LEFT; }
+        if is_down("Camera Right (D-Pad Right)") { buttons |= PSP_RIGHT; }
+        if is_down("Move Left") { lx = 0; }
+        if is_down("Move Right") { lx = 255; }
+        if is_down("Move Up") { ly = 0; }
+        if is_down("Move Down") { ly = 255; }
+    });
+
+    // 2. Gamepad / Controller input via gilrs (Xbox / PlayStation / Switch)
+    if let Some(g) = gilrs {
+        while g.next_event().is_some() {}
+        if let Some((_id, pad)) = g.gamepads().next() {
+            if pad.is_pressed(Button::South) { buttons |= PSP_CROSS; }
+            if pad.is_pressed(Button::East) { buttons |= PSP_CIRCLE; }
+            if pad.is_pressed(Button::West) { buttons |= PSP_SQUARE; }
+            if pad.is_pressed(Button::North) { buttons |= PSP_TRIANGLE; }
+            if pad.is_pressed(Button::LeftTrigger) { buttons |= PSP_L; }
+            if pad.is_pressed(Button::RightTrigger) { buttons |= PSP_R; }
+            if pad.is_pressed(Button::Start) { buttons |= PSP_START; }
+            if pad.is_pressed(Button::Select) { buttons |= PSP_SELECT; }
+            if pad.is_pressed(Button::DPadUp) { buttons |= PSP_UP; }
+            if pad.is_pressed(Button::DPadDown) { buttons |= PSP_DOWN; }
+            if pad.is_pressed(Button::DPadLeft) { buttons |= PSP_LEFT; }
+            if pad.is_pressed(Button::DPadRight) { buttons |= PSP_RIGHT; }
+
+            let sx = pad.value(Axis::LeftStickX);
+            let sy = pad.value(Axis::LeftStickY);
+            if sx.abs() > 0.15 {
+                lx = (128.0 + sx * 127.0).clamp(0.0, 255.0) as i32;
+            }
+            if sy.abs() > 0.15 {
+                ly = (128.0 - sy * 127.0).clamp(0.0, 255.0) as i32;
+            }
+
+            if config.right_stick_camera {
+                let rx = pad.value(Axis::RightStickX);
+                let ry = pad.value(Axis::RightStickY);
+                if rx < -0.35 { buttons |= PSP_LEFT; }
+                if rx > 0.35 { buttons |= PSP_RIGHT; }
+                if ry > 0.35 { buttons |= PSP_UP; }
+                if ry < -0.35 { buttons |= PSP_DOWN; }
+            }
+        }
+    }
+
+    cpu.ctrl_buttons = buttons;
+    cpu.ctrl_lx = lx as u8;
+    cpu.ctrl_ly = ly as u8;
+}
+
 fn settings_card(ui: &mut egui::Ui, width: f32, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::group(ui.style())
         .fill(egui::Color32::from_rgb(24, 27, 34))
@@ -1592,6 +1818,7 @@ fn decode_png_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<e
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
+        vsync: LauncherConfig::load().vsync,
         centered: true,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([890.0, 550.0])

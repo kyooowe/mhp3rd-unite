@@ -3,8 +3,9 @@ resolution_scale = 4
 msaa_samples = 4
 anisotropic_filtering = 8
 fullscreen = false
+window_mode = "Borderless"
 vsync = true
-fps_target = "Fps60"
+fps_target = "Fps120"
 aspect_ratio = "Native16x9"
 right_stick_camera = true
 target_camera_lock = true
@@ -12,7 +13,7 @@ master_volume = 1.0
 bgm_volume = 0.8500000238418579
 sfx_volume = 1.0
 enabled_mods = []
-total_playtime_secs = 225
+total_playtime_secs = 2821
 
 [controls]
 mouse_camera_sensitivity = 1.0

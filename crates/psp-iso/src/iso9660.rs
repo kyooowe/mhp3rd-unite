@@ -227,6 +227,36 @@ impl IsoReader {
         Ok(buf)
     }
 
+    pub fn read_range(&mut self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>, IsoError> {
+        let entry = self
+            .get(path)
+            .cloned()
+            .ok_or_else(|| IsoError::NotFound(path.to_string()))?;
+
+        if entry.is_dir {
+            return Err(IsoError::InvalidFormat(format!(
+                "{path} is a directory, not a file"
+            )));
+        }
+
+        let avail = (entry.size as u64).saturating_sub(offset).min(len as u64) as usize;
+        let mut buf = vec![0u8; avail];
+        if avail > 0 {
+            self.source
+                .read_at(entry.lba as u64 * SECTOR_SIZE + offset, &mut buf)?;
+        }
+        Ok(buf)
+    }
+
+    pub fn read_lba_range(&mut self, lba: u32, offset: u64, len: usize) -> Result<Vec<u8>, IsoError> {
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            self.source
+                .read_at(lba as u64 * SECTOR_SIZE + offset, &mut buf)?;
+        }
+        Ok(buf)
+    }
+
     fn read_directory(&mut self, prefix: &str, lba: u32, size: u32) -> Result<(), IsoError> {
         let mut buf = vec![0u8; size as usize];
         self.source.read_at(lba as u64 * SECTOR_SIZE, &mut buf)?;

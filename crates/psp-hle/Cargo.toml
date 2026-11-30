@@ -5,5 +5,8 @@ edition.workspace = true
 
 [dependencies]
 psp-elf = { path = "../psp-elf" }
+psp-iso = { path = "../psp-iso" }
 allegrex = { path = "../allegrex" }
 thiserror.workspace = true
+
+ab_glyph = "0.2"
