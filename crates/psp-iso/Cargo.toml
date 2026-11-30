@@ -1,0 +1,8 @@
+[package]
+name = "psp-iso"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+flate2 = "1"

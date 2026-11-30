@@ -1,0 +1,1608 @@
+mod config;
+mod mods;
+mod saves;
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use config::{AspectRatio, FpsTarget, KeyBindings, LauncherConfig};
+use eframe::egui;
+use mods::ModEntry;
+use psp_elf::PspElf;
+use psp_hle::cpu::CpuState;
+use psp_hle::memory::PspMemory;
+use psp_hle::nid::nid_name;
+use psp_iso::eboot::EbootFormat;
+use psp_iso::iso9660::{IsoEntry, IsoReader};
+use psp_iso::{inspect_psp_iso, list_iso_entries, PspDiscSummary};
+use saves::SaveSlot;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Home,
+    Graphics,
+    Controls,
+    Mods,
+    Saves,
+    Online,
+    RecompLab,
+}
+
+enum ExtractProgress {
+    Step { current: usize, total: usize, label: String },
+    Done { count: usize, out_dir: PathBuf, decrypt_note: Option<String> },
+    Error(String),
+}
+
+struct RuntimeSession {
+    cpu: CpuState,
+    mem: PspMemory,
+    fb_tex: Option<egui::TextureHandle>,
+}
+
+struct LauncherApp {
+    config: LauncherConfig,
+    tab: Tab,
+    disc: Option<PspDiscSummary>,
+    iso_entries: Vec<IsoEntry>,
+    icon_tex: Option<egui::TextureHandle>,
+    mods_list: Vec<ModEntry>,
+    save_slots: Vec<SaveSlot>,
+    rebinding_action: Option<String>,
+    status_msg: Option<String>,
+    error_msg: Option<String>,
+    lab_filter: String,
+    game_running_since: Option<Instant>,
+    runtime: Option<RuntimeSession>,
+    extract_rx: Option<Receiver<ExtractProgress>>,
+    extract_progress: Option<(f32, String)>,
+    dev_logs: Vec<String>,
+}
+
+impl LauncherApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut style = (*cc.egui_ctx.style()).clone();
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = egui::Color32::from_rgb(18, 20, 24);
+        visuals.window_fill = egui::Color32::from_rgb(24, 27, 34);
+        visuals.extreme_bg_color = egui::Color32::from_rgb(14, 16, 20);
+        visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(26, 29, 36);
+        visuals.widgets.noninteractive.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 49, 60));
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(36, 40, 50);
+        visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 62, 76));
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(48, 54, 68);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(52, 110, 200);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(44, 96, 178);
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+        visuals.window_corner_radius = 10.0.into();
+        visuals.widgets.inactive.corner_radius = 8.0.into();
+        visuals.widgets.hovered.corner_radius = 8.0.into();
+        visuals.widgets.active.corner_radius = 8.0.into();
+        style.visuals = visuals;
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        style.spacing.button_padding = egui::vec2(14.0, 8.0);
+        cc.egui_ctx.set_style(style);
+
+        let config = LauncherConfig::load();
+        let mut app = Self {
+            config,
+            tab: Tab::Home,
+            disc: None,
+            iso_entries: Vec::new(),
+            icon_tex: None,
+            mods_list: mods::scan_mods(),
+            save_slots: saves::scan_saves(),
+            rebinding_action: None,
+            status_msg: None,
+            error_msg: None,
+            lab_filter: String::new(),
+            game_running_since: None,
+            runtime: None,
+            extract_rx: None,
+            extract_progress: None,
+            dev_logs: vec!["[INFO] MHP3rd Unite Launcher initialized".to_string()],
+        };
+
+        if let Some(path) = app.config.iso_path.clone() {
+            if path.exists() {
+                app.log("INFO", format!("Auto-loading saved disc path: {}", path.display()));
+                app.load_iso(&cc.egui_ctx, path);
+            } else {
+                app.log("WARN", format!("Saved disc path not found: {}", path.display()));
+            }
+        }
+        app
+    }
+
+    fn log(&mut self, level: &str, msg: impl AsRef<str>) {
+        self.dev_logs.push(format!("[{level}] {}", msg.as_ref()));
+    }
+
+    fn pick_iso(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PSP Disc Image", &["iso", "ISO", "cso", "CSO"])
+            .set_title("Select Monster Hunter Portable 3rd ISO / CSO")
+            .pick_file()
+        {
+            self.load_iso(ctx, path);
+            self.tab = Tab::Home;
+        }
+    }
+
+    fn load_iso(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.error_msg = None;
+        self.status_msg = None;
+        self.icon_tex = None;
+        self.iso_entries.clear();
+
+        let path_disp = path.display().to_string();
+        self.log("INFO", format!("Opening disc image: {path_disp}"));
+
+        match inspect_psp_iso(&path) {
+            Ok(summary) => {
+                if let Some(ref icon_bytes) = summary.icon0_png {
+                    self.icon_tex = decode_png_texture(ctx, "icon0", icon_bytes);
+                }
+                if let Ok(entries) = list_iso_entries(&path) {
+                    self.iso_entries = entries;
+                }
+
+                let eboot_desc = match summary.eboot.as_ref().map(|e| &e.format) {
+                    Some(EbootFormat::EncryptedPsp) => "~PSP encrypted".to_string(),
+                    Some(EbootFormat::DecryptedElf { e_entry, .. }) => {
+                        format!("Decrypted ELF (entry=0x{e_entry:08X})")
+                    }
+                    _ => "Missing/Unknown".to_string(),
+                };
+                self.log(
+                    "INFO",
+                    format!(
+                        "Parsed {} [{}] (Ver {}, FW {}, EBOOT: {}, PRXs: {}, Files: {})",
+                        summary.title,
+                        summary.disc_id,
+                        summary.disc_version,
+                        summary.system_ver,
+                        eboot_desc,
+                        summary.prx_files.len(),
+                        summary.total_files
+                    ),
+                );
+
+                self.config.iso_path = Some(path);
+                let _ = self.config.save();
+                self.status_msg = Some(format!(
+                    "Loaded {} ({})",
+                    summary.title, summary.disc_id
+                ));
+                self.disc = Some(summary);
+            }
+            Err(err) => {
+                self.disc = None;
+                self.log("ERROR", format!("Failed to load {path_disp}: {err}"));
+                self.error_msg = Some(format!("Failed to load disc image: {err}"));
+            }
+        }
+    }
+
+    fn extract_files(&mut self, include_data_bin: bool) {
+        if self.extract_rx.is_some() {
+            return;
+        }
+        let Some(iso_path) = self.config.iso_path.clone() else {
+            return;
+        };
+        let Some(disc) = self.disc.as_ref() else {
+            return;
+        };
+
+        let out_dir = PathBuf::from("extracted").join(&disc.disc_id);
+        let mut targets = vec![
+            "PSP_GAME/PARAM.SFO".to_string(),
+            "PSP_GAME/SYSDIR/EBOOT.BIN".to_string(),
+        ];
+        if disc.has_boot_bin {
+            targets.push("PSP_GAME/SYSDIR/BOOT.BIN".to_string());
+        }
+        targets.extend(disc.prx_files.clone());
+        if include_data_bin && disc.data_bin_size.is_some() {
+            targets.push("PSP_GAME/USRDIR/DATA.BIN".to_string());
+        }
+
+        let (tx, rx) = mpsc::channel();
+        self.extract_rx = Some(rx);
+        self.extract_progress = Some((0.0, "Starting extraction...".into()));
+        self.error_msg = None;
+        self.log("INFO", format!("Starting background extraction ({} targets)...", targets.len()));
+
+        std::thread::spawn(move || {
+            let mut reader = match IsoReader::open(&iso_path) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(ExtractProgress::Error(format!("Failed to open disc image: {e}")));
+                    return;
+                }
+            };
+
+            let total = targets.len().max(1);
+            let mut count = 0usize;
+            for (idx, rel) in targets.iter().enumerate() {
+                let _ = tx.send(ExtractProgress::Step {
+                    current: idx,
+                    total,
+                    label: format!("Extracting {rel} ({}/{total})", idx + 1),
+                });
+                if let Ok(bytes) = reader.read_file(rel) {
+                    let dest = out_dir.join(rel);
+                    if let Some(parent) = dest.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if fs::write(&dest, bytes).is_ok() {
+                        count += 1;
+                    }
+                }
+            }
+
+            // Built-in pure-Rust ~PSP decryption
+            let eboot_path = out_dir.join("PSP_GAME/SYSDIR/EBOOT.BIN");
+            let mut decrypt_note = None;
+            if eboot_path.exists() {
+                if let Ok(raw) = fs::read(&eboot_path) {
+                    if raw.starts_with(b"~PSP") {
+                        let _ = tx.send(ExtractProgress::Step {
+                            current: total,
+                            total,
+                            label: "Decrypting EBOOT.BIN (~PSP -> ELF)...".into(),
+                        });
+                        let dec_out = out_dir.join("PSP_GAME/SYSDIR/EBOOT_DEC.BIN");
+                        match psp_decrypt::decrypt_psp(&raw) {
+                            Ok(elf) => {
+                                if fs::write(&dec_out, &elf).is_ok() {
+                                    decrypt_note = Some(format!(
+                                        "Decrypted EBOOT.BIN ({} bytes ELF) -> {}",
+                                        elf.len(),
+                                        dec_out.display()
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                decrypt_note = Some(format!("Built-in decryption failed: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = tx.send(ExtractProgress::Done {
+                count,
+                out_dir,
+                decrypt_note,
+            });
+        });
+    }
+
+    fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        // Poll extraction/decryption progress
+        if let Some(rx) = self.extract_rx.take() {
+            let mut keep = true;
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    ExtractProgress::Step { current, total, label } => {
+                        let frac = (current as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                        self.extract_progress = Some((frac, label));
+                    }
+                    ExtractProgress::Done { count, out_dir, decrypt_note } => {
+                        let summary = format!("Extracted {count} file(s) to {}", out_dir.display());
+                        self.log("INFO", &summary);
+                        if let Some(note) = decrypt_note {
+                            self.log("WARN", &note);
+                        }
+                        self.status_msg = Some(summary);
+                        self.extract_progress = None;
+                        keep = false;
+                    }
+                    ExtractProgress::Error(e) => {
+                        self.log("ERROR", &e);
+                        self.error_msg = Some(e);
+                        self.extract_progress = None;
+                        keep = false;
+                    }
+                }
+            }
+            if keep {
+                self.extract_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+    }
+
+    fn boot_builtin_runtime(&mut self) {
+        let Some(disc) = self.disc.as_ref() else {
+            return;
+        };
+        let dec_path = PathBuf::from("extracted")
+            .join(&disc.disc_id)
+            .join("PSP_GAME/SYSDIR/EBOOT_DEC.BIN");
+        let raw_path = PathBuf::from("extracted")
+            .join(&disc.disc_id)
+            .join("PSP_GAME/SYSDIR/EBOOT.BIN");
+
+        let target = if dec_path.exists() {
+            dec_path.clone()
+        } else if raw_path.exists() {
+            raw_path
+        } else {
+            let msg = "Extract System files first before booting the built-in runtime.";
+            self.log("WARN", msg);
+            self.error_msg = Some(msg.into());
+            return;
+        };
+
+        match fs::read(&target) {
+            Ok(bytes) => {
+                let elf_bytes = if bytes.starts_with(b"~PSP") {
+                    self.log("INFO", "Decrypting ~PSP EBOOT.BIN with built-in Kirk decrypter...");
+                    match psp_decrypt::decrypt_psp(&bytes) {
+                        Ok(dec) => {
+                            let _ = fs::write(&dec_path, &dec);
+                            self.log(
+                                "INFO",
+                                format!("Decrypted EBOOT.BIN -> {} ({} bytes)", dec_path.display(), dec.len()),
+                            );
+                            dec
+                        }
+                        Err(e) => {
+                            let msg = format!("Decryption failed: {e}");
+                            self.log("ERROR", &msg);
+                            self.error_msg = Some(msg);
+                            return;
+                        }
+                    }
+                } else {
+                    bytes
+                };
+
+                match PspElf::parse(&elf_bytes) {
+                    Ok(elf) => {
+                        let mut mem = PspMemory::new();
+                        let mut cpu = CpuState::new();
+                        cpu.load_elf(&elf, &mut mem);
+                        let msg = format!(
+                            "Booted built-in runtime @ PC=0x{:08X} ({} import libraries, {} NID stubs)",
+                            cpu.pc,
+                            elf.imports.len(),
+                            cpu.nid_map.len()
+                        );
+                        self.log("INFO", &msg);
+                        self.status_msg = Some(msg);
+                        self.runtime = Some(RuntimeSession {
+                            cpu,
+                            mem,
+                            fb_tex: None,
+                        });
+                        self.game_running_since = Some(Instant::now());
+                    }
+                    Err(e) => {
+                        let msg = format!("Cannot boot {}: {e}", target.display());
+                        self.log("ERROR", &msg);
+                        self.error_msg = Some(msg);
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("Failed to read {}: {e}", target.display());
+                self.log("ERROR", &msg);
+                self.error_msg = Some(msg);
+            }
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if let Some(first) = dropped.into_iter().next() {
+            self.load_iso(ctx, first);
+        }
+    }
+
+    fn handle_key_rebind(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.rebinding_action.clone() else {
+            return;
+        };
+        let pressed: Option<egui::Key> = ctx.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
+                egui::Event::Key {
+                    key, pressed: true, ..
+                } => Some(*key),
+                _ => None,
+            })
+        });
+        if let Some(key) = pressed {
+            self.config
+                .controls
+                .bindings
+                .insert(action, format!("{key:?}"));
+            self.rebinding_action = None;
+            let _ = self.config.save();
+        }
+    }
+}
+
+impl eframe::App for LauncherApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background_tasks(ctx);
+        self.handle_dropped_files(ctx);
+        self.handle_key_rebind(ctx);
+
+        egui::TopBottomPanel::top("top_bar")
+            .exact_height(46.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                ui.label(
+                    egui::RichText::new("MHP3rd Unite")
+                        .size(17.0)
+                        .strong()
+                        .color(egui::Color32::from_rgb(240, 243, 248)),
+                );
+                pill_badge(ui, "v0.1", egui::Color32::from_rgb(44, 50, 64));
+                ui.separator();
+
+                ui.selectable_value(&mut self.tab, Tab::Home, "Home");
+                ui.selectable_value(&mut self.tab, Tab::Graphics, "Graphics");
+                ui.selectable_value(&mut self.tab, Tab::Controls, "Controls");
+                ui.selectable_value(&mut self.tab, Tab::Mods, "Mods");
+                ui.selectable_value(&mut self.tab, Tab::Saves, "Saves");
+                ui.selectable_value(&mut self.tab, Tab::Online, "Online");
+                ui.selectable_value(&mut self.tab, Tab::RecompLab, "Recomp Lab");
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Select ISO/CSO...").clicked() {
+                        self.pick_iso(ctx);
+                    }
+                });
+                });
+            });
+
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(ref err) = self.error_msg {
+                    ui.colored_label(egui::Color32::LIGHT_RED, err);
+                } else if let Some(ref msg) = self.status_msg {
+                    ui.colored_label(egui::Color32::LIGHT_GREEN, msg);
+                } else {
+                    ui.label("Drop an MHP3rd .iso / .cso anywhere or click 'Select ISO/CSO...'");
+                }
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            Tab::Home => self.ui_home(ui, ctx),
+            Tab::Graphics => self.ui_graphics(ui),
+            Tab::Controls => self.ui_controls(ui),
+            Tab::Mods => self.ui_mods(ui),
+            Tab::Saves => self.ui_saves(ui),
+            Tab::Online => self.ui_online(ui),
+            Tab::RecompLab => self.ui_recomp_lab(ui),
+        });
+
+        self.show_game_viewport(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(started) = self.game_running_since.take() {
+            self.config.total_playtime_secs += started.elapsed().as_secs();
+        }
+        let _ = self.config.save();
+    }
+}
+
+impl LauncherApp {
+    fn show_game_viewport(&mut self, ctx: &egui::Context) {
+        let Some(mut rt) = self.runtime.take() else {
+            return;
+        };
+
+        if rt.cpu.running {
+            psp_hle::interp::run_frame(&mut rt.cpu, &mut rt.mem, 25_000);
+            for line in rt.cpu.hle_logs.drain(..) {
+                self.dev_logs.push(line);
+            }
+        }
+
+        let mut close_requested = false;
+        let vp_id = egui::ViewportId::from_hash_of("mhp3rd_game_viewport");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("MHP3rd Unite — Built-in Runtime (480×272)")
+            .with_inner_size([960.0, 568.0])
+            .with_resizable(true);
+
+        ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                close_requested = true;
+            }
+
+            egui::TopBottomPanel::bottom("rt_bar").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "PC: 0x{:08X} | Insns: {} | FB: 0x{:08X} | {}",
+                        rt.cpu.pc,
+                        rt.cpu.insn_count,
+                        rt.cpu.display_fb_addr,
+                        if rt.cpu.running { "Running" } else { "Halted" }
+                    ));
+                });
+            });
+
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // Convert 480x272 RGBA8888 PSP framebuffer from PspMemory into egui texture
+                let mut pixels = vec![egui::Color32::from_rgb(10, 12, 16); 480 * 272];
+                let stride = rt.cpu.display_buf_width.max(480);
+                let fb = rt.cpu.display_fb_addr;
+                for y in 0..272u32 {
+                    for x in 0..480u32 {
+                        let addr = fb.wrapping_add((y * stride + x) * 4);
+                        let word = rt.mem.read_u32(addr);
+                        if word != 0 {
+                            let r = (word & 0xFF) as u8;
+                            let g = ((word >> 8) & 0xFF) as u8;
+                            let b = ((word >> 16) & 0xFF) as u8;
+                            pixels[(y * 480 + x) as usize] = egui::Color32::from_rgb(r, g, b);
+                        }
+                    }
+                }
+                let img = egui::ColorImage {
+                    size: [480, 272],
+                    pixels,
+                };
+                let tex = rt.fb_tex.get_or_insert_with(|| {
+                    ctx.load_texture("psp_fb", img.clone(), egui::TextureOptions::NEAREST)
+                });
+                tex.set(img, egui::TextureOptions::NEAREST);
+
+                let avail = ui.available_size();
+                ui.image((tex.id(), avail));
+            });
+
+            if rt.cpu.running {
+                ctx.request_repaint();
+            }
+        });
+
+        if close_requested {
+            if let Some(started) = self.game_running_since.take() {
+                let secs = started.elapsed().as_secs();
+                self.config.total_playtime_secs += secs;
+                let _ = self.config.save();
+                self.log("INFO", format!("Closed game viewport (+{secs}s playtime)"));
+            }
+        } else {
+            self.runtime = Some(rt);
+        }
+    }
+}
+
+impl LauncherApp {
+    fn ui_home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.disc.is_none() {
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(80.0);
+                    ui.heading("No MHP3rd Disc Image Selected");
+                    ui.add_space(8.0);
+                    if let Some(ref err) = self.error_msg {
+                        ui.colored_label(egui::Color32::LIGHT_RED, err);
+                        ui.add_space(8.0);
+                    } else {
+                        ui.label("Select your Monster Hunter Portable 3rd (.iso or .cso) image to validate and prepare game files.");
+                        ui.add_space(16.0);
+                    }
+                    if ui
+                        .add_sized([220.0, 40.0], egui::Button::new("Browse for .ISO / .CSO..."))
+                        .clicked()
+                    {
+                        self.pick_iso(ctx);
+                    }
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Tip: You can also drag and drop the file onto this window.").weak());
+                });
+            });
+            return;
+        }
+
+        let disc = self.disc.as_ref().unwrap().clone();
+        let avail_w = ui.available_width();
+
+        // Two-column dashboard with exact pixel-aligned heights
+        let left_w = (avail_w * 0.60 - 6.0).max(340.0);
+        let right_w = (avail_w - left_w - 12.0).max(220.0);
+        let col_h = (ui.available_height() - 4.0).max(290.0);
+        let frame_chrome = 34.0; // 16px top + 16px bottom inner_margin + 2px stroke
+
+        ui.horizontal_top(|ui| {
+            // Left Card: Game Info + Action Bar (matched to full column height)
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::from_rgb(24, 27, 34))
+                .corner_radius(10.0)
+                .inner_margin(16.0)
+                .show(ui, |ui| {
+                    let inner_w = left_w - 32.0;
+                    ui.set_width(inner_w);
+                    ui.set_min_height(col_h - frame_chrome);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(ref icon) = self.icon_tex {
+                                ui.add(
+                                    egui::Image::new((icon.id(), egui::vec2(150.0, 84.0)))
+                                        .corner_radius(6.0),
+                                );
+                                ui.add_space(10.0);
+                            }
+
+                            ui.vertical(|ui| {
+                                ui.heading(egui::RichText::new(&disc.title).strong());
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    pill_badge(
+                                        ui,
+                                        if disc.is_cso { "CSO" } else { "ISO" },
+                                        egui::Color32::from_rgb(55, 65, 85),
+                                    );
+                                    pill_badge(
+                                        ui,
+                                        &disc.disc_id,
+                                        egui::Color32::from_rgb(55, 65, 85),
+                                    );
+                                    pill_badge(
+                                        ui,
+                                        &format!("v{}", disc.disc_version),
+                                        egui::Color32::from_rgb(55, 65, 85),
+                                    );
+                                    pill_badge(
+                                        ui,
+                                        &format!("FW {}", disc.system_ver),
+                                        egui::Color32::from_rgb(55, 65, 85),
+                                    );
+                                });
+                                ui.add_space(4.0);
+
+                                if disc.is_mhp3rd {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(100, 220, 130),
+                                        "Verified Monster Hunter Portable 3rd Disc",
+                                    );
+                                } else {
+                                    ui.colored_label(
+                                        egui::Color32::YELLOW,
+                                        "Warning: Unknown Disc ID (expected ULJM05800 / NPJH50398 / NPJB40001)",
+                                    );
+                                }
+
+                                if let Some(ref p) = self.config.iso_path {
+                                    ui.label(
+                                        egui::RichText::new(p.display().to_string())
+                                            .small()
+                                            .weak(),
+                                    );
+                                }
+                            });
+                        });
+
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.add_space(12.0);
+
+                        // Primary full-width Play CTA (built-in psp-hle runtime)
+                        let play_btn = egui::Button::new(
+                            egui::RichText::new("Play (Built-in Runtime)")
+                                .size(15.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(44, 96, 178))
+                        .min_size(egui::vec2(inner_w, 40.0));
+                        if ui.add(play_btn).clicked() {
+                            self.boot_builtin_runtime();
+                        }
+
+                        if let Some((frac, ref label)) = self.extract_progress {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .text(label)
+                                    .animate(true),
+                            );
+                        }
+
+                        ui.add_space(8.0);
+
+                        let sub_w = ((inner_w - 20.0) / 3.0).max(80.0);
+                        let sub_h = 36.0;
+                        let busy = self.extract_rx.is_some();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("Extract System").min_size(egui::vec2(sub_w, sub_h)))
+                                .clicked()
+                            {
+                                self.extract_files(false);
+                            }
+
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("Cache DATA.BIN").min_size(egui::vec2(sub_w, sub_h)))
+                                .clicked()
+                            {
+                                self.extract_files(true);
+                            }
+
+                            if ui
+                                .add_sized([sub_w, sub_h], egui::Button::new("Change Disc..."))
+                                .clicked()
+                            {
+                                self.pick_iso(ctx);
+                            }
+                        });
+                    });
+                });
+
+            // Right Column: Session Overview + Separate Playtime Session Card
+            let right_inner_w = right_w - 32.0;
+            let gap = ui.spacing().item_spacing.y;
+            let top_card_h = ((col_h - gap) * 0.58).max(175.0);
+            let bot_card_h = (col_h - gap - top_card_h).max(95.0);
+
+            ui.vertical(|ui| {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(24, 27, 34))
+                    .corner_radius(10.0)
+                    .inner_margin(16.0)
+                    .show(ui, |ui| {
+                        ui.set_width(right_inner_w);
+                        ui.set_min_height(top_card_h - frame_chrome);
+                        ui.vertical(|ui| {
+                            ui.heading("Session Overview");
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            let fps_str = match self.config.fps_target {
+                                FpsTarget::Fps30 => "30 FPS",
+                                FpsTarget::Fps60 => "60 FPS",
+                                FpsTarget::Fps120 => "120 FPS",
+                                FpsTarget::Uncapped => "Uncapped",
+                            };
+                            let ar_str = match self.config.aspect_ratio {
+                                AspectRatio::Native16x9 => "16:9",
+                                AspectRatio::Ultrawide21x9 => "21:9",
+                                AspectRatio::Stretch => "Stretch",
+                            };
+                            ui.label(format!(
+                                "Display: {}x PSP • {} • {}",
+                                self.config.resolution_scale, fps_str, ar_str
+                            ));
+
+                            let eboot_str = match disc.eboot.as_ref().map(|e| &e.format) {
+                                Some(EbootFormat::EncryptedPsp) => "~PSP Encrypted",
+                                Some(EbootFormat::DecryptedElf { .. }) => "Decrypted ELF",
+                                _ => "Unknown",
+                            };
+                            ui.label(format!("EBOOT.BIN: {eboot_str}"));
+
+                            if let Some(sz) = disc.data_bin_size {
+                                ui.label(format!(
+                                    "DATA.BIN: {:.2} GB",
+                                    sz as f64 / (1024.0 * 1024.0 * 1024.0)
+                                ));
+                            }
+
+                            ui.label(format!(
+                                "Mods Enabled: {} / {}",
+                                self.config.enabled_mods.len(),
+                                self.mods_list.len()
+                            ));
+                            ui.label(format!("Save Slots: {}", self.save_slots.len()));
+                            ui.label(format!(
+                                "Ad-Hoc: {}",
+                                if self.config.adhoc.enabled {
+                                    "Enabled"
+                                } else {
+                                    "Disabled"
+                                }
+                            ));
+                        });
+                    });
+
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(24, 27, 34))
+                    .corner_radius(10.0)
+                    .inner_margin(16.0)
+                    .show(ui, |ui| {
+                        ui.set_width(right_inner_w);
+                        ui.set_min_height(bot_card_h - frame_chrome);
+                        ui.vertical(|ui| {
+                            ui.heading("Playtime Session");
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            let current_secs = self
+                                .game_running_since
+                                .map(|s| s.elapsed().as_secs())
+                                .unwrap_or(0);
+                            let total_secs = self.config.total_playtime_secs + current_secs;
+
+                            if self.game_running_since.is_some() {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(100, 220, 130),
+                                    format!("In-Game: {}", format_duration(current_secs)),
+                                );
+                                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Current Session: 00h 00m 00s (Idle)")
+                                        .weak(),
+                                );
+                            }
+
+                            ui.label(format!("Total Playtime: {}", format_duration(total_secs)));
+                        });
+                    });
+            });
+        });
+    }
+
+    fn ui_graphics(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let card_w = ui.available_width();
+
+            // Display & Graphics Card
+            settings_card(ui, card_w, "Display & Graphics", |ui| {
+                egui::Grid::new("gfx_grid")
+                    .num_columns(2)
+                    .spacing([24.0, 10.0])
+                    .min_col_width(220.0)
+                    .show(ui, |ui| {
+                        ui.label("Internal Resolution");
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut self.config.resolution_scale, 1..=8)
+                                        .show_value(false),
+                                )
+                                .changed();
+                            let w = 480 * self.config.resolution_scale;
+                            let h = 272 * self.config.resolution_scale;
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}x ({w}×{h})",
+                                    self.config.resolution_scale
+                                ))
+                                .weak(),
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("Anti-Aliasing (MSAA)");
+                        ui.horizontal(|ui| {
+                            for s in [1u32, 2, 4, 8] {
+                                let lbl = if s == 1 { "Off".into() } else { format!("{s}x") };
+                                changed |= ui
+                                    .selectable_value(&mut self.config.msaa_samples, s, lbl)
+                                    .changed();
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Anisotropic Filtering");
+                        ui.horizontal(|ui| {
+                            for a in [1u32, 2, 4, 8, 16] {
+                                let lbl = if a == 1 { "Off".into() } else { format!("{a}x") };
+                                changed |= ui
+                                    .selectable_value(&mut self.config.anisotropic_filtering, a, lbl)
+                                    .changed();
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Frame Rate Limit");
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .selectable_value(&mut self.config.fps_target, FpsTarget::Fps30, "30 FPS")
+                                .changed();
+                            changed |= ui
+                                .selectable_value(&mut self.config.fps_target, FpsTarget::Fps60, "60 FPS")
+                                .changed();
+                            changed |= ui
+                                .selectable_value(&mut self.config.fps_target, FpsTarget::Fps120, "120 FPS")
+                                .changed();
+                            changed |= ui
+                                .selectable_value(&mut self.config.fps_target, FpsTarget::Uncapped, "Uncapped")
+                                .changed();
+                        });
+                        ui.end_row();
+
+                        ui.label("Aspect Ratio");
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .selectable_value(&mut self.config.aspect_ratio, AspectRatio::Native16x9, "16:9")
+                                .changed();
+                            changed |= ui
+                                .selectable_value(&mut self.config.aspect_ratio, AspectRatio::Ultrawide21x9, "21:9 Ultrawide")
+                                .changed();
+                            changed |= ui
+                                .selectable_value(&mut self.config.aspect_ratio, AspectRatio::Stretch, "Stretch")
+                                .changed();
+                        });
+                        ui.end_row();
+
+                        ui.label("Display Options");
+                        ui.horizontal(|ui| {
+                            changed |= ui.checkbox(&mut self.config.fullscreen, "Fullscreen").changed();
+                            changed |= ui.checkbox(&mut self.config.vsync, "VSync").changed();
+                        });
+                        ui.end_row();
+                    });
+            });
+
+            ui.add_space(6.0);
+
+            // Audio Card
+            settings_card(ui, card_w, "Audio", |ui| {
+                egui::Grid::new("audio_grid")
+                    .num_columns(2)
+                    .spacing([24.0, 10.0])
+                    .min_col_width(220.0)
+                    .show(ui, |ui| {
+                        ui.label("Master Volume");
+                        changed |= volume_slider(ui, &mut self.config.master_volume);
+                        ui.end_row();
+
+                        ui.label("BGM Volume");
+                        changed |= volume_slider(ui, &mut self.config.bgm_volume);
+                        ui.end_row();
+
+                        ui.label("SFX Volume");
+                        changed |= volume_slider(ui, &mut self.config.sfx_volume);
+                        ui.end_row();
+                    });
+            });
+        });
+
+        if changed {
+            let _ = self.config.save();
+        }
+    }
+
+    fn ui_controls(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let card_w = ui.available_width();
+
+            settings_card(ui, card_w, "Camera & Input Enhancements", |ui| {
+                egui::Grid::new("cam_grid")
+                    .num_columns(2)
+                    .spacing([24.0, 10.0])
+                    .min_col_width(220.0)
+                    .show(ui, |ui| {
+                        ui.label("Analog Camera");
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.right_stick_camera,
+                                "True Right-Stick Analog Camera",
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Target Lock");
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.target_camera_lock,
+                                "Modern Target Camera (Tap L to snap)",
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Vertical Axis");
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.controls.invert_camera_y,
+                                "Invert Camera Y-Axis",
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Mouse Sensitivity");
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.config.controls.mouse_camera_sensitivity,
+                                        0.1..=3.0,
+                                    )
+                                    .show_value(false),
+                                )
+                                .changed();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:.2}x",
+                                    self.config.controls.mouse_camera_sensitivity
+                                ))
+                                .weak(),
+                            );
+                        });
+                        ui.end_row();
+                    });
+            });
+
+            ui.add_space(6.0);
+
+            settings_card(ui, card_w, "Keyboard Bindings", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Click any binding button and press a key to remap.")
+                            .weak(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Reset to Defaults").clicked() {
+                            self.config.controls = KeyBindings::default();
+                            self.rebinding_action = None;
+                            changed = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                let keys: Vec<(String, String)> = self
+                    .config
+                    .controls
+                    .bindings
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+
+                egui::Grid::new("keybind_grid")
+                    .num_columns(2)
+                    .spacing([24.0, 6.0])
+                    .min_col_width(220.0)
+                    .show(ui, |ui| {
+                        for (action, bound) in keys {
+                            ui.label(&action);
+                            let is_listening = self.rebinding_action.as_deref() == Some(&action);
+                            let btn_text = if is_listening {
+                                "Press any key..."
+                            } else {
+                                bound.as_str()
+                            };
+                            if ui
+                                .add_sized([160.0, 26.0], egui::Button::new(btn_text))
+                                .clicked()
+                            {
+                                self.rebinding_action = Some(action);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        });
+
+        if changed {
+            let _ = self.config.save();
+        }
+    }
+
+    fn ui_mods(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let card_w = ui.available_width();
+
+            settings_card(ui, card_w, "Mods & Patches", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Drop mod folders into ./{}/ — mounted virtually without modifying your ISO.",
+                            mods::mods_dir().display()
+                        ))
+                        .weak(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Refresh ./mods").clicked() {
+                            self.mods_list = mods::scan_mods();
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                if self.mods_list.is_empty() {
+                    ui.label(egui::RichText::new("No mods found in ./mods.").weak());
+                    return;
+                }
+
+                egui::Grid::new("mods_grid")
+                    .num_columns(3)
+                    .spacing([20.0, 8.0])
+                    .min_col_width(140.0)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Mod").strong());
+                        ui.label(egui::RichText::new("Author / Version").strong());
+                        ui.label(egui::RichText::new("Files").strong());
+                        ui.end_row();
+
+                        for m in &self.mods_list {
+                            let mut enabled = self.config.enabled_mods.contains(&m.id);
+                            let tooltip = if m.description.is_empty() {
+                                m.path.display().to_string()
+                            } else {
+                                format!("{}\n{}", m.description, m.path.display())
+                            };
+                            if ui
+                                .checkbox(&mut enabled, &m.name)
+                                .on_hover_text(tooltip)
+                                .changed()
+                            {
+                                if enabled {
+                                    if !self.config.enabled_mods.contains(&m.id) {
+                                        self.config.enabled_mods.push(m.id.clone());
+                                    }
+                                } else {
+                                    self.config.enabled_mods.retain(|id| id != &m.id);
+                                }
+                                changed = true;
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("v{} • {}", m.version, m.author))
+                                    .weak(),
+                            );
+                            ui.label(format!("{} files", m.file_count));
+                            ui.end_row();
+                        }
+                    });
+            });
+        });
+
+        if changed {
+            let _ = self.config.save();
+        }
+    }
+
+    fn ui_saves(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let card_w = ui.available_width();
+
+            settings_card(ui, card_w, "Save Data Manager", |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Import PSP/PPSSPP Save Folder...").clicked() {
+                        if let Some(folder) = rfd::FileDialog::new()
+                            .set_title("Select a PSP SAVEDATA slot folder (e.g. ULJM05800)")
+                            .pick_folder()
+                        {
+                            match saves::import_save_folder(&folder) {
+                                Ok(dest) => {
+                                    self.save_slots = saves::scan_saves();
+                                    self.status_msg =
+                                        Some(format!("Imported save to {}", dest.display()));
+                                }
+                                Err(e) => {
+                                    self.error_msg = Some(format!("Save import failed: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Backup All Saves").clicked() {
+                        match saves::backup_all_saves() {
+                            Ok(dest) => {
+                                self.status_msg =
+                                    Some(format!("Backed up saves to {}", dest.display()));
+                            }
+                            Err(e) => {
+                                self.error_msg = Some(format!("Backup failed: {e}"));
+                            }
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Refresh").clicked() {
+                            self.save_slots = saves::scan_saves();
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                if self.save_slots.is_empty() {
+                    ui.label(egui::RichText::new("No save slots found in ./savedata.").weak());
+                    return;
+                }
+
+                let slots = self.save_slots.clone();
+                egui::Grid::new("saves_grid")
+                    .num_columns(4)
+                    .spacing([20.0, 8.0])
+                    .min_col_width(110.0)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Slot").strong());
+                        ui.label(egui::RichText::new("Size").strong());
+                        ui.label(egui::RichText::new("Status").strong());
+                        ui.label(egui::RichText::new("Action").strong());
+                        ui.end_row();
+
+                        for slot in slots {
+                            ui.label(egui::RichText::new(&slot.folder_name).strong());
+                            ui.label(format!("{:.1} KB", slot.size_bytes as f64 / 1024.0));
+                            if slot.has_sfo {
+                                ui.colored_label(egui::Color32::LIGHT_GREEN, "PARAM.SFO OK");
+                            } else {
+                                ui.label(egui::RichText::new("No SFO").weak());
+                            }
+                            if ui.button("Export...").clicked() {
+                                if let Some(dest) = rfd::FileDialog::new()
+                                    .set_title("Select destination SAVEDATA folder")
+                                    .pick_folder()
+                                {
+                                    match saves::export_save_folder(&slot, &dest) {
+                                        Ok(p) => {
+                                            self.status_msg =
+                                                Some(format!("Exported to {}", p.display()));
+                                        }
+                                        Err(e) => {
+                                            self.error_msg = Some(format!("Export failed: {e}"));
+                                        }
+                                    }
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        });
+    }
+
+    fn ui_online(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let card_w = ui.available_width();
+
+            settings_card(ui, card_w, "Online / Ad-Hoc Multiplayer", |ui| {
+                egui::Grid::new("adhoc_grid")
+                    .num_columns(2)
+                    .spacing([24.0, 10.0])
+                    .min_col_width(220.0)
+                    .show(ui, |ui| {
+                        ui.label("Ad-Hoc Networking");
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.adhoc.enabled,
+                                "Enable Ad-Hoc Networking (Gathering Hall)",
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Hunter Nickname");
+                        changed |= ui
+                            .text_edit_singleline(&mut self.config.adhoc.hunter_nickname)
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Relay / Server Host");
+                        changed |= ui
+                            .text_edit_singleline(&mut self.config.adhoc.relay_host)
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Relay Port");
+                        let mut port_val = self.config.adhoc.relay_port as i32;
+                        if ui
+                            .add(egui::DragValue::new(&mut port_val).range(1..=65535))
+                            .changed()
+                        {
+                            self.config.adhoc.relay_port = port_val as u16;
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("Mod & Quest Sync");
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.adhoc.auto_sync_mods,
+                                "Verify matching mod/quest list when joining friends",
+                            )
+                            .changed();
+                        ui.end_row();
+                    });
+            });
+        });
+
+        if changed {
+            let _ = self.config.save();
+        }
+    }
+
+    fn ui_recomp_lab(&mut self, ui: &mut egui::Ui) {
+        let card_w = ui.available_width();
+        let mut clear_logs = false;
+        let mut copy_logs = false;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // Dev Logs Card (always visible)
+            settings_card(ui, card_w, "Dev Logs", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{} log entries", self.dev_logs.len())).weak(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Clear").clicked() {
+                            clear_logs = true;
+                        }
+                        if ui.button("Copy All").clicked() {
+                            copy_logs = true;
+                        }
+                        if ui.button("Inspect Decrypted ELF...").clicked() {
+                            if let Some(elf_path) = rfd::FileDialog::new()
+                                .add_filter("PSP Decrypted ELF / PRX", &["bin", "BIN", "elf", "ELF", "prx", "PRX"])
+                                .set_title("Select Decrypted EBOOT.BIN / ELF")
+                                .pick_file()
+                            {
+                                match fs::read(&elf_path) {
+                                    Ok(bytes) => match PspElf::parse(&bytes) {
+                                        Ok(elf) => {
+                                            let mod_name = elf
+                                                .module_info
+                                                .as_ref()
+                                                .map(|m| m.name.as_str())
+                                                .unwrap_or("?");
+                                            self.log(
+                                                "INFO",
+                                                format!(
+                                                    "ELF '{}' entry=0x{:08X}, {} sections, {} import stubs",
+                                                    mod_name,
+                                                    elf.e_entry,
+                                                    elf.sections.len(),
+                                                    elf.imports.len()
+                                                ),
+                                            );
+                                            for imp in &elf.imports {
+                                                let known: Vec<String> = imp
+                                                    .nids
+                                                    .iter()
+                                                    .take(4)
+                                                    .map(|&n| format!("0x{n:08X}({})", nid_name(n)))
+                                                    .collect();
+                                                self.log(
+                                                    "INFO",
+                                                    format!(
+                                                        "  Import {} ({} NIDs): {}",
+                                                        imp.library,
+                                                        imp.nids.len(),
+                                                        known.join(", ")
+                                                    ),
+                                                );
+                                            }
+                                            if let Some(off) = elf.vaddr_to_offset(elf.e_entry) {
+                                                let slice = &elf.raw()[off..elf.raw().len().min(off + 64)];
+                                                let lifted = allegrex::lifter::lift_function(
+                                                    "entry_preview",
+                                                    elf.e_entry,
+                                                    slice,
+                                                );
+                                                self.log("INFO", format!("Lifted entry preview:\n{lifted}"));
+                                            }
+                                            let mut mem = PspMemory::new();
+                                            mem.load_elf(&elf);
+                                            let mut cpu = CpuState::new();
+                                            cpu.pc = elf.e_entry;
+                                            self.log("INFO", format!("Loaded ELF into PspMemory (SP=0x{:08X}, PC=0x{:08X})", cpu.gpr[29], cpu.pc));
+                                        }
+                                        Err(e) => {
+                                            self.log("ERROR", format!("ELF parse error: {e}"));
+                                        }
+                                    },
+                                    Err(e) => {
+                                        self.log("ERROR", format!("Failed to read {}: {e}", elf_path.display()));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("dev_logs_scroll")
+                    .max_height(130.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &self.dev_logs {
+                            let color = if line.starts_with("[ERROR]") {
+                                egui::Color32::LIGHT_RED
+                            } else if line.starts_with("[WARN]") {
+                                egui::Color32::YELLOW
+                            } else {
+                                egui::Color32::from_rgb(195, 205, 220)
+                            };
+                            ui.label(egui::RichText::new(line).monospace().small().color(color));
+                        }
+                    });
+            });
+
+            if clear_logs {
+                self.dev_logs.clear();
+            }
+            if copy_logs {
+                ui.ctx().copy_text(self.dev_logs.join("\n"));
+                self.status_msg = Some("Copied dev logs to clipboard".into());
+            }
+
+            let Some(ref disc) = self.disc else {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Load an ISO/CSO to inspect EBOOT.BIN, PRX modules, and ISO9660 entries.",
+                    )
+                    .weak(),
+                );
+                return;
+            };
+
+            ui.add_space(6.0);
+
+            settings_card(ui, card_w, "Executable & Archive Inspection", |ui| {
+                if let Some(ref eboot) = disc.eboot {
+                    let fmt_str = match &eboot.format {
+                        EbootFormat::EncryptedPsp => {
+                            "Encrypted ~PSP (needs Kirk decryption for static lifting)".to_string()
+                        }
+                        EbootFormat::DecryptedElf {
+                            e_type,
+                            e_machine,
+                            e_entry,
+                            phnum,
+                            shnum,
+                        } => format!(
+                            "Decrypted ELF (type=0x{e_type:04X}, machine=0x{e_machine:04X}, entry=0x{e_entry:08X}, ph={phnum}, sh={shnum})"
+                        ),
+                        EbootFormat::Unknown(m) => format!("Unknown magic: {:02X?}", m),
+                    };
+                    ui.label(format!("EBOOT.BIN: {} bytes — {}", eboot.size_bytes, fmt_str));
+                } else {
+                    ui.label("EBOOT.BIN: Not found");
+                }
+
+                ui.label(format!(
+                    "BOOT.BIN: {}",
+                    if disc.has_boot_bin { "Present" } else { "Not present" }
+                ));
+
+                if let Some(data_sz) = disc.data_bin_size {
+                    ui.label(format!(
+                        "USRDIR/DATA.BIN: {:.2} MB ({data_sz} bytes)",
+                        data_sz as f64 / (1024.0 * 1024.0)
+                    ));
+                }
+
+                ui.label(format!(
+                    "PRX modules: {} | Total ISO files: {}",
+                    disc.prx_files.len(),
+                    disc.total_files
+                ));
+            });
+
+            ui.add_space(6.0);
+
+            settings_card(ui, card_w, "ISO9660 File Tree", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Filter files:");
+                    ui.text_edit_singleline(&mut self.lab_filter);
+                });
+                ui.add_space(4.0);
+
+                let filter = self.lab_filter.to_ascii_uppercase();
+                egui::ScrollArea::vertical()
+                    .id_salt("iso_tree_scroll")
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        for entry in &self.iso_entries {
+                            if !filter.is_empty()
+                                && !entry.path.to_ascii_uppercase().contains(&filter)
+                            {
+                                continue;
+                            }
+                            let kind = if entry.is_dir { "[DIR]" } else { "[FILE]" };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{kind} {} ({} bytes, LBA {})",
+                                    entry.path, entry.size, entry.lba
+                                ))
+                                .monospace()
+                                .small(),
+                            );
+                        }
+                    });
+            });
+        });
+    }
+}
+
+fn settings_card(ui: &mut egui::Ui, width: f32, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::group(ui.style())
+        .fill(egui::Color32::from_rgb(24, 27, 34))
+        .corner_radius(10.0)
+        .inner_margin(16.0)
+        .show(ui, |ui| {
+            ui.set_width((width - 34.0).max(200.0));
+            ui.vertical(|ui| {
+                ui.heading(title);
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(6.0);
+                body(ui);
+            });
+        });
+}
+
+fn volume_slider(ui: &mut egui::Ui, val: &mut f32) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed = ui
+            .add(egui::Slider::new(val, 0.0..=1.0).show_value(false))
+            .changed();
+        ui.label(egui::RichText::new(format!("{:.0}%", *val * 100.0)).weak());
+    });
+    changed
+}
+
+fn format_duration(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}h {m:02}m {s:02}s")
+}
+
+fn pill_badge(ui: &mut egui::Ui, text: &str, bg: egui::Color32) {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(7.0, 2.0);
+        ui.add(
+            egui::Button::new(
+                egui::RichText::new(text)
+                    .small()
+                    .strong()
+                    .color(egui::Color32::from_rgb(230, 234, 240)),
+            )
+            .fill(bg)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(4.0)
+            .sense(egui::Sense::hover()),
+        );
+    });
+}
+
+fn decode_png_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Some(ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        centered: true,
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([890.0, 550.0])
+            .with_resizable(false)
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "MHP3rd Unite — Launcher",
+        options,
+        Box::new(|cc| Ok(Box::new(LauncherApp::new(cc)))),
+    )
+}

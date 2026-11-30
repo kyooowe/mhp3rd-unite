@@ -1,0 +1,13 @@
+/target/
+/roms/
+/extracted/
+*.iso
+*.cso
+*.BIN
+*.bin
+*.PRX
+*.prx
+*.SFO
+*.sfo
+.DS_Store
+Thumbs.db

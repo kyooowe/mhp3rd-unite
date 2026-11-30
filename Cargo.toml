@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/psp-iso",
+    "crates/psp-elf",
+    "crates/psp-decrypt",
+    "crates/allegrex",
+    "crates/psp-hle",
+    "crates/mhp3rd-launcher",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+eframe = "0.31"
+egui = "0.31"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }

@@ -1,0 +1,44 @@
+iso_path = 'C:\Users\johnm\Downloads\Monster Hunter\iso\Monster Hunter Portable 3rd HD ver.iso'
+resolution_scale = 4
+msaa_samples = 4
+anisotropic_filtering = 8
+fullscreen = false
+vsync = true
+fps_target = "Fps60"
+aspect_ratio = "Native16x9"
+right_stick_camera = true
+target_camera_lock = true
+master_volume = 1.0
+bgm_volume = 0.8500000238418579
+sfx_volume = 1.0
+enabled_mods = []
+total_playtime_secs = 225
+
+[controls]
+mouse_camera_sensitivity = 1.0
+invert_camera_y = false
+
+[controls.bindings]
+"Camera Down (D-Pad Down)" = "ArrowDown"
+"Camera Left (D-Pad Left)" = "ArrowLeft"
+"Camera Right (D-Pad Right)" = "ArrowRight"
+"Camera Up (D-Pad Up)" = "ArrowUp"
+"Circle (Gather / Cancel)" = "E"
+"Cross (Evade / Confirm)" = "Space"
+"L Trigger (Camera Reset / Target)" = "Q"
+"Move Down" = "S"
+"Move Left" = "A"
+"Move Right" = "D"
+"Move Up" = "W"
+"R Trigger (Sprint / Guard)" = "Shift"
+"Select (Kick / Gesture)" = "Tab"
+"Square (Use Item / Sheathe)" = "R"
+"Start (Menu)" = "Escape"
+"Triangle (Attack)" = "F"
+
+[adhoc]
+enabled = false
+hunter_nickname = "Hunter"
+relay_host = "myneighbors.local"
+relay_port = 27312
+auto_sync_mods = true

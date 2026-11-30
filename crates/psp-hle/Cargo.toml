@@ -1,0 +1,9 @@
+[package]
+name = "psp-hle"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+psp-elf = { path = "../psp-elf" }
+allegrex = { path = "../allegrex" }
+thiserror.workspace = true
