@@ -98,6 +98,7 @@ pub struct GeState {
     pub list_count: u64,
     pub prim_count: u64,
     pub non_through_prim_count: u64,
+    pub skip_render: bool,
     pub pixels_written: u64,
     pub callbacks: HashMap<u32, (u32, u32)>,
     pub next_cbid: u32,
@@ -182,6 +183,7 @@ impl GeState {
             list_count: 0,
             prim_count: 0,
             non_through_prim_count: 0,
+            skip_render: false,
             pixels_written: 0,
             callbacks: HashMap::new(),
             next_cbid: 1,
@@ -436,20 +438,22 @@ impl GeState {
         if count == 0 {
             return;
         }
-        if self.resolution_scale > 1 {
-            let key = (self.fb_ptr & 0x1fff_ffff, self.fb_width, self.pixel_format);
-            let bytes = if key.2 == 3 { 4u64 } else { 2u64 };
-            let start = key.0 as u64;
-            let end = start + key.1 as u64 * 272 * bytes;
-            self.scaled_surfaces.retain(|other, _| {
-                let other_bytes = if other.2 == 3 { 4u64 } else { 2u64 };
-                let other_start = other.0 as u64;
-                let other_end = other_start + other.1 as u64 * 272 * other_bytes;
-                *other == key || end <= other_start || other_end <= start
-            });
-            self.synced_surfaces.retain(|other| self.scaled_surfaces.contains_key(other));
+        if !self.skip_render {
+            if self.resolution_scale > 1 {
+                let key = (self.fb_ptr & 0x1fff_ffff, self.fb_width, self.pixel_format);
+                let bytes = if key.2 == 3 { 4u64 } else { 2u64 };
+                let start = key.0 as u64;
+                let end = start + key.1 as u64 * 272 * bytes;
+                self.scaled_surfaces.retain(|other, _| {
+                    let other_bytes = if other.2 == 3 { 4u64 } else { 2u64 };
+                    let other_start = other.0 as u64;
+                    let other_end = other_start + other.1 as u64 * 272 * other_bytes;
+                    *other == key || end <= other_start || other_end <= start
+                });
+                self.synced_surfaces.retain(|other| self.scaled_surfaces.contains_key(other));
+            }
+            self.sync_scaled_surface(mem, self.fb_ptr, self.fb_width, self.pixel_format);
         }
-        self.sync_scaled_surface(mem, self.fb_ptr, self.fb_width, self.pixel_format);
         let through = (self.vtype & (1 << 23)) != 0;
         let tex_fmt = self.vtype & 0x3;
         let col_fmt = (self.vtype >> 2) & 0x7;
@@ -498,6 +502,9 @@ impl GeState {
             self.vaddr = self.vaddr.wrapping_add((count * stride) as u32);
         } else {
             self.iaddr = self.iaddr.wrapping_add((count * idx_fmt as usize) as u32);
+        }
+        if self.skip_render {
+            return;
         }
 
         if through && prim_type == 6 && count >= 2 {

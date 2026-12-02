@@ -52,7 +52,6 @@ impl Default for AdhocConfig {
 #[serde(default)]
 pub struct KeyBindings {
     pub bindings: BTreeMap<String, String>,
-    pub mouse_camera_sensitivity: f32,
     pub invert_camera_y: bool,
 }
 
@@ -81,7 +80,6 @@ impl Default for KeyBindings {
         }
         Self {
             bindings,
-            mouse_camera_sensitivity: 1.0,
             invert_camera_y: false,
         }
     }

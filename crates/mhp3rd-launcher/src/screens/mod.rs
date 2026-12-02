@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+pub const PSP_START: u32 = 0x0000_0008;
 pub const PSP_UP: u32 = 0x0000_0010;
 pub const PSP_DOWN: u32 = 0x0000_0040;
 pub const PSP_CIRCLE: u32 = 0x0000_2000;
@@ -99,13 +100,12 @@ impl ScreenRouter {
             GameScreen::InGame
         } else {
             match self.active_screen {
-                GameScreen::MainMenu => GameScreen::MainMenu,
                 GameScreen::NewGame => GameScreen::NewGame,
                 GameScreen::Continue => GameScreen::Continue,
                 GameScreen::Options => GameScreen::Options,
                 GameScreen::Download => GameScreen::Download,
                 GameScreen::CharacterCreation => GameScreen::CharacterCreation,
-                GameScreen::Intro | GameScreen::InGame => GameScreen::Intro,
+                GameScreen::Intro | GameScreen::MainMenu | GameScreen::InGame => GameScreen::Intro,
             }
         };
 

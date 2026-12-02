@@ -1,7 +1,6 @@
 mod config;
 mod mods;
 mod saves;
-mod screens;
 
 use std::fs;
 use std::path::PathBuf;
@@ -50,11 +49,8 @@ struct SharedFramebuffer {
 struct RuntimeShared {
     stop: AtomicBool,
     running: AtomicBool,
-    on_title_menu: AtomicBool,
-    on_menu_screen: AtomicBool,
-    desired_menu_row: AtomicU8,
-    pending_circle_presses: AtomicU32,
-    pending_cross_presses: AtomicU32,
+    title_menu_row: AtomicU8,
+    pending_tap_buttons: AtomicU32,
     ctrl_buttons: AtomicU32,
     ctrl_lx: AtomicU8,
     ctrl_ly: AtomicU8,
@@ -71,8 +67,6 @@ struct RuntimeSession {
     spare_pixels: Vec<egui::Color32>,
     gilrs: Option<Gilrs>,
     last_presented_seq: u64,
-    prev_mouse_buttons: u32,
-    screen_router: screens::ScreenRouter,
     window_mode_applied: Option<WindowMode>,
     window_aspect_applied: Option<AspectRatio>,
     window_resolution_applied: Option<Option<[u32; 2]>>,
@@ -99,58 +93,56 @@ fn spawn_emulation_worker(
             let mut last_vblank_at = Instant::now();
             let mut last_publish_at = Instant::now();
             let mut last_list_count = u64::MAX;
-            let mut last_non_through_prims = 0u64;
-            let mut circle_hold_frames = 0u8;
-            let mut circle_gap_frames = 0u8;
-            let mut cross_hold_frames = 0u8;
-            let mut cross_gap_frames = 0u8;
+            let mut menu_fast_forward_frames = 0u8;
+            let mut prev_menu_action_buttons = 0u32;
+            let mut on_title_menu = false;
+            let mut menu_render_cooldown = 0u8;
 
             while !shared.stop.load(Ordering::Relaxed) && cpu.running {
-                if circle_hold_frames == 0 && circle_gap_frames == 0 {
-                    let pending = shared.pending_circle_presses.load(Ordering::Relaxed);
-                    if pending > 0 {
-                        shared.pending_circle_presses.fetch_sub(1, Ordering::Relaxed);
-                        circle_hold_frames = 4;
-                    }
-                }
-                if cross_hold_frames == 0 && cross_gap_frames == 0 {
-                    let pending = shared.pending_cross_presses.load(Ordering::Relaxed);
-                    if pending > 0 {
-                        shared.pending_cross_presses.fetch_sub(1, Ordering::Relaxed);
-                        cross_hold_frames = 4;
-                    }
-                }
-
-                let mut buttons = shared.ctrl_buttons.load(Ordering::Relaxed);
-                if circle_hold_frames > 0 {
-                    buttons |= screens::PSP_CIRCLE;
-                }
-                if cross_hold_frames > 0 {
-                    buttons |= screens::PSP_CROSS;
-                }
+                let taps = shared.pending_tap_buttons.swap(0, Ordering::AcqRel);
+                let buttons = shared.ctrl_buttons.load(Ordering::Relaxed) | taps;
                 cpu.ctrl_buttons = buttons;
                 cpu.ctrl_lx = shared.ctrl_lx.load(Ordering::Relaxed);
                 cpu.ctrl_ly = shared.ctrl_ly.load(Ordering::Relaxed);
 
+                let action_bits = buttons & 0x0000_6008; // PSP_CIRCLE | PSP_CROSS | PSP_START
+                let rising_action = action_bits & !prev_menu_action_buttons;
+                prev_menu_action_buttons = action_bits;
+                if rising_action != 0 && on_title_menu {
+                    menu_fast_forward_frames = 15;
+                    on_title_menu = false;
+                }
+
                 let scale = shared.resolution_scale.load(Ordering::Relaxed).clamp(1, 8);
                 mem.set_scaled_tracking(scale > 1);
                 cpu.ge.set_resolution_scale(scale);
+                let skip_static_menu = on_title_menu && menu_render_cooldown > 0;
+                cpu.ge.skip_render = menu_fast_forward_frames > 0 || skip_static_menu;
 
-                if shared.on_title_menu.load(Ordering::Relaxed) {
-                    let row = shared.desired_menu_row.swap(u8::MAX, Ordering::AcqRel);
-                    if row <= 3 {
-                        mem.write_u32(0x09F4_FB80, row as u32);
+                psp_hle::interp::run_frame(&mut cpu, &mut mem, 1_500_000);
+                cpu.hle_logs.clear();
+
+                if on_title_menu {
+                    let row = mem.read_u32(0x09F4_FB80).min(3) as u8;
+                    shared.title_menu_row.store(row, Ordering::Relaxed);
+                    if menu_render_cooldown > 0 {
+                        menu_render_cooldown -= 1;
+                    } else {
+                        menu_render_cooldown = 15;
                     }
                 }
 
-                psp_hle::interp::run_frame(&mut cpu, &mut mem, 300_000);
-                cpu.hle_logs.clear();
+                if menu_fast_forward_frames > 0 {
+                    menu_fast_forward_frames -= 1;
+                }
 
                 let now = Instant::now();
                 let list_changed = cpu.ge.list_count != last_list_count;
-                let publish_due = last_list_count == u64::MAX
-                    || ((cpu.vblank_wait || list_changed)
-                        && now.duration_since(last_publish_at) >= Duration::from_millis(8));
+                let publish_due = menu_fast_forward_frames == 0
+                    && !skip_static_menu
+                    && (last_list_count == u64::MAX
+                        || ((cpu.vblank_wait || list_changed)
+                            && now.duration_since(last_publish_at) >= Duration::from_millis(8)));
                 if publish_due {
                     let stride = cpu.display_buf_width.max(480);
                     let fb = cpu.display_fb_addr;
@@ -176,11 +168,14 @@ fn spawn_emulation_worker(
                             }
                         }
                     }
-                    let on_title_menu = screens::menu::detect_title_menu(&scratch_pixels, size[0], scale_usize);
-                    shared.on_title_menu.store(on_title_menu, Ordering::Relaxed);
-                    let on_menu_screen = cpu.ge.non_through_prim_count == last_non_through_prims;
-                    last_non_through_prims = cpu.ge.non_through_prim_count;
-                    shared.on_menu_screen.store(on_menu_screen, Ordering::Relaxed);
+                    on_title_menu = detect_title_menu(&scratch_pixels, size[0], scale_usize);
+                    let menu_row = if on_title_menu {
+                        menu_render_cooldown = 15;
+                        mem.read_u32(0x09F4_FB80).min(3) as u8
+                    } else {
+                        u8::MAX
+                    };
+                    shared.title_menu_row.store(menu_row, Ordering::Relaxed);
                     if let Ok(mut guard) = shared.fb.lock() {
                         std::mem::swap(&mut guard.pixels, &mut scratch_pixels);
                         guard.size = size;
@@ -192,24 +187,12 @@ fn spawn_emulation_worker(
                 }
 
                 if cpu.vblank_wait {
-                    if circle_hold_frames > 0 {
-                        circle_hold_frames -= 1;
-                        if circle_hold_frames == 0 {
-                            circle_gap_frames = 2;
-                        }
-                    } else if circle_gap_frames > 0 {
-                        circle_gap_frames -= 1;
-                    }
-                    if cross_hold_frames > 0 {
-                        cross_hold_frames -= 1;
-                        if cross_hold_frames == 0 {
-                            cross_gap_frames = 2;
-                        }
-                    } else if cross_gap_frames > 0 {
-                        cross_gap_frames -= 1;
-                    }
-                    let interval_us = shared.frame_interval_us.load(Ordering::Relaxed);
-                    if interval_us > 0 {
+                    let interval_us = if on_title_menu && menu_fast_forward_frames == 0 {
+                        shared.frame_interval_us.load(Ordering::Relaxed).max(16_667)
+                    } else {
+                        shared.frame_interval_us.load(Ordering::Relaxed)
+                    };
+                    if interval_us > 0 && menu_fast_forward_frames == 0 {
                         let iv = Duration::from_micros(interval_us);
                         let elapsed = last_vblank_at.elapsed();
                         if elapsed < iv {
@@ -226,6 +209,7 @@ fn spawn_emulation_worker(
 
 struct LauncherApp {
     config: LauncherConfig,
+    resolved_bindings: ResolvedKeyBindings,
     tab: Tab,
     disc: Option<PspDiscSummary>,
     iso_entries: Vec<IsoEntry>,
@@ -270,8 +254,10 @@ impl LauncherApp {
         cc.egui_ctx.set_style(style);
 
         let config = LauncherConfig::load();
+        let resolved_bindings = ResolvedKeyBindings::from_config(&config.controls);
         let mut app = Self {
             config,
+            resolved_bindings,
             tab: Tab::Home,
             disc: None,
             iso_entries: Vec::new(),
@@ -578,11 +564,8 @@ impl LauncherApp {
                         let shared = Arc::new(RuntimeShared {
                             stop: AtomicBool::new(false),
                             running: AtomicBool::new(cpu.running),
-                            on_title_menu: AtomicBool::new(false),
-                            on_menu_screen: AtomicBool::new(true),
-                            desired_menu_row: AtomicU8::new(u8::MAX),
-                            pending_circle_presses: AtomicU32::new(0),
-                            pending_cross_presses: AtomicU32::new(0),
+                            title_menu_row: AtomicU8::new(u8::MAX),
+                            pending_tap_buttons: AtomicU32::new(0),
                             ctrl_buttons: AtomicU32::new(0),
                             ctrl_lx: AtomicU8::new(128),
                             ctrl_ly: AtomicU8::new(128),
@@ -603,8 +586,6 @@ impl LauncherApp {
                             spare_pixels: Vec::new(),
                             gilrs: Gilrs::new().ok(),
                             last_presented_seq: u64::MAX,
-                            prev_mouse_buttons: 0,
-                            screen_router: screens::ScreenRouter::default(),
                             window_mode_applied: None,
                             window_aspect_applied: None,
                             window_resolution_applied: None,
@@ -643,19 +624,29 @@ impl LauncherApp {
         let Some(action) = self.rebinding_action.clone() else {
             return;
         };
-        let pressed: Option<egui::Key> = ctx.input(|i| {
-            i.events.iter().find_map(|ev| match ev {
+        let pressed: Option<String> = ctx.input(|i| {
+            if let Some(key) = i.events.iter().find_map(|ev| match ev {
                 egui::Event::Key {
                     key, pressed: true, ..
                 } => Some(*key),
                 _ => None,
-            })
+            }) {
+                return Some(format!("{key:?}"));
+            }
+            if i.modifiers.shift {
+                return Some("Shift".to_string());
+            }
+            if i.modifiers.ctrl {
+                return Some("Ctrl".to_string());
+            }
+            if i.modifiers.alt {
+                return Some("Alt".to_string());
+            }
+            None
         });
-        if let Some(key) = pressed {
-            self.config
-                .controls
-                .bindings
-                .insert(action, format!("{key:?}"));
+        if let Some(key_name) = pressed {
+            self.config.controls.bindings.insert(action, key_name);
+            self.resolved_bindings = ResolvedKeyBindings::from_config(&self.config.controls);
             self.rebinding_action = None;
             let _ = self.config.save();
         }
@@ -817,10 +808,12 @@ impl LauncherApp {
 
             let manual_buttons = poll_input_to_cpu(
                 ctx,
-                &self.config,
+                &self.resolved_bindings,
+                self.config.right_stick_camera,
                 rt.gilrs.as_mut(),
                 &rt.shared,
             );
+            rt.shared.ctrl_buttons.store(manual_buttons, Ordering::Relaxed);
 
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
@@ -867,41 +860,10 @@ impl LauncherApp {
                     egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
-                let (hover_pos, left_click, right_click) = ctx.input(|i| {
-                    (
-                        i.pointer.hover_pos(),
-                        i.pointer.primary_clicked(),
-                        i.pointer.secondary_clicked(),
-                    )
-                });
-                let (mouse_buttons, desired_row) = rt.screen_router.update(
-                    screens::ScreenInput {
-                        ctx,
-                        painter: ui.painter(),
-                        rect,
-                        hover_pos,
-                        left_click,
-                        right_click,
-                        manual_buttons,
-                    },
-                    rt.shared.on_title_menu.load(Ordering::Relaxed),
-                    rt.shared.on_menu_screen.load(Ordering::Relaxed),
-                );
-                if let Some(row) = desired_row {
-                    rt.shared.desired_menu_row.store(row, Ordering::Release);
+                let menu_row = rt.shared.title_menu_row.load(Ordering::Relaxed);
+                if menu_row <= 3 {
+                    draw_bamboo_pointer(ui.painter(), rect, MENU_ITEM_CENTER_Y[menu_row as usize]);
                 }
-                let rising_mouse = mouse_buttons & !rt.prev_mouse_buttons;
-                if (rising_mouse & screens::PSP_CIRCLE) != 0 {
-                    rt.shared.pending_circle_presses.fetch_add(1, Ordering::Relaxed);
-                }
-                if (rising_mouse & screens::PSP_CROSS) != 0 {
-                    rt.shared.pending_cross_presses.fetch_add(1, Ordering::Relaxed);
-                }
-                rt.prev_mouse_buttons = mouse_buttons;
-                rt.shared.ctrl_buttons.store(
-                    manual_buttons | (mouse_buttons & !(screens::PSP_CIRCLE | screens::PSP_CROSS)),
-                    Ordering::Relaxed,
-                );
             });
 
             let is_running = rt.shared.running.load(Ordering::Relaxed);
@@ -1397,27 +1359,6 @@ impl LauncherApp {
                             )
                             .changed();
                         ui.end_row();
-
-                        ui.label("Mouse Sensitivity");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.config.controls.mouse_camera_sensitivity,
-                                        0.1..=3.0,
-                                    )
-                                    .show_value(false),
-                                )
-                                .changed();
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{:.2}x",
-                                    self.config.controls.mouse_camera_sensitivity
-                                ))
-                                .weak(),
-                            );
-                        });
-                        ui.end_row();
                     });
             });
 
@@ -1432,6 +1373,8 @@ impl LauncherApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Reset to Defaults").clicked() {
                             self.config.controls = KeyBindings::default();
+                            self.resolved_bindings =
+                                ResolvedKeyBindings::from_config(&self.config.controls);
                             self.rebinding_action = None;
                             changed = true;
                         }
@@ -1908,9 +1851,201 @@ impl LauncherApp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundKey {
+    Key(egui::Key),
+    Shift,
+    Ctrl,
+    Alt,
+}
+
+impl BoundKey {
+    fn parse(name: &str) -> Option<Self> {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("Shift")
+            || trimmed.eq_ignore_ascii_case("LShift")
+            || trimmed.eq_ignore_ascii_case("RShift")
+        {
+            return Some(Self::Shift);
+        }
+        if trimmed.eq_ignore_ascii_case("Ctrl")
+            || trimmed.eq_ignore_ascii_case("Control")
+            || trimmed.eq_ignore_ascii_case("LCtrl")
+            || trimmed.eq_ignore_ascii_case("RCtrl")
+        {
+            return Some(Self::Ctrl);
+        }
+        if trimmed.eq_ignore_ascii_case("Alt")
+            || trimmed.eq_ignore_ascii_case("LAlt")
+            || trimmed.eq_ignore_ascii_case("RAlt")
+        {
+            return Some(Self::Alt);
+        }
+        if let Some(key) = egui::Key::from_name(trimmed) {
+            return Some(Self::Key(key));
+        }
+        egui::Key::ALL
+            .iter()
+            .copied()
+            .find(|k| format!("{k:?}").eq_ignore_ascii_case(trimmed))
+            .map(Self::Key)
+    }
+
+    #[inline]
+    fn is_down(self, i: &egui::InputState) -> bool {
+        match self {
+            Self::Key(k) => i.key_down(k),
+            Self::Shift => i.modifiers.shift,
+            Self::Ctrl => i.modifiers.ctrl,
+            Self::Alt => i.modifiers.alt,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ResolvedKeyBindings {
+    cross: Option<BoundKey>,
+    circle: Option<BoundKey>,
+    square: Option<BoundKey>,
+    triangle: Option<BoundKey>,
+    l_trigger: Option<BoundKey>,
+    r_trigger: Option<BoundKey>,
+    start: Option<BoundKey>,
+    select: Option<BoundKey>,
+    dpad_up: Option<BoundKey>,
+    dpad_down: Option<BoundKey>,
+    dpad_left: Option<BoundKey>,
+    dpad_right: Option<BoundKey>,
+    move_up: Option<BoundKey>,
+    move_down: Option<BoundKey>,
+    move_left: Option<BoundKey>,
+    move_right: Option<BoundKey>,
+}
+
+impl ResolvedKeyBindings {
+    fn from_config(controls: &KeyBindings) -> Self {
+        let resolve = |action: &str| {
+            controls
+                .bindings
+                .get(action)
+                .and_then(|name| BoundKey::parse(name))
+        };
+        Self {
+            cross: resolve("Cross (Evade / Confirm)"),
+            circle: resolve("Circle (Gather / Cancel)"),
+            square: resolve("Square (Use Item / Sheathe)"),
+            triangle: resolve("Triangle (Attack)"),
+            l_trigger: resolve("L Trigger (Camera Reset / Target)"),
+            r_trigger: resolve("R Trigger (Sprint / Guard)"),
+            start: resolve("Start (Menu)"),
+            select: resolve("Select (Kick / Gesture)"),
+            dpad_up: resolve("Camera Up (D-Pad Up)"),
+            dpad_down: resolve("Camera Down (D-Pad Down)"),
+            dpad_left: resolve("Camera Left (D-Pad Left)"),
+            dpad_right: resolve("Camera Right (D-Pad Right)"),
+            move_up: resolve("Move Up"),
+            move_down: resolve("Move Down"),
+            move_left: resolve("Move Left"),
+            move_right: resolve("Move Right"),
+        }
+    }
+}
+
+const MENU_ITEM_CENTER_Y: [f32; 4] = [68.4, 105.9, 141.6, 177.8];
+
+fn detect_title_menu(pixels: &[egui::Color32], width: usize, scale: usize) -> bool {
+    let is_parchment = |px: usize, py: usize| -> bool {
+        let idx = (py * scale) * width + (px * scale);
+        pixels.get(idx).is_some_and(|c| c.r() > 170 && c.g() > 140 && c.b() > 110)
+    };
+    let is_gold_corner = |px: usize, py: usize| -> bool {
+        let idx = (py * scale) * width + (px * scale);
+        pixels.get(idx).is_some_and(|c| c.r() > 80 && c.g() > 50 && c.b() < 55)
+    };
+    if !(is_parchment(240, 48)
+        && is_parchment(240, 220)
+        && is_gold_corner(12, 12)
+        && is_gold_corner(468, 12))
+    {
+        return false;
+    }
+    [68usize, 106, 142, 178].into_iter().all(|py| {
+        let row_offset = (py * scale) * width;
+        (80usize..200)
+            .filter(|&px| {
+                pixels
+                    .get(row_offset + px * scale)
+                    .is_some_and(|c| c.r() < 140 && c.g() < 120 && c.b() < 100)
+            })
+            .count()
+            >= 5
+    })
+}
+
+fn draw_bamboo_pointer(painter: &egui::Painter, rect: egui::Rect, center_y_psp: f32) {
+    let to_screen = |x_psp: f32, y_psp: f32| -> egui::Pos2 {
+        egui::pos2(
+            rect.min.x + (x_psp / 480.0) * rect.width(),
+            rect.min.y + (y_psp / 272.0) * rect.height(),
+        )
+    };
+
+    // Subtle modern row highlight pill (cleanly framed around the item)
+    let row_rect = egui::Rect::from_min_max(
+        to_screen(46.0, center_y_psp - 12.0),
+        to_screen(232.0, center_y_psp + 12.0),
+    );
+    painter.rect_filled(
+        row_rect,
+        6.0,
+        egui::Color32::from_rgba_unmultiplied(18, 34, 24, 38),
+    );
+    painter.rect_stroke(
+        row_rect,
+        6.0,
+        egui::Stroke::new(
+            1.2_f32,
+            egui::Color32::from_rgba_unmultiplied(98, 168, 90, 145),
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    // Left bamboo accent bar with node notch
+    let bar_rect = egui::Rect::from_min_max(
+        to_screen(48.5, center_y_psp - 8.0),
+        to_screen(51.5, center_y_psp + 8.0),
+    );
+    painter.rect_filled(bar_rect, 1.5, egui::Color32::from_rgb(94, 174, 86));
+    painter.circle_filled(
+        to_screen(50.0, center_y_psp),
+        (row_rect.height() * 0.055).clamp(1.5, 2.5),
+        egui::Color32::from_rgb(228, 188, 92),
+    );
+
+    // Sleek modern bamboo-leaf chevron positioned cleanly left of the text (x = 57..68)
+    let chevron = vec![
+        to_screen(57.5, center_y_psp - 5.2),
+        to_screen(67.5, center_y_psp),
+        to_screen(57.5, center_y_psp + 5.2),
+        to_screen(60.6, center_y_psp),
+    ];
+    let shadow_off = egui::vec2(1.0, 1.5);
+    painter.add(egui::Shape::convex_polygon(
+        chevron.iter().map(|p| *p + shadow_off).collect(),
+        egui::Color32::from_rgba_unmultiplied(12, 20, 12, 85),
+        egui::Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        chevron,
+        egui::Color32::from_rgb(118, 198, 104),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 76, 36)),
+    ));
+}
+
 fn poll_input_to_cpu(
     ctx: &egui::Context,
-    config: &LauncherConfig,
+    bindings: &ResolvedKeyBindings,
+    right_stick_camera: bool,
     gilrs: Option<&mut Gilrs>,
     shared: &RuntimeShared,
 ) -> u32 {
@@ -1929,34 +2064,62 @@ fn poll_input_to_cpu(
     const PSP_SQUARE: u32 = 0x0000_8000;
 
     let mut buttons = 0u32;
+    let mut tap_buttons = 0u32;
     let mut lx = 128i32;
     let mut ly = 128i32;
 
-    // 1. Keyboard input mapped from config.controls.bindings
+    // 1. Zero-allocation keyboard polling from pre-resolved bindings + rising-edge tap capture
     ctx.input(|i| {
-        let is_down = |action: &str| -> bool {
-            let Some(key_name) = config.controls.bindings.get(action) else {
-                return false;
-            };
-            i.keys_down.iter().any(|k| format!("{k:?}") == *key_name)
-        };
-        if is_down("Cross (Evade / Confirm)") { buttons |= PSP_CROSS; }
-        if is_down("Circle (Gather / Cancel)") { buttons |= PSP_CIRCLE; }
-        if is_down("Square (Use Item / Sheathe)") { buttons |= PSP_SQUARE; }
-        if is_down("Triangle (Attack)") { buttons |= PSP_TRIANGLE; }
-        if is_down("L Trigger (Camera Reset / Target)") { buttons |= PSP_L; }
-        if is_down("R Trigger (Sprint / Guard)") { buttons |= PSP_R; }
-        if is_down("Start (Menu)") { buttons |= PSP_START; }
-        if is_down("Select (Kick / Gesture)") { buttons |= PSP_SELECT; }
-        if is_down("Camera Up (D-Pad Up)") { buttons |= PSP_UP; }
-        if is_down("Camera Down (D-Pad Down)") { buttons |= PSP_DOWN; }
-        if is_down("Camera Left (D-Pad Left)") { buttons |= PSP_LEFT; }
-        if is_down("Camera Right (D-Pad Right)") { buttons |= PSP_RIGHT; }
-        if is_down("Move Left") { lx = 0; }
-        if is_down("Move Right") { lx = 255; }
-        if is_down("Move Up") { ly = 0; }
-        if is_down("Move Down") { ly = 255; }
+        let down = |k: Option<BoundKey>| k.is_some_and(|b| b.is_down(i));
+        if down(bindings.cross) { buttons |= PSP_CROSS; }
+        if down(bindings.circle) { buttons |= PSP_CIRCLE; }
+        if down(bindings.square) { buttons |= PSP_SQUARE; }
+        if down(bindings.triangle) { buttons |= PSP_TRIANGLE; }
+        if down(bindings.l_trigger) { buttons |= PSP_L; }
+        if down(bindings.r_trigger) { buttons |= PSP_R; }
+        if down(bindings.start) { buttons |= PSP_START; }
+        if down(bindings.select) { buttons |= PSP_SELECT; }
+        if down(bindings.dpad_up) { buttons |= PSP_UP; }
+        if down(bindings.dpad_down) { buttons |= PSP_DOWN; }
+        if down(bindings.dpad_left) { buttons |= PSP_LEFT; }
+        if down(bindings.dpad_right) { buttons |= PSP_RIGHT; }
+
+        for ev in &i.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                ..
+            } = ev
+            {
+                let match_key = |b: Option<BoundKey>| b == Some(BoundKey::Key(*key));
+                if match_key(bindings.cross) { tap_buttons |= PSP_CROSS; }
+                if match_key(bindings.circle) { tap_buttons |= PSP_CIRCLE; }
+                if match_key(bindings.square) { tap_buttons |= PSP_SQUARE; }
+                if match_key(bindings.triangle) { tap_buttons |= PSP_TRIANGLE; }
+                if match_key(bindings.l_trigger) { tap_buttons |= PSP_L; }
+                if match_key(bindings.r_trigger) { tap_buttons |= PSP_R; }
+                if match_key(bindings.start) { tap_buttons |= PSP_START; }
+                if match_key(bindings.select) { tap_buttons |= PSP_SELECT; }
+                if match_key(bindings.dpad_up) { tap_buttons |= PSP_UP; }
+                if match_key(bindings.dpad_down) { tap_buttons |= PSP_DOWN; }
+                if match_key(bindings.dpad_left) { tap_buttons |= PSP_LEFT; }
+                if match_key(bindings.dpad_right) { tap_buttons |= PSP_RIGHT; }
+            }
+        }
+
+        let dx = i32::from(down(bindings.move_right)) - i32::from(down(bindings.move_left));
+        let dy = i32::from(down(bindings.move_down)) - i32::from(down(bindings.move_up));
+        if dx != 0 {
+            lx = 128 + dx * 127;
+        }
+        if dy != 0 {
+            ly = 128 + dy * 127;
+        }
     });
+    if tap_buttons != 0 {
+        shared.pending_tap_buttons.fetch_or(tap_buttons, Ordering::Relaxed);
+    }
 
     // 2. Gamepad / Controller input via gilrs (Xbox / PlayStation / Switch)
     if let Some(g) = gilrs {
@@ -1984,7 +2147,7 @@ fn poll_input_to_cpu(
                 ly = (128.0 - sy * 127.0).clamp(0.0, 255.0) as i32;
             }
 
-            if config.right_stick_camera {
+            if right_stick_camera {
                 let rx = pad.value(Axis::RightStickX);
                 let ry = pad.value(Axis::RightStickY);
                 if rx < -0.35 { buttons |= PSP_LEFT; }
@@ -2077,4 +2240,31 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(LauncherApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BoundKey, KeyBindings, ResolvedKeyBindings};
+    use eframe::egui;
+
+    #[test]
+    fn resolved_key_bindings_match_modifiers_and_keys() {
+        let mut input = egui::InputState::default();
+        input.modifiers.shift = true;
+        input.modifiers.ctrl = true;
+        input.keys_down.insert(egui::Key::W);
+        input.keys_down.insert(egui::Key::Escape);
+        input.keys_down.insert(egui::Key::ArrowUp);
+
+        let resolved = ResolvedKeyBindings::from_config(&KeyBindings::default());
+        assert_eq!(resolved.r_trigger, Some(BoundKey::Shift));
+        assert!(resolved.r_trigger.unwrap().is_down(&input));
+        assert!(BoundKey::parse("Ctrl").unwrap().is_down(&input));
+        assert!(!BoundKey::parse("Alt").unwrap().is_down(&input));
+        assert!(resolved.move_up.unwrap().is_down(&input));
+        assert!(BoundKey::parse("w").unwrap().is_down(&input));
+        assert!(resolved.start.unwrap().is_down(&input));
+        assert!(resolved.dpad_up.unwrap().is_down(&input));
+        assert!(!resolved.cross.unwrap().is_down(&input));
+    }
 }
