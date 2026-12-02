@@ -56,6 +56,9 @@ pub struct CpuState {
     pub ctrl_ly: u8,
     pub functions: HashMap<u32, RecompiledFn>,
     pub nid_map: HashMap<u32, u32>, // stub_addr -> NID
+    nid_min: u32,
+    nid_max: u32,
+    nid_table: Vec<Option<u32>>,
     pub threads: Vec<PspThread>,
     pub current_thread_idx: Option<usize>,
     pub next_thread_id: u32,
@@ -103,6 +106,9 @@ impl Default for CpuState {
             ctrl_ly: 128,
             functions: HashMap::new(),
             nid_map: HashMap::new(),
+            nid_min: u32::MAX,
+            nid_max: 0,
+            nid_table: Vec::new(),
             threads: Vec::new(),
             current_thread_idx: None,
             next_thread_id: 1,
@@ -136,12 +142,46 @@ impl CpuState {
             self.gpr[28] = info.gp;
         }
         self.nid_map.clear();
+        self.nid_min = u32::MAX;
+        self.nid_max = 0;
+        self.nid_table.clear();
         for imp in &elf.imports {
             for (i, &nid) in imp.nids.iter().enumerate() {
-                self.nid_map.insert(imp.stub_addr.wrapping_add((i as u32) * 8), nid);
+                let addr = imp.stub_addr.wrapping_add((i as u32) * 8);
+                self.nid_map.insert(addr, nid);
+                self.nid_min = self.nid_min.min(addr);
+                self.nid_max = self.nid_max.max(addr);
+            }
+        }
+        if self.nid_min <= self.nid_max {
+            let span = (self.nid_max - self.nid_min) as usize;
+            if span <= 1024 * 1024 {
+                self.nid_table.resize((span >> 3) + 1, None);
+                for (&addr, &nid) in &self.nid_map {
+                    if ((addr - self.nid_min) & 7) == 0 {
+                        self.nid_table[((addr - self.nid_min) >> 3) as usize] = Some(nid);
+                    }
+                }
             }
         }
         self.running = true;
+    }
+
+    #[inline(always)]
+    pub fn lookup_nid(&self, pc: u32) -> Option<u32> {
+        if self.nid_min <= self.nid_max {
+            if pc < self.nid_min || pc > self.nid_max {
+                return None;
+            }
+            if !self.nid_table.is_empty() && ((pc - self.nid_min) & 7) == 0 {
+                return self.nid_table[((pc - self.nid_min) >> 3) as usize];
+            }
+            return self.nid_map.get(&pc).copied();
+        }
+        if !self.nid_map.is_empty() {
+            return self.nid_map.get(&pc).copied();
+        }
+        None
     }
 
     pub fn call(&mut self, addr: u32, mem: &mut PspMemory) {

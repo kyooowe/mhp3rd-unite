@@ -1,10 +1,14 @@
 mod config;
 mod mods;
 mod saves;
+mod screens;
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use config::{AspectRatio, FpsTarget, KeyBindings, LauncherConfig, WindowMode};
@@ -37,16 +41,187 @@ enum ExtractProgress {
     Error(String),
 }
 
+struct SharedFramebuffer {
+    size: [usize; 2],
+    pixels: Vec<egui::Color32>,
+    seq: u64,
+}
+
+struct RuntimeShared {
+    stop: AtomicBool,
+    running: AtomicBool,
+    on_title_menu: AtomicBool,
+    on_menu_screen: AtomicBool,
+    desired_menu_row: AtomicU8,
+    pending_circle_presses: AtomicU32,
+    pending_cross_presses: AtomicU32,
+    ctrl_buttons: AtomicU32,
+    ctrl_lx: AtomicU8,
+    ctrl_ly: AtomicU8,
+    resolution_scale: AtomicU32,
+    frame_interval_us: AtomicU64,
+    frame_seq: AtomicU64,
+    fb: Mutex<SharedFramebuffer>,
+}
+
 struct RuntimeSession {
-    cpu: CpuState,
-    mem: PspMemory,
+    shared: Arc<RuntimeShared>,
+    worker: Option<JoinHandle<()>>,
     fb_tex: Option<egui::TextureHandle>,
-    fb_pixels: Vec<egui::Color32>,
+    spare_pixels: Vec<egui::Color32>,
     gilrs: Option<Gilrs>,
-    last_frame_at: Instant,
-    execution_pending: bool,
+    last_presented_seq: u64,
+    prev_mouse_buttons: u32,
+    screen_router: screens::ScreenRouter,
     window_mode_applied: Option<WindowMode>,
     window_aspect_applied: Option<AspectRatio>,
+    window_resolution_applied: Option<Option<[u32; 2]>>,
+}
+
+impl Drop for RuntimeSession {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn spawn_emulation_worker(
+    mut cpu: CpuState,
+    mut mem: PspMemory,
+    shared: Arc<RuntimeShared>,
+) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("psp-hle-emu".into())
+        .spawn(move || {
+            let mut scratch_pixels: Vec<egui::Color32> = Vec::new();
+            let mut last_vblank_at = Instant::now();
+            let mut last_publish_at = Instant::now();
+            let mut last_list_count = u64::MAX;
+            let mut last_non_through_prims = 0u64;
+            let mut circle_hold_frames = 0u8;
+            let mut circle_gap_frames = 0u8;
+            let mut cross_hold_frames = 0u8;
+            let mut cross_gap_frames = 0u8;
+
+            while !shared.stop.load(Ordering::Relaxed) && cpu.running {
+                if circle_hold_frames == 0 && circle_gap_frames == 0 {
+                    let pending = shared.pending_circle_presses.load(Ordering::Relaxed);
+                    if pending > 0 {
+                        shared.pending_circle_presses.fetch_sub(1, Ordering::Relaxed);
+                        circle_hold_frames = 4;
+                    }
+                }
+                if cross_hold_frames == 0 && cross_gap_frames == 0 {
+                    let pending = shared.pending_cross_presses.load(Ordering::Relaxed);
+                    if pending > 0 {
+                        shared.pending_cross_presses.fetch_sub(1, Ordering::Relaxed);
+                        cross_hold_frames = 4;
+                    }
+                }
+
+                let mut buttons = shared.ctrl_buttons.load(Ordering::Relaxed);
+                if circle_hold_frames > 0 {
+                    buttons |= screens::PSP_CIRCLE;
+                }
+                if cross_hold_frames > 0 {
+                    buttons |= screens::PSP_CROSS;
+                }
+                cpu.ctrl_buttons = buttons;
+                cpu.ctrl_lx = shared.ctrl_lx.load(Ordering::Relaxed);
+                cpu.ctrl_ly = shared.ctrl_ly.load(Ordering::Relaxed);
+
+                let scale = shared.resolution_scale.load(Ordering::Relaxed).clamp(1, 8);
+                mem.set_scaled_tracking(scale > 1);
+                cpu.ge.set_resolution_scale(scale);
+
+                if shared.on_title_menu.load(Ordering::Relaxed) {
+                    let row = shared.desired_menu_row.swap(u8::MAX, Ordering::AcqRel);
+                    if row <= 3 {
+                        mem.write_u32(0x09F4_FB80, row as u32);
+                    }
+                }
+
+                psp_hle::interp::run_frame(&mut cpu, &mut mem, 300_000);
+                cpu.hle_logs.clear();
+
+                let now = Instant::now();
+                let list_changed = cpu.ge.list_count != last_list_count;
+                let publish_due = last_list_count == u64::MAX
+                    || ((cpu.vblank_wait || list_changed)
+                        && now.duration_since(last_publish_at) >= Duration::from_millis(8));
+                if publish_due {
+                    let stride = cpu.display_buf_width.max(480);
+                    let fb = cpu.display_fb_addr;
+                    let fmt = cpu.display_pixel_format;
+                    let scale_usize = cpu.ge.resolution_scale() as usize;
+                    let size = [480 * scale_usize, 272 * scale_usize];
+                    let total = size[0] * size[1];
+                    scratch_pixels.clear();
+                    scratch_pixels.reserve(total);
+                    if let Some(surface) = cpu.ge.scaled_framebuffer(&mem, fb, stride, fmt) {
+                        scratch_pixels.extend(surface.iter().copied().map(|word| {
+                            egui::Color32::from_rgb(word as u8, (word >> 8) as u8, (word >> 16) as u8)
+                        }));
+                    } else {
+                        for y in 0..272 {
+                            for x in 0..480 {
+                                let word = psp_hle::ge::decode_fb_pixel(&mem, fb, stride, fmt, x, y);
+                                scratch_pixels.push(egui::Color32::from_rgb(
+                                    word as u8,
+                                    (word >> 8) as u8,
+                                    (word >> 16) as u8,
+                                ));
+                            }
+                        }
+                    }
+                    let on_title_menu = screens::menu::detect_title_menu(&scratch_pixels, size[0], scale_usize);
+                    shared.on_title_menu.store(on_title_menu, Ordering::Relaxed);
+                    let on_menu_screen = cpu.ge.non_through_prim_count == last_non_through_prims;
+                    last_non_through_prims = cpu.ge.non_through_prim_count;
+                    shared.on_menu_screen.store(on_menu_screen, Ordering::Relaxed);
+                    if let Ok(mut guard) = shared.fb.lock() {
+                        std::mem::swap(&mut guard.pixels, &mut scratch_pixels);
+                        guard.size = size;
+                        guard.seq = guard.seq.wrapping_add(1);
+                        shared.frame_seq.store(guard.seq, Ordering::Release);
+                    }
+                    last_list_count = cpu.ge.list_count;
+                    last_publish_at = now;
+                }
+
+                if cpu.vblank_wait {
+                    if circle_hold_frames > 0 {
+                        circle_hold_frames -= 1;
+                        if circle_hold_frames == 0 {
+                            circle_gap_frames = 2;
+                        }
+                    } else if circle_gap_frames > 0 {
+                        circle_gap_frames -= 1;
+                    }
+                    if cross_hold_frames > 0 {
+                        cross_hold_frames -= 1;
+                        if cross_hold_frames == 0 {
+                            cross_gap_frames = 2;
+                        }
+                    } else if cross_gap_frames > 0 {
+                        cross_gap_frames -= 1;
+                    }
+                    let interval_us = shared.frame_interval_us.load(Ordering::Relaxed);
+                    if interval_us > 0 {
+                        let iv = Duration::from_micros(interval_us);
+                        let elapsed = last_vblank_at.elapsed();
+                        if elapsed < iv {
+                            std::thread::sleep(iv - elapsed);
+                        }
+                    }
+                    last_vblank_at = Instant::now();
+                }
+            }
+            shared.running.store(false, Ordering::Relaxed);
+        })
+        .expect("spawn emulation worker thread")
 }
 
 struct LauncherApp {
@@ -391,16 +566,48 @@ impl LauncherApp {
                         );
                         self.log("INFO", &msg);
                         self.status_msg = Some(msg);
+                        let scale = self.config.resolution_scale.clamp(1, 8);
+                        mem.set_scaled_tracking(scale > 1);
+                        cpu.ge.set_resolution_scale(scale);
+                        let frame_interval_us = match self.config.fps_target {
+                            config::FpsTarget::Fps30 => 33_333,
+                            config::FpsTarget::Fps60 => 16_667,
+                            config::FpsTarget::Fps120 => 8_333,
+                            config::FpsTarget::Uncapped => 0,
+                        };
+                        let shared = Arc::new(RuntimeShared {
+                            stop: AtomicBool::new(false),
+                            running: AtomicBool::new(cpu.running),
+                            on_title_menu: AtomicBool::new(false),
+                            on_menu_screen: AtomicBool::new(true),
+                            desired_menu_row: AtomicU8::new(u8::MAX),
+                            pending_circle_presses: AtomicU32::new(0),
+                            pending_cross_presses: AtomicU32::new(0),
+                            ctrl_buttons: AtomicU32::new(0),
+                            ctrl_lx: AtomicU8::new(128),
+                            ctrl_ly: AtomicU8::new(128),
+                            resolution_scale: AtomicU32::new(scale),
+                            frame_interval_us: AtomicU64::new(frame_interval_us),
+                            frame_seq: AtomicU64::new(0),
+                            fb: Mutex::new(SharedFramebuffer {
+                                size: [480, 272],
+                                pixels: vec![egui::Color32::from_rgb(10, 12, 16); 480 * 272],
+                                seq: 0,
+                            }),
+                        });
+                        let worker = spawn_emulation_worker(cpu, mem, Arc::clone(&shared));
                         self.runtime = Some(RuntimeSession {
-                            cpu,
-                            mem,
+                            shared,
+                            worker: Some(worker),
                             fb_tex: None,
-                            fb_pixels: vec![egui::Color32::from_rgb(10, 12, 16); 480 * 272],
+                            spare_pixels: Vec::new(),
                             gilrs: Gilrs::new().ok(),
-                            last_frame_at: Instant::now(),
-                            execution_pending: false,
+                            last_presented_seq: u64::MAX,
+                            prev_mouse_buttons: 0,
+                            screen_router: screens::ScreenRouter::default(),
                             window_mode_applied: None,
                             window_aspect_applied: None,
+                            window_resolution_applied: None,
                         });
                         self.game_running_since = Some(Instant::now());
                     }
@@ -529,34 +736,16 @@ impl LauncherApp {
             return;
         };
 
-        let frame_interval = match self.config.fps_target {
-            config::FpsTarget::Fps30 => Some(Duration::from_micros(33_333)),
-            config::FpsTarget::Fps60 => Some(Duration::from_micros(16_667)),
-            config::FpsTarget::Fps120 => Some(Duration::from_micros(8_333)),
-            config::FpsTarget::Uncapped => None,
+        let scale = self.config.resolution_scale.clamp(1, 8);
+        rt.shared.resolution_scale.store(scale, Ordering::Relaxed);
+        let frame_interval_us = match self.config.fps_target {
+            config::FpsTarget::Fps30 => 33_333,
+            config::FpsTarget::Fps60 => 16_667,
+            config::FpsTarget::Fps120 => 8_333,
+            config::FpsTarget::Uncapped => 0,
         };
-        let is_loading_boot = rt.cpu.ge.prim_count < 100;
-        let frame_due = is_loading_boot || rt.execution_pending
-            || frame_interval
-                .map(|iv| rt.last_frame_at.elapsed() >= iv)
-                .unwrap_or(true);
-        if rt.cpu.running && frame_due {
-            if !rt.execution_pending {
-                if let Some(iv) = frame_interval {
-                    let now = Instant::now();
-                    if now.duration_since(rt.last_frame_at) > Duration::from_millis(50) {
-                        rt.last_frame_at = now;
-                    } else {
-                        rt.last_frame_at += iv;
-                    }
-                }
-            }
-            let budget = if is_loading_boot { 1_500_000 } else { 300_000 };
-            psp_hle::interp::run_frame(&mut rt.cpu, &mut rt.mem, budget);
-            rt.execution_pending = rt.cpu.running && !rt.cpu.vblank_wait;
-            rt.cpu.hle_logs.clear();
-        }
-
+        rt.shared.frame_interval_us.store(frame_interval_us, Ordering::Relaxed);
+        let frame_interval = (frame_interval_us > 0).then(|| Duration::from_micros(frame_interval_us));
         let mut close_requested = false;
         let parent_center = ctx.input(|i| i.viewport().outer_rect.map(|r| r.center()));
         let vp_id = egui::ViewportId::from_hash_of("mhp3rd_game_viewport");
@@ -565,8 +754,15 @@ impl LauncherApp {
             AspectRatio::Ultrawide21x9 => (1260.0, 540.0),
             AspectRatio::Stretch => (960.0, 544.0),
         };
+        let custom_resolution = self.config.window_resolution.map(|[width, height]| {
+            [width.clamp(320, 7680), height.clamp(180, 4320)]
+        });
+        let pixels_per_point = ctx.pixels_per_point();
+        let (initial_width, initial_height) = custom_resolution
+            .map(|[width, height]| (width as f32 / pixels_per_point, height as f32 / pixels_per_point))
+            .unwrap_or((initial_width, initial_height));
         let builder = egui::ViewportBuilder::default()
-            .with_title("MHP3rd Unite — Built-in Runtime (480×272)")
+            .with_title(format!("MHP3rd Unite — Built-in Runtime ({}×{})", 480 * scale, 272 * scale))
             .with_inner_size([initial_width, initial_height])
             .with_resizable(true);
 
@@ -574,6 +770,10 @@ impl LauncherApp {
             let mode = self.config.window_mode();
             if rt.window_mode_applied != Some(mode) {
                 rt.window_aspect_applied = None;
+                rt.window_resolution_applied = None;
+                let scale = ctx.pixels_per_point();
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(320.0 / scale, 180.0 / scale)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(7680.0 / scale, 4320.0 / scale)));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(mode == WindowMode::Windowed));
@@ -585,62 +785,67 @@ impl LauncherApp {
                 rt.window_mode_applied = Some(mode);
             }
             let aspect_changed = rt.window_aspect_applied != Some(self.config.aspect_ratio);
-            if mode == WindowMode::Windowed && aspect_changed {
-                let (width, height) = match self.config.aspect_ratio {
+            let resolution_changed = rt.window_resolution_applied != Some(custom_resolution);
+            if mode == WindowMode::Windowed && (aspect_changed || resolution_changed) {
+                let (default_width, default_height) = match self.config.aspect_ratio {
                     AspectRatio::Native16x9 => (960.0, 540.0),
                     AspectRatio::Ultrawide21x9 => (1260.0, 540.0),
                     AspectRatio::Stretch => (960.0, 544.0),
                 };
+                let scale = ctx.pixels_per_point();
+                let (width, height) = custom_resolution
+                    .map(|[width, height]| (width as f32 / scale, height as f32 / scale))
+                    .unwrap_or((default_width, default_height));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(320.0 / scale, 180.0 / scale)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(7680.0 / scale, 4320.0 / scale)));
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(width, height)));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(width, height)));
+                if custom_resolution.is_none() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(width, height)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(width, height)));
+                }
                 if let Some(center) = parent_center {
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
                         center - egui::vec2(width / 2.0, height / 2.0),
                     ));
                 }
                 rt.window_aspect_applied = Some(self.config.aspect_ratio);
+                rt.window_resolution_applied = Some(custom_resolution);
             }
             if ctx.input(|i| i.viewport().close_requested()) {
                 close_requested = true;
             }
 
-            poll_input_to_cpu(
+            let manual_buttons = poll_input_to_cpu(
                 ctx,
                 &self.config,
                 rt.gilrs.as_mut(),
-                &mut rt.cpu,
+                &rt.shared,
             );
 
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                 .show(ctx, |ui| {
-                // Convert 480x272 PSP framebuffer from PspMemory into egui texture
-                let stride = rt.cpu.display_buf_width.max(480);
-                let fb = rt.cpu.display_fb_addr;
-                let fmt = rt.cpu.display_pixel_format;
-                for y in 0..272u32 {
-                    for x in 0..480u32 {
-                        let word = psp_hle::ge::decode_fb_pixel(&rt.mem, fb, stride, fmt, x, y);
-                        let c = if (word & 0x00FF_FFFF) != 0 {
-                            let r = (word & 0xFF) as u8;
-                            let g = ((word >> 8) & 0xFF) as u8;
-                            let b = ((word >> 16) & 0xFF) as u8;
-                            egui::Color32::from_rgb(r, g, b)
+                let latest_seq = rt.shared.frame_seq.load(Ordering::Acquire);
+                if rt.fb_tex.is_none() || latest_seq != rt.last_presented_seq {
+                    let mut upload_img: Option<egui::ColorImage> = None;
+                    if let Ok(mut guard) = rt.shared.fb.lock() {
+                        let pixels = std::mem::take(&mut rt.spare_pixels);
+                        let taken = std::mem::replace(&mut guard.pixels, pixels);
+                        upload_img = Some(egui::ColorImage {
+                            size: guard.size,
+                            pixels: taken,
+                        });
+                        rt.last_presented_seq = guard.seq;
+                    }
+                    if let Some(img) = upload_img {
+                        if let Some(tex) = &mut rt.fb_tex {
+                            tex.set(img, egui::TextureOptions::LINEAR);
                         } else {
-                            egui::Color32::from_rgb(10, 12, 16)
-                        };
-                        rt.fb_pixels[(y * 480 + x) as usize] = c;
+                            rt.fb_tex = Some(ctx.load_texture("psp_fb", img, egui::TextureOptions::LINEAR));
+                        }
                     }
                 }
-                let img = egui::ColorImage {
-                    size: [480, 272],
-                    pixels: rt.fb_pixels.clone(),
-                };
-                let tex = rt.fb_tex.get_or_insert_with(|| {
-                    ctx.load_texture("psp_fb", img.clone(), egui::TextureOptions::NEAREST)
-                });
-                tex.set(img, egui::TextureOptions::NEAREST);
+                let tex = rt.fb_tex.as_ref().expect("framebuffer texture initialized");
 
                 let avail = ui.available_size();
                 let size = match self.config.aspect_ratio {
@@ -662,30 +867,56 @@ impl LauncherApp {
                     egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
+                let (hover_pos, left_click, right_click) = ctx.input(|i| {
+                    (
+                        i.pointer.hover_pos(),
+                        i.pointer.primary_clicked(),
+                        i.pointer.secondary_clicked(),
+                    )
+                });
+                let (mouse_buttons, desired_row) = rt.screen_router.update(
+                    screens::ScreenInput {
+                        ctx,
+                        painter: ui.painter(),
+                        rect,
+                        hover_pos,
+                        left_click,
+                        right_click,
+                        manual_buttons,
+                    },
+                    rt.shared.on_title_menu.load(Ordering::Relaxed),
+                    rt.shared.on_menu_screen.load(Ordering::Relaxed),
+                );
+                if let Some(row) = desired_row {
+                    rt.shared.desired_menu_row.store(row, Ordering::Release);
+                }
+                let rising_mouse = mouse_buttons & !rt.prev_mouse_buttons;
+                if (rising_mouse & screens::PSP_CIRCLE) != 0 {
+                    rt.shared.pending_circle_presses.fetch_add(1, Ordering::Relaxed);
+                }
+                if (rising_mouse & screens::PSP_CROSS) != 0 {
+                    rt.shared.pending_cross_presses.fetch_add(1, Ordering::Relaxed);
+                }
+                rt.prev_mouse_buttons = mouse_buttons;
+                rt.shared.ctrl_buttons.store(
+                    manual_buttons | (mouse_buttons & !(screens::PSP_CIRCLE | screens::PSP_CROSS)),
+                    Ordering::Relaxed,
+                );
             });
 
-            if rt.cpu.running {
-                if rt.execution_pending {
-                    ctx.request_repaint();
-                } else {
-                    match frame_interval {
-                        Some(iv) => ctx.request_repaint_after(
-                            iv.saturating_sub(rt.last_frame_at.elapsed()),
-                        ),
-                        None => ctx.request_repaint(),
-                    }
+            let is_running = rt.shared.running.load(Ordering::Relaxed);
+            if is_running {
+                match frame_interval {
+                    Some(iv) => ctx.request_repaint_after(iv.min(Duration::from_millis(16))),
+                    None => ctx.request_repaint(),
                 }
             }
         });
 
-        if rt.cpu.running {
-            if rt.execution_pending {
-                ctx.request_repaint();
-            } else {
-                match frame_interval {
-                    Some(iv) => ctx.request_repaint_after(iv.saturating_sub(rt.last_frame_at.elapsed())),
-                    None => ctx.request_repaint(),
-                }
+        if rt.shared.running.load(Ordering::Relaxed) {
+            match frame_interval {
+                Some(iv) => ctx.request_repaint_after(iv.min(Duration::from_millis(16))),
+                None => ctx.request_repaint(),
             }
         }
 
@@ -983,8 +1214,7 @@ impl LauncherApp {
                     .spacing([24.0, 10.0])
                     .min_col_width(220.0)
                     .show(ui, |ui| {
-                        ui.label("Internal Resolution (unavailable)");
-                        ui.add_enabled_ui(false, |ui| {
+                        ui.label("Internal Resolution");
                         ui.horizontal(|ui| {
                             changed |= ui
                                 .add(
@@ -1004,7 +1234,6 @@ impl LauncherApp {
                         });
                         ui.end_row();
 
-                        });
                         ui.label("Anti-Aliasing (MSAA, unavailable)");
                         ui.add_enabled_ui(false, |ui| {
                         ui.horizontal(|ui| {
@@ -1015,9 +1244,9 @@ impl LauncherApp {
                                     .changed();
                             }
                         });
+                        });
                         ui.end_row();
 
-                        });
                         ui.label("Anisotropic Filtering (unavailable)");
                         ui.add_enabled_ui(false, |ui| {
                         ui.horizontal(|ui| {
@@ -1028,9 +1257,25 @@ impl LauncherApp {
                                     .changed();
                             }
                         });
+                        });
                         ui.end_row();
 
+                        ui.label("Window Resolution (windowed)");
+                        ui.horizontal(|ui| {
+                            let mut custom = self.config.window_resolution.is_some();
+                            if ui.checkbox(&mut custom, "Custom").changed() {
+                                self.config.window_resolution = custom.then_some([960, 540]);
+                                changed = true;
+                            }
+                            if let Some(size) = &mut self.config.window_resolution {
+                                changed |= ui.add(egui::DragValue::new(&mut size[0]).range(320..=7680).speed(1)).changed();
+                                ui.label("x");
+                                changed |= ui.add(egui::DragValue::new(&mut size[1]).range(180..=4320).speed(1)).changed();
+                                ui.label("px");
+                            }
                         });
+                        ui.end_row();
+
                         ui.label("Frame Rate Limit");
                         ui.horizontal(|ui| {
                             changed |= ui
@@ -1667,8 +1912,8 @@ fn poll_input_to_cpu(
     ctx: &egui::Context,
     config: &LauncherConfig,
     gilrs: Option<&mut Gilrs>,
-    cpu: &mut CpuState,
-) {
+    shared: &RuntimeShared,
+) -> u32 {
     // PSP SceCtrlButtons bitmasks
     const PSP_SELECT: u32 = 0x0000_0001;
     const PSP_START: u32 = 0x0000_0008;
@@ -1750,9 +1995,9 @@ fn poll_input_to_cpu(
         }
     }
 
-    cpu.ctrl_buttons = buttons;
-    cpu.ctrl_lx = lx as u8;
-    cpu.ctrl_ly = ly as u8;
+    shared.ctrl_lx.store(lx as u8, Ordering::Relaxed);
+    shared.ctrl_ly.store(ly as u8, Ordering::Relaxed);
+    buttons
 }
 
 fn settings_card(ui: &mut egui::Ui, width: f32, title: &str, body: impl FnOnce(&mut egui::Ui)) {

@@ -933,13 +933,25 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
                     static MODERN_FONT: OnceLock<Option<FontArc>> = OnceLock::new();
                     let modern_font = MODERN_FONT.get_or_init(|| {
                         let windows = std::env::var_os("WINDIR")?;
-                        let path = std::path::PathBuf::from(windows).join("Fonts").join("segoeui.ttf");
+                        let fonts = std::path::PathBuf::from(windows).join("Fonts");
+                        let path = ["seguisb.ttf", "segoeui.ttf"]
+                            .into_iter()
+                            .map(|name| fonts.join(name))
+                            .find(|p| p.exists())?;
                         FontArc::try_from_vec(std::fs::read(path).ok()?).ok()
                     });
                     if let Some(ch) = char::from_u32(char_code) {
-                        let font = modern_font.as_ref().filter(|f| f.glyph_id(ch).0 != 0).or(font.as_ref());
+                        let modern_ch = if (0xff01..=0xff5e).contains(&char_code) {
+                            char::from_u32(char_code - 0xfee0).unwrap_or(ch)
+                        } else {
+                            ch
+                        };
+                        let modern = modern_font.as_ref().filter(|f| f.glyph_id(modern_ch).0 != 0);
+                        let font = modern.or(font.as_ref());
+                        let ch = if modern.is_some() { modern_ch } else { ch };
                         if let Some(font) = font {
-                        let glyph = font.glyph_id(ch).with_scale_and_position(PxScale::from(14.0), point(0.0, 12.0));
+                        let scale_px = if modern.is_some() { 15.5 } else { 14.0 };
+                        let glyph = font.glyph_id(ch).with_scale_and_position(PxScale::from(scale_px), point(0.0, 12.5));
                         if let Some(outline) = font.outline_glyph(glyph) {
                             let bounds = outline.px_bounds();
                             outline.draw(|x, y, coverage| {
@@ -1107,9 +1119,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             let dst = cpu.gpr[4];
             let val = cpu.gpr[5] as u8;
             let len = cpu.gpr[6].min(16 * 1024 * 1024);
-            for i in 0..len {
-                mem.write_u8(dst.wrapping_add(i), val);
-            }
+            mem.fill_bytes(dst, val, len as usize);
             cpu.gpr[2] = dst;
         }
         _ => {

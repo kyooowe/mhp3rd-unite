@@ -13,6 +13,10 @@ pub struct PspMemory {
     pub scratchpad: Vec<u8>,
     pub vram: Vec<u8>,
     pub ram: Vec<u8>,
+    track_guest_writes: bool,
+    write_generation: u64,
+    vram_page_generation: Vec<u64>,
+    ram_page_generation: Vec<u64>,
 }
 
 impl Default for PspMemory {
@@ -21,6 +25,10 @@ impl Default for PspMemory {
             scratchpad: vec![0; SCRATCHPAD_SIZE],
             vram: vec![0; VRAM_SIZE],
             ram: vec![0; RAM_SIZE],
+            track_guest_writes: false,
+            write_generation: 0,
+            vram_page_generation: vec![0; VRAM_SIZE / 4096],
+            ram_page_generation: vec![0; RAM_SIZE / 4096],
         }
     }
 }
@@ -60,35 +68,67 @@ impl PspMemory {
         }
     }
 
-    pub fn read_u8(&self, vaddr: u32) -> u8 {
-        self.translate(vaddr)
-            .and_then(|(buf, off)| buf.get(off).copied())
-            .unwrap_or(0)
+    pub fn set_scaled_tracking(&mut self, enabled: bool) {
+        self.track_guest_writes = enabled;
     }
 
-    pub fn read_u16(&self, vaddr: u32) -> u16 {
-        self.translate(vaddr)
-            .and_then(|(buf, off)| buf.get(off..off + 2))
-            .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
-            .unwrap_or(0)
+    /// Returns the last guest write affecting the page containing this address.
+    pub fn page_generation(&self, vaddr: u32) -> u64 {
+        let addr = vaddr & 0x1fff_ffff;
+        if let Some(offset) = addr.checked_sub(VRAM_BASE) {
+            if let Some(generation) = self.vram_page_generation.get(offset as usize / 4096) {
+                return *generation;
+            }
+        }
+        if let Some(offset) = addr.checked_sub(RAM_BASE) {
+            if let Some(generation) = self.ram_page_generation.get(offset as usize / 4096) {
+                return *generation;
+            }
+        }
+        0
     }
 
-    pub fn read_u32(&self, vaddr: u32) -> u32 {
-        self.translate(vaddr)
-            .and_then(|(buf, off)| buf.get(off..off + 4))
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            .unwrap_or(0)
-    }
-
-    pub fn write_u8(&mut self, vaddr: u32, val: u8) {
-        if let Some((buf, off)) = self.translate_mut(vaddr) {
-            if let Some(slot) = buf.get_mut(off) {
-                *slot = val;
+    fn mark_guest_write(&mut self, vaddr: u32, len: u32) {
+        if !self.track_guest_writes {
+            return;
+        }
+        self.write_generation = self.write_generation.wrapping_add(1).max(1);
+        let generation = self.write_generation;
+        for addr in [vaddr, vaddr.wrapping_add(len.saturating_sub(1))] {
+            let addr = addr & 0x1fff_ffff;
+            if let Some(offset) = addr.checked_sub(VRAM_BASE) {
+                if let Some(slot) = self.vram_page_generation.get_mut(offset as usize / 4096) {
+                    *slot = generation;
+                    continue;
+                }
+            }
+            if let Some(offset) = addr.checked_sub(RAM_BASE) {
+                if let Some(slot) = self.ram_page_generation.get_mut(offset as usize / 4096) {
+                    *slot = generation;
+                }
             }
         }
     }
 
-    pub fn write_u16(&mut self, vaddr: u32, val: u16) {
+    /// Graphics writes update native memory without marking it as a guest edit.
+    pub(crate) fn fill_graphics_row(&mut self, vaddr: u32, count: usize, pixel: &[u8]) -> bool {
+        let Some(bytes) = count.checked_mul(pixel.len()) else {
+            return false;
+        };
+        if let Some((buf, off)) = self.translate_mut(vaddr) {
+            if let Some(end) = off.checked_add(bytes) {
+                if let Some(row) = buf.get_mut(off..end) {
+                    for dst in row.chunks_exact_mut(pixel.len()) {
+                        dst.copy_from_slice(pixel);
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn write_graphics_u16(&mut self, vaddr: u32, val: u16) {
         if let Some((buf, off)) = self.translate_mut(vaddr) {
             if let Some(slice) = buf.get_mut(off..off + 2) {
                 slice.copy_from_slice(&val.to_le_bytes());
@@ -96,7 +136,114 @@ impl PspMemory {
         }
     }
 
+    pub(crate) fn write_graphics_u32(&mut self, vaddr: u32, val: u32) {
+        if let Some((buf, off)) = self.translate_mut(vaddr) {
+            if let Some(slice) = buf.get_mut(off..off + 4) {
+                slice.copy_from_slice(&val.to_le_bytes());
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn mark_ram_write(&mut self, ram_off: usize, len: usize) {
+        self.write_generation = self.write_generation.wrapping_add(1).max(1);
+        let generation = self.write_generation;
+        let first_page = ram_off >> 12;
+        self.ram_page_generation[first_page] = generation;
+        let last_page = (ram_off + len - 1) >> 12;
+        if last_page != first_page {
+            self.ram_page_generation[last_page] = generation;
+        }
+    }
+
+    #[inline(always)]
+    pub fn read_u8(&self, vaddr: u32) -> u8 {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        let ram_off = paddr.wrapping_sub(RAM_BASE) as usize;
+        if ram_off < RAM_SIZE {
+            return self.ram[ram_off];
+        }
+        self.translate(vaddr)
+            .and_then(|(buf, off)| buf.get(off).copied())
+            .unwrap_or(0)
+    }
+
+    #[inline(always)]
+    pub fn read_u16(&self, vaddr: u32) -> u16 {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        let ram_off = paddr.wrapping_sub(RAM_BASE) as usize;
+        if ram_off <= RAM_SIZE - 2 {
+            return u16::from_le_bytes(self.ram[ram_off..ram_off + 2].try_into().unwrap());
+        }
+        self.translate(vaddr)
+            .and_then(|(buf, off)| buf.get(off..off + 2))
+            .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+            .unwrap_or(0)
+    }
+
+    #[inline(always)]
+    pub fn read_u32(&self, vaddr: u32) -> u32 {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        let ram_off = paddr.wrapping_sub(RAM_BASE) as usize;
+        if ram_off <= RAM_SIZE - 4 {
+            return u32::from_le_bytes(self.ram[ram_off..ram_off + 4].try_into().unwrap());
+        }
+        self.translate(vaddr)
+            .and_then(|(buf, off)| buf.get(off..off + 4))
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .unwrap_or(0)
+    }
+
+    #[inline(always)]
+    pub fn write_u8(&mut self, vaddr: u32, val: u8) {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        let ram_off = paddr.wrapping_sub(RAM_BASE) as usize;
+        if ram_off < RAM_SIZE {
+            if self.track_guest_writes {
+                self.mark_ram_write(ram_off, 1);
+            }
+            self.ram[ram_off] = val;
+            return;
+        }
+        self.mark_guest_write(vaddr, 1);
+        if let Some((buf, off)) = self.translate_mut(vaddr) {
+            if let Some(slot) = buf.get_mut(off) {
+                *slot = val;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn write_u16(&mut self, vaddr: u32, val: u16) {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        let ram_off = paddr.wrapping_sub(RAM_BASE) as usize;
+        if ram_off <= RAM_SIZE - 2 {
+            if self.track_guest_writes {
+                self.mark_ram_write(ram_off, 2);
+            }
+            self.ram[ram_off..ram_off + 2].copy_from_slice(&val.to_le_bytes());
+            return;
+        }
+        self.mark_guest_write(vaddr, 2);
+        if let Some((buf, off)) = self.translate_mut(vaddr) {
+            if let Some(slice) = buf.get_mut(off..off + 2) {
+                slice.copy_from_slice(&val.to_le_bytes());
+            }
+        }
+    }
+
+    #[inline(always)]
     pub fn write_u32(&mut self, vaddr: u32, val: u32) {
+        let paddr = vaddr & 0x1FFF_FFFF;
+        let ram_off = paddr.wrapping_sub(RAM_BASE) as usize;
+        if ram_off <= RAM_SIZE - 4 {
+            if self.track_guest_writes {
+                self.mark_ram_write(ram_off, 4);
+            }
+            self.ram[ram_off..ram_off + 4].copy_from_slice(&val.to_le_bytes());
+            return;
+        }
+        self.mark_guest_write(vaddr, 4);
         if let Some((buf, off)) = self.translate_mut(vaddr) {
             if let Some(slice) = buf.get_mut(off..off + 4) {
                 slice.copy_from_slice(&val.to_le_bytes());
@@ -105,8 +252,57 @@ impl PspMemory {
     }
 
     pub fn write_bytes(&mut self, vaddr: u32, src: &[u8]) {
-        for (i, &b) in src.iter().enumerate() {
-            self.write_u8(vaddr.wrapping_add(i as u32), b);
+        if src.is_empty() {
+            return;
+        }
+        let copied = if let Some((buf, off)) = self.translate_mut(vaddr) {
+            off.checked_add(src.len())
+                .and_then(|end| buf.get_mut(off..end))
+                .map(|dst| dst.copy_from_slice(src))
+                .is_some()
+        } else {
+            false
+        };
+        if copied {
+            self.mark_guest_range(vaddr, src.len());
+        } else {
+            for (i, &b) in src.iter().enumerate() {
+                self.write_u8(vaddr.wrapping_add(i as u32), b);
+            }
+        }
+    }
+
+    pub fn fill_bytes(&mut self, vaddr: u32, val: u8, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let filled = if let Some((buf, off)) = self.translate_mut(vaddr) {
+            off.checked_add(len)
+                .and_then(|end| buf.get_mut(off..end))
+                .map(|dst| dst.fill(val))
+                .is_some()
+        } else {
+            false
+        };
+        if filled {
+            self.mark_guest_range(vaddr, len);
+        } else {
+            for i in 0..len {
+                self.write_u8(vaddr.wrapping_add(i as u32), val);
+            }
+        }
+    }
+
+    fn mark_guest_range(&mut self, vaddr: u32, len: usize) {
+        if !self.track_guest_writes || len == 0 {
+            return;
+        }
+        let mut offset = 0usize;
+        while offset < len {
+            let addr = vaddr.wrapping_add(offset as u32);
+            self.mark_guest_write(addr, 1);
+            let to_next_page = 4096 - (addr as usize & 4095);
+            offset = offset.saturating_add(to_next_page);
         }
     }
 
@@ -122,5 +318,38 @@ impl PspMemory {
                 self.write_bytes(seg.vaddr, &raw[start..end]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_writes_track_every_touched_page() {
+        let mut mem = PspMemory::new();
+        mem.set_scaled_tracking(true);
+        let start = VRAM_BASE + 4090;
+        mem.write_bytes(start | 0x4000_0000, &[1; 8200]);
+        for page in [VRAM_BASE, VRAM_BASE + 4096, VRAM_BASE + 8192, VRAM_BASE + 12288] {
+            assert_ne!(mem.page_generation(page), 0);
+        }
+        assert_eq!(mem.read_u8(start), 1);
+        assert_eq!(mem.read_u8(start + 8199), 1);
+        mem.fill_bytes(start, 0x7f, 8200);
+        assert_eq!(mem.read_u8(start), 0x7f);
+        assert_eq!(mem.read_u8(start + 8199), 0x7f);
+    }
+
+    #[test]
+    fn bulk_writes_preserve_partial_out_of_range_behavior() {
+        let mut mem = PspMemory::new();
+        let start = VRAM_BASE + VRAM_SIZE as u32 - 2;
+        mem.write_bytes(start, &[1, 2, 3, 4]);
+        assert_eq!(mem.read_u8(start), 1);
+        assert_eq!(mem.read_u8(start + 1), 2);
+        mem.fill_bytes(start, 9, 4);
+        assert_eq!(mem.read_u8(start), 9);
+        assert_eq!(mem.read_u8(start + 1), 9);
     }
 }

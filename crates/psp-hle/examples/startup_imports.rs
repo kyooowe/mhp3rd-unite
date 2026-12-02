@@ -1,0 +1,1 @@
+fn main(){let b=std::fs::read("extracted/NPJB40001/PSP_GAME/SYSDIR/EBOOT_DEC.BIN").unwrap(); let e=psp_elf::PspElf::parse(&b).unwrap();for imp in e.imports {for (i,n) in imp.nids.iter().enumerate(){let a=imp.stub_addr+i as u32*8;if a==0x089657b0||a==0x08965890{println!("{a:08x} {} {n:08x} {}",imp.library,psp_hle::nid::nid_name(*n));}}}}

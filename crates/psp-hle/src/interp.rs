@@ -8,9 +8,16 @@ pub fn run_frame(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> u
     cpu.vblank_wait = false;
     let mut steps = 0usize;
     while cpu.running && !cpu.vblank_wait && steps < max_steps {
-        step(cpu, mem);
-        steps += 1;
-        if steps % 50_000 == 0 {
+        let chunk = (max_steps - steps).min(300_000);
+        let start_steps = steps;
+        for _ in 0..chunk {
+            if !cpu.running || cpu.vblank_wait {
+                break;
+            }
+            step(cpu, mem);
+            steps += 1;
+        }
+        if cpu.running && !cpu.vblank_wait && (steps - start_steps) == 300_000 {
             cpu.yield_thread();
         }
     }
@@ -102,7 +109,7 @@ pub fn step(cpu: &mut CpuState, mem: &mut PspMemory) {
     }
 
     // Check if PC is an imported PSP stub address
-    if let Some(&nid) = cpu.nid_map.get(&pc) {
+    if let Some(nid) = cpu.lookup_nid(pc) {
         cpu.switched_thread = false;
         cpu.dispatch_nid(nid, mem);
         if !cpu.switched_thread {
@@ -114,7 +121,8 @@ pub fn step(cpu: &mut CpuState, mem: &mut PspMemory) {
 
     // Guard against jumping into unmapped memory
     let paddr = pc & 0x1FFF_FFFF;
-    if paddr < RAM_BASE || (paddr - RAM_BASE) as usize >= RAM_SIZE {
+    let ram_off = paddr.wrapping_sub(RAM_BASE) as usize;
+    if ram_off > RAM_SIZE - 4 {
         cpu.hle_logs.push(format!(
             "[CPU] Halted: PC out of RAM bounds @ 0x{pc:08X} (th={:?}, ra=0x{:08X}, sp=0x{:08X}, s1=0x{:08X}, s6=0x{:08X}, s7=0x{:08X})",
             cpu.current_thread_idx, cpu.gpr[31], cpu.gpr[29], cpu.gpr[17], cpu.gpr[22], cpu.gpr[23]
@@ -123,13 +131,17 @@ pub fn step(cpu: &mut CpuState, mem: &mut PspMemory) {
         return;
     }
 
-    let word = mem.read_u32(pc);
+    let word = u32::from_le_bytes(mem.ram[ram_off..ram_off + 4].try_into().unwrap());
     let insn = decode_cached(cpu, pc, word);
     cpu.insn_count += 1;
 
     if insn.has_delay_slot() {
         let next_pc = pc.wrapping_add(4);
-        let delay_word = mem.read_u32(next_pc);
+        let delay_word = if ram_off + 8 <= RAM_SIZE {
+            u32::from_le_bytes(mem.ram[ram_off + 4..ram_off + 8].try_into().unwrap())
+        } else {
+            mem.read_u32(next_pc)
+        };
         let delay_insn = decode_cached(cpu, next_pc, delay_word);
 
         let (taken, target) = eval_branch_target(cpu, pc, insn);
@@ -245,7 +257,19 @@ fn exec_simple(cpu: &mut CpuState, mem: &mut PspMemory, pc: u32, insn: Insn) {
             cpu.gpr[rt as usize] = cpu.gpr[rs as usize].wrapping_add(imm as i32 as u32);
         }
         Insn::Addu { rd, rs, rt } => {
-            cpu.gpr[rd as usize] = cpu.gpr[rs as usize].wrapping_add(cpu.gpr[rt as usize]);
+            let ptr = cpu.gpr[rs as usize];
+            // MHP3rd's menu skips a leading marker. Some translated labels begin
+            // with a full-width Latin letter instead, which must remain visible.
+            let translated_menu_label = matches!(pc, 0x0a003070 | 0x0a0031c8)
+                && cpu.gpr[rt as usize] == 3
+                && mem.read_u8(ptr) == 0xef
+                && mem.read_u8(ptr.wrapping_add(1)) == 0xbc
+                && (0xa1..=0xba).contains(&mem.read_u8(ptr.wrapping_add(2)));
+            cpu.gpr[rd as usize] = if translated_menu_label {
+                ptr
+            } else {
+                ptr.wrapping_add(cpu.gpr[rt as usize])
+            };
         }
         Insn::Subu { rd, rs, rt } => {
             cpu.gpr[rd as usize] = cpu.gpr[rs as usize].wrapping_sub(cpu.gpr[rt as usize]);
@@ -728,5 +752,32 @@ fn exec_vfpu_raw(cpu: &mut CpuState, op: u8, word: u32) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod menu_text_tests {
+    use super::*;
+
+    #[test]
+    fn translated_menu_labels_keep_their_first_letter() {
+        let mut cpu = CpuState::new();
+        let mut mem = PspMemory::new();
+        let ptr = RAM_BASE + 0x100;
+        let instruction = Insn::Addu { rd: 16, rs: 16, rt: 2 };
+        mem.write_bytes(ptr, &[0xef, 0xbc, 0xae]);
+        cpu.gpr[2] = 3;
+        for pc in [0x0a003070, 0x0a0031c8] {
+            cpu.gpr[16] = ptr;
+            exec_simple(&mut cpu, &mut mem, pc, instruction);
+            assert_eq!(cpu.gpr[16], ptr);
+        }
+        cpu.gpr[16] = ptr;
+        exec_simple(&mut cpu, &mut mem, 0x0a003074, instruction);
+        assert_eq!(cpu.gpr[16], ptr + 3);
+        mem.write_bytes(ptr, &[0xe3, 0x80, 0x80]);
+        cpu.gpr[16] = ptr;
+        exec_simple(&mut cpu, &mut mem, 0x0a003070, instruction);
+        assert_eq!(cpu.gpr[16], ptr + 3);
     }
 }

@@ -92,6 +92,7 @@ impl Default for KeyBindings {
 pub struct LauncherConfig {
     pub iso_path: Option<PathBuf>,
     pub resolution_scale: u32,
+    pub window_resolution: Option<[u32; 2]>,
     pub msaa_samples: u32,
     pub anisotropic_filtering: u32,
     pub fullscreen: bool,
@@ -115,6 +116,7 @@ impl Default for LauncherConfig {
         Self {
             iso_path: None,
             resolution_scale: 4,
+            window_resolution: None,
             msaa_samples: 4,
             anisotropic_filtering: 8,
             fullscreen: false,
