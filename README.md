@@ -19,6 +19,57 @@ A native Rust **Monster Hunter Portable 3rd** launcher, PSP disc/ELF inspector, 
 | `crates/psp-hle` | PSP user-mode memory map (`0x08000000` RAM, `0x04000000` VRAM, `0x00010000` scratchpad), fast NID HLE dispatch, Allegrex interpreter, and resolution-scaled GE software renderer |
 | `crates/mhp3rd-launcher` | `eframe`/`egui` desktop launcher, settings/mods/save manager, Recomp Lab, dedicated emulation worker thread, and modular `screens/` viewport handlers |
 
+### Folder Structure
+
+```text
+mhp3rd-unite/
+├── Cargo.toml                          # Workspace manifest
+├── mhp3rd-unite.toml                   # Saved launcher & control settings
+├── assets/                             # Launcher banner & static assets
+├── mods/                               # Virtual mod packages (mod.toml)
+├── savedata/                           # PSP/PPSSPP save slots & backups
+└── crates/
+    ├── allegrex/src/
+    │   ├── lib.rs                      # Crate root
+    │   ├── decode.rs                   # MIPS32r2 / Allegrex / VFPU decoder
+    │   └── lifter.rs                   # Static Rust lifter
+    ├── psp-decrypt/src/
+    │   └── lib.rs                      # ~PSP KIRK CMD1/7 & PRX decrypter
+    ├── psp-elf/src/
+    │   └── lib.rs                      # PSP ELF, module info & NID stub parser
+    ├── psp-iso/src/
+    │   ├── lib.rs                      # Disc inspection & extraction API
+    │   ├── iso9660.rs                  # ISO9660 & CISO (.cso) reader
+    │   ├── sfo.rs                      # PARAM.SFO parser
+    │   └── eboot.rs                    # EBOOT.BIN format detector
+    ├── psp-hle/
+    │   ├── src/
+    │   │   ├── lib.rs                  # HLE crate root
+    │   │   ├── cpu.rs                  # CpuState, threads & flat NID lookup
+    │   │   ├── memory.rs               # RAM/VRAM/Scratchpad & page tracking
+    │   │   ├── interp.rs               # Allegrex interpreter loop
+    │   │   ├── nid.rs                  # PSP syscall/NID HLE & font rendering
+    │   │   └── ge.rs                   # Software GE renderer, 1x–8x scaling & texture upscaler
+    │   └── examples/
+    │       ├── measure_splashes.rs     # Splash-to-title performance benchmark
+    │       └── startup_imports.rs      # EBOOT import stub inspector
+    └── mhp3rd-launcher/src/
+        ├── main.rs                     # egui app, worker thread & runtime viewport
+        ├── config.rs                   # LauncherConfig & keybindings
+        ├── mods.rs                     # ./mods/ scanner
+        ├── saves.rs                    # ./savedata/ manager
+        └── screens/
+            ├── mod.rs                  # ScreenRouter, GameScreen & ButtonPulseQueue
+            ├── intro.rs                # Intro / splash & title screen handler
+            ├── character_creation.rs   # Character creation screen handler
+            └── menu/
+                ├── mod.rs              # Main oval menu, Yukumo highlight & cursor sync
+                ├── new_game.rs         # New Game submenu handler
+                ├── continue_game.rs    # Continue / save slot handler
+                ├── options.rs          # Options submenu handler
+                └── download.rs         # Download submenu handler
+```
+
 ## Launcher Features
 
 - **ISO / CSO Picker & Drag-and-Drop**: Validates `PARAM.SFO` Disc IDs, previews `ICON0.PNG`, and caches extracted system/PRX files and `DATA.BIN` with a live progress bar.
