@@ -1,7 +1,7 @@
 use ab_glyph::{Font, FontArc, PxScale, point};
 use std::sync::OnceLock;
 
-use crate::cpu::{CpuState, OpenFile, HEAP_END};
+use crate::cpu::{CpuState, OpenFile, OpeningMovieSkip, HEAP_END};
 use crate::memory::PspMemory;
 
 /// Well-known PSP NIDs used by Monster Hunter Portable 3rd and standard PSP games.
@@ -16,6 +16,9 @@ pub const NID_SCE_UMD_WAIT_DRIVE_STAT_CB: u32 = 0x2062_8E6F;
 pub const NID_SCE_UMD_CHECK_MEDIUM: u32 = 0x46EB_B729;
 pub const NID_SCE_KERNEL_GET_THREAD_ID: u32 = 0x293B_45B8;
 pub const NID_SCE_KERNEL_CREATE_SEMA: u32 = 0xD6DA_4BA1;
+pub const NID_SCE_KERNEL_CREATE_MUTEX: u32 = 0xB7D0_98C6;
+pub const NID_SCE_KERNEL_LOCK_MUTEX: u32 = 0xB011_B11F;
+pub const NID_SCE_KERNEL_UNLOCK_MUTEX: u32 = 0x6B30_100F;
 pub const NID_SCE_KERNEL_WAIT_SEMA: u32 = 0x4E3A_1105;
 pub const NID_SCE_KERNEL_WAIT_SEMA_CB: u32 = 0x6D21_2BAC;
 pub const NID_SCE_KERNEL_CLEAR_EF: u32 = 0x8123_46E4;
@@ -54,6 +57,10 @@ pub const NID_SCE_UTILITY_SAVEDATA_INIT: u32 = 0x50C4_CD57;
 pub const NID_SCE_UTILITY_SAVEDATA_GET_STATUS: u32 = 0x8874_DBE0;
 pub const NID_SCE_UTILITY_SAVEDATA_UPDATE: u32 = 0xD4B9_5FFB;
 pub const NID_SCE_UTILITY_SAVEDATA_SHUTDOWN: u32 = 0x9790_B33C;
+pub const NID_SCE_UTILITY_OSK_INIT: u32 = 0xF626_9B82;
+pub const NID_SCE_UTILITY_OSK_GET_STATUS: u32 = 0xF3F7_6017;
+pub const NID_SCE_UTILITY_OSK_UPDATE: u32 = 0x4B85_C861;
+pub const NID_SCE_UTILITY_OSK_SHUTDOWN: u32 = 0x3DFA_EBA9;
 pub const NID_SCE_GE_LIST_ENQUEUE: u32 = 0xAB49_E76A;
 pub const NID_SCE_GE_LIST_SYNC: u32 = 0x0344_4EB4;
 pub const NID_SCE_GE_DRAW_SYNC: u32 = 0xB287_BD61;
@@ -102,6 +109,7 @@ pub const NID_SCE_KERNEL_GET_MODULE_ID_BY_ADDR: u32 = 0xD8B7_3127;
 pub const NID_SCE_KERNEL_CHANGE_CURRENT_THREAD_ATTR: u32 = 0xEA74_8E31;
 pub const NID_SYSMEM_FE707FDF: u32 = 0xFE70_7FDF;
 pub const NID_SYSMEM_DB83A952: u32 = 0xDB83_A952;
+pub const NID_SCE_KERNEL_FREE_MEMORY_BLOCK: u32 = 0x50F6_1D8A;
 pub const NID_SCE_KERNEL_SET_COMPILED_SDK_VER: u32 = 0x1B42_17BC;
 pub const NID_SCE_KERNEL_SET_COMPILER_VER: u32 = 0xF77D_77CB;
 pub const NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD: u32 = 0x3AD5_8B8C;
@@ -122,11 +130,24 @@ pub const NID_SCE_SAS_SET_KEY_OFF: u32 = 0xA0CF_2FA4;
 pub const NID_SCE_SAS_CORE: u32 = 0xA358_9D81;
 pub const NID_SCE_SAS_GET_END_FLAG: u32 = 0x68A4_6B95;
 pub const NID_SCE_KERNEL_POLL_SEMA: u32 = 0x58B1_F937;
+pub const NID_SCE_KERNEL_POLL_EF: u32 = 0x30FD_48F0;
+pub const NID_SCE_KERNEL_EXIT_THREAD: u32 = 0xAA73_C935;
 pub const NID_SCE_KERNEL_DELAY_THREAD_US: u32 = 0xCEAD_EB47;
 pub const NID_SCE_KERNEL_START_VTIMER: u32 = 0xC68D_9437;
+pub const NID_SCE_MPEG_GET_ATRAC_AU: u32 = 0xE1CE_83A7;
+pub const NID_SCE_MPEG_GET_AVC_AU: u32 = 0xFE24_6728;
+pub const NID_SCE_MPEG_DELETE: u32 = 0x606A_4649;
+pub const NID_SCE_MPEG_ATRAC_DECODE: u32 = 0x800C_44DF;
 
 pub fn nid_name(nid: u32) -> &'static str {
     match nid {
+        NID_SCE_KERNEL_CREATE_MUTEX => "sceKernelCreateMutex",
+        NID_SCE_KERNEL_LOCK_MUTEX => "sceKernelLockMutex",
+        NID_SCE_KERNEL_UNLOCK_MUTEX => "sceKernelUnlockMutex",
+        NID_SCE_UTILITY_OSK_INIT => "sceUtilityOskInitStart",
+        NID_SCE_UTILITY_OSK_GET_STATUS => "sceUtilityOskGetStatus",
+        NID_SCE_UTILITY_OSK_UPDATE => "sceUtilityOskUpdate",
+        NID_SCE_UTILITY_OSK_SHUTDOWN => "sceUtilityOskShutdownStart",
         NID_SCE_KERNEL_EXIT_GAME => "sceKernelExitGame",
         NID_SCE_KERNEL_CREATE_THREAD => "sceKernelCreateThread",
         NID_SCE_KERNEL_START_THREAD => "sceKernelStartThread",
@@ -222,8 +243,9 @@ pub fn nid_name(nid: u32) -> &'static str {
         NID_SCE_KERNEL_CREATE_VTIMER => "sceKernelCreateVTimer",
         NID_SCE_KERNEL_GET_MODULE_ID_BY_ADDR => "sceKernelGetModuleIdByAddress",
         NID_SCE_KERNEL_CHANGE_CURRENT_THREAD_ATTR => "sceKernelChangeCurrentThreadAttr",
-        NID_SYSMEM_FE707FDF => "SysMemUserForUser_FE707FDF",
-        NID_SYSMEM_DB83A952 => "SysMemUserForUser_DB83A952",
+        NID_SYSMEM_FE707FDF => "sceKernelAllocMemoryBlock",
+        NID_SYSMEM_DB83A952 => "sceKernelGetMemoryBlockAddr",
+        NID_SCE_KERNEL_FREE_MEMORY_BLOCK => "sceKernelFreeMemoryBlock",
         NID_SCE_KERNEL_SET_COMPILED_SDK_VER => "sceKernelSetCompiledSdkVersion603_605",
         NID_SCE_KERNEL_SET_COMPILER_VER => "sceKernelSetCompilerVersion",
         NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD => "sceKernelSuspendDispatchThread",
@@ -244,14 +266,72 @@ pub fn nid_name(nid: u32) -> &'static str {
         NID_SCE_SAS_CORE => "__sceSasCore",
         NID_SCE_SAS_GET_END_FLAG => "__sceSasGetEndFlag",
         NID_SCE_KERNEL_POLL_SEMA => "sceKernelPollSema",
+        NID_SCE_KERNEL_POLL_EF => "sceKernelPollEventFlag",
+        NID_SCE_KERNEL_EXIT_THREAD => "sceKernelExitThread",
         NID_SCE_KERNEL_DELAY_THREAD_US => "sceKernelDelayThread",
         NID_SCE_KERNEL_START_VTIMER => "sceKernelStartVTimer",
+        NID_SCE_MPEG_GET_ATRAC_AU => "sceMpegGetAtracAu",
+        NID_SCE_MPEG_GET_AVC_AU => "sceMpegGetAvcAu",
+        NID_SCE_MPEG_DELETE => "sceMpegDelete",
+        NID_SCE_MPEG_ATRAC_DECODE => "sceMpegAtracDecode",
         _ => "unknown_nid",
     }
 }
 
 pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
     match nid {
+        NID_SCE_KERNEL_CREATE_MUTEX => {
+            let id = cpu.next_block_id;
+            cpu.next_block_id += 1;
+            let count = cpu.gpr[6];
+            cpu.mutexes.insert(id, crate::cpu::PspMutex {
+                owner: if count != 0 { cpu.current_thread_idx } else { None },
+                count,
+                recursive: cpu.gpr[5] & 0x200 != 0,
+            });
+            cpu.gpr[2] = id;
+        }
+        NID_SCE_KERNEL_LOCK_MUTEX => {
+            let id = cpu.gpr[4];
+            let count = cpu.gpr[5];
+            let Some(mutex) = cpu.mutexes.get_mut(&id) else { cpu.gpr[2] = 0x8002_01C3; return; };
+            if count == 0 || (!mutex.recursive && count != 1) { cpu.gpr[2] = 0x8002_00D2; return; }
+            if mutex.count == 0 {
+                mutex.owner = cpu.current_thread_idx;
+                mutex.count = count;
+                cpu.gpr[2] = 0;
+            } else if mutex.owner == cpu.current_thread_idx {
+                if !mutex.recursive { cpu.gpr[2] = 0x8002_01C8; }
+                else if let Some(total) = mutex.count.checked_add(count) { mutex.count = total; cpu.gpr[2] = 0; }
+                else { cpu.gpr[2] = 0x8002_01C6; }
+            } else if let Some(cur) = cpu.current_thread_idx {
+                cpu.threads[cur].waiting_mutex = Some((id, count));
+                cpu.gpr[2] = 0;
+                cpu.yield_thread_from_stub();
+            } else { cpu.gpr[2] = 0x8002_01C4; }
+        }
+        NID_SCE_KERNEL_UNLOCK_MUTEX => {
+            let id = cpu.gpr[4];
+            let count = cpu.gpr[5];
+            let Some(mutex) = cpu.mutexes.get_mut(&id) else { cpu.gpr[2] = 0x8002_01C3; return; };
+            if mutex.count == 0 || mutex.owner != cpu.current_thread_idx { cpu.gpr[2] = 0x8002_01C5; return; }
+            if count == 0 || count > mutex.count { cpu.gpr[2] = 0x8002_01C7; return; }
+            mutex.count -= count;
+            if mutex.count == 0 {
+                mutex.owner = None;
+                if let Some((index, thread)) = cpu.threads.iter_mut().enumerate().find(|(_, t)| t.waiting_mutex.is_some_and(|(wid, _)| wid == id)) {
+                    let (_, need) = thread.waiting_mutex.take().unwrap();
+                    mutex.owner = Some(index);
+                    mutex.count = need;
+                    thread.gpr[2] = 0;
+                }
+            }
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_UTILITY_OSK_INIT => cpu.gpr[2] = cpu.osk.init(mem, cpu.gpr[4]),
+        NID_SCE_UTILITY_OSK_GET_STATUS => cpu.gpr[2] = cpu.osk.status(mem),
+        NID_SCE_UTILITY_OSK_UPDATE => cpu.gpr[2] = 0,
+        NID_SCE_UTILITY_OSK_SHUTDOWN => cpu.gpr[2] = cpu.osk.shutdown(mem),
         NID_SCE_KERNEL_EXIT_GAME => {
             cpu.running = false;
             cpu.gpr[2] = 0;
@@ -270,12 +350,20 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
                 entry,
                 gpr,
                 fpr: [0.0; 32],
+                vfpu: [0.0; 128],
+                vfpu_prefix: [0xe4, 0xe4, 0],
+                vfpu_cc: 0,
+                fcr31_cc: false,
+                fcr31: 0,
                 lo: 0,
                 hi: 0,
                 pc: entry,
                 started: false,
                 waiting_sema: None,
                 waiting_ef: None,
+                waiting_mutex: None,
+                waiting_frame: false,
+                waiting_vblank: false,
             });
             cpu.hle_logs.push(format!(
                 "[HLE] sceKernelCreateThread(entry=0x{entry:08X}) -> thid={thid}"
@@ -308,25 +396,46 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             }
             cpu.gpr[2] = 0;
         }
-        NID_SCE_KERNEL_ALLOC_PART_MEM => {
-            let size = cpu.gpr[7].max(16);
-            let aligned = (size + 15) & !15;
-            if cpu.heap_next.saturating_add(aligned) <= HEAP_END {
+        NID_SCE_KERNEL_ALLOC_PART_MEM | NID_SYSMEM_FE707FDF => {
+            // The newer SysMem API takes size in a2, whereas the partition
+            // API takes it in a3. Both must return a real block UID.
+            let size = if nid == NID_SYSMEM_FE707FDF {
+                cpu.gpr[6]
+            } else {
+                cpu.gpr[7].max(16)
+            };
+            let end = size.checked_add(15)
+                .map(|n| n & !15)
+                .and_then(|aligned| cpu.heap_next.checked_add(aligned));
+            if let Some(end) = end.filter(|&end| size != 0 && end <= HEAP_END) {
                 let addr = cpu.heap_next;
-                cpu.heap_next += aligned;
+                cpu.heap_next = end;
                 let id = cpu.next_block_id;
                 cpu.next_block_id += 1;
                 cpu.mem_blocks.insert(id, addr);
                 cpu.gpr[2] = id;
             } else {
-                cpu.gpr[2] = 0x8002_00D9u32; // SCE_KERNEL_ERROR_NO_MEMORY
+                cpu.gpr[2] = 0x8002_00D9u32; // SCE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED
             }
         }
         NID_SCE_KERNEL_GET_BLOCK_HEAD_ADDR => {
             let id = cpu.gpr[4];
             cpu.gpr[2] = cpu.mem_blocks.get(&id).copied().unwrap_or(0);
         }
-        NID_SCE_KERNEL_FREE_PART_MEM => {
+        NID_SYSMEM_DB83A952 => {
+            // sceKernelGetMemoryBlockAddr(uid, &address) returns a status,
+            // not the address itself. Leaving this output untouched made
+            // MHP3rd initialize its character-model heap at address zero.
+            let id = cpu.gpr[4];
+            let out = cpu.gpr[5];
+            if let Some(&addr) = cpu.mem_blocks.get(&id) {
+                mem.write_u32(out, addr);
+                cpu.gpr[2] = 0;
+            } else {
+                cpu.gpr[2] = 0x8002_00CB; // SCE_KERNEL_ERROR_UNKNOWN_UID
+            }
+        }
+        NID_SCE_KERNEL_FREE_PART_MEM | NID_SCE_KERNEL_FREE_MEMORY_BLOCK => {
             let id = cpu.gpr[4];
             cpu.mem_blocks.remove(&id);
             cpu.gpr[2] = 0;
@@ -335,8 +444,13 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             cpu.gpr[2] = HEAP_END.saturating_sub(cpu.heap_next);
         }
         NID_SCE_DISPLAY_WAIT_VBLANK_START | NID_SCE_DISPLAY_WAIT_VBLANK_START_CB => {
-            if cpu.current_thread_idx == Some(0) {
+            if matches!(cpu.current_thread_idx, Some(0) | Some(1)) {
                 cpu.vblank_wait = true;
+            }
+            if let Some(cur) = cpu.current_thread_idx {
+                if cur < cpu.threads.len() {
+                    cpu.threads[cur].waiting_frame = true;
+                }
             }
             cpu.gpr[2] = 0;
             cpu.yield_thread_from_stub();
@@ -357,18 +471,32 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
         NID_SCE_CTRL_READ_BUFFER_POSITIVE | NID_SCE_CTRL_PEEK_BUFFER_POSITIVE => {
             let pad_ptr = cpu.gpr[4];
             let count = cpu.gpr[5].min(64);
+            let mut buttons = cpu.ctrl_buttons;
+            if buttons == 0 {
+                buttons = cpu.character_save_flow.buttons();
+            }
+            if matches!(cpu.opening_movie_skip, OpeningMovieSkip::Pressing(_)) {
+                buttons |= 0x2000; // PSP_CTRL_CIRCLE
+            }
             for i in 0..count {
                 let p = pad_ptr.wrapping_add(i * 16);
                 if p != 0 {
                     mem.write_u32(p, (cpu.insn_count / 10) as u32); // TimeStamp
-                    mem.write_u32(p + 4, cpu.ctrl_buttons); // Buttons
+                    mem.write_u32(p + 4, buttons); // Buttons
                     mem.write_u8(p + 8, cpu.ctrl_lx); // Lx
                     mem.write_u8(p + 9, cpu.ctrl_ly); // Ly
                 }
             }
             cpu.gpr[2] = count;
         }
-        NID_SCE_KERNEL_DELAY_THREAD | NID_SCE_KERNEL_DELAY_THREAD_CB => {
+        NID_SCE_KERNEL_DELAY_THREAD | NID_SCE_KERNEL_DELAY_THREAD_CB | NID_SCE_KERNEL_DELAY_THREAD_US => {
+            if cpu.gpr[4] >= 1000 {
+                if let Some(cur) = cpu.current_thread_idx {
+                    if cur < cpu.threads.len() {
+                        cpu.threads[cur].waiting_frame = true;
+                    }
+                }
+            }
             cpu.gpr[2] = 0;
             cpu.yield_thread_from_stub();
         }
@@ -457,6 +585,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
                         && t.started
                         && t.waiting_sema.is_none()
                         && t.waiting_ef.is_none()
+                        && t.waiting_mutex.is_none()
                 });
                 if has_other {
                     if let Some(cur_idx) = cpu.current_thread_idx {
@@ -520,6 +649,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
                         && t.started
                         && t.waiting_sema.is_none()
                         && t.waiting_ef.is_none()
+                        && t.waiting_mutex.is_none()
                 });
                 if has_other {
                     if let Some(cur_idx) = cpu.current_thread_idx {
@@ -752,27 +882,68 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
         NID_SCE_AUDIO_CH_RESERVE | NID_SCE_ATRAC_SET_DATA_GET_ID => {
             cpu.gpr[2] = 0;
         }
-        NID_SCE_AUDIO_OUTPUT_PANNED_BLOCKING
-        | NID_SCE_AUDIO_CH_RELEASE
+        NID_SCE_AUDIO_OUTPUT_PANNED_BLOCKING => {
+            if let Some(cur) = cpu.current_thread_idx {
+                if cur < cpu.threads.len() {
+                    cpu.threads[cur].waiting_frame = true;
+                }
+            }
+            cpu.gpr[2] = 0;
+            cpu.yield_thread_from_stub();
+        }
+        NID_SCE_AUDIO_CH_RELEASE
         | NID_SCE_AUDIO_SET_CH_DATA_LEN
         | NID_SCE_ATRAC_DECODE_DATA
         | NID_SCE_ATRAC_GET_REMAIN_FRAME
-        | NID_SCE_ATRAC_RELEASE_ID => {
+        | NID_SCE_ATRAC_RELEASE_ID
+        | NID_SCE_MPEG_ATRAC_DECODE => {
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_GET_ATRAC_AU => {
+            cpu.gpr[2] = 0x8061_8001; // SCE_MPEG_ERROR_NO_DATA
+        }
+        NID_SCE_MPEG_GET_AVC_AU => {
+            cpu.character_save_flow.finish_intro_movie(
+                mem, cpu.gpr[31], cpu.gpr[4], &mut cpu.event_flags,
+            );
+            // Portable 3rd HD waits indefinitely for opening movie frames on
+            // this runtime. Let its own skip handler stop and clean up playback.
+            if matches!(cpu.opening_movie_skip, OpeningMovieSkip::Armed) {
+                // Give the guest's movie loop time to start polling the controller.
+                cpu.opening_movie_skip = OpeningMovieSkip::Waiting(6);
+            }
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_DELETE => {
+            if matches!(
+                cpu.opening_movie_skip,
+                OpeningMovieSkip::Waiting(_) | OpeningMovieSkip::Pressing(_)
+            ) {
+                cpu.opening_movie_skip = OpeningMovieSkip::Disabled;
+            }
             cpu.gpr[2] = 0;
         }
         NID_SCE_UTILITY_SAVEDATA_INIT => {
             let params = cpu.gpr[4];
-            if params != 0 {
-                let mode = mem.read_u32(params + 0x30);
-                let res = if matches!(mode, 0 | 2 | 4 | 6 | 8 | 10 | 12) {
-                    0x8011_0307u32 // SCE_UTILITY_SAVEDATA_ERROR_LOAD_NO_DATA
-                } else {
-                    0
-                };
-                mem.write_u32(params + 0x1C, res);
+            if cpu.savedata_status != 0 {
+                cpu.gpr[2] = 0x8011_0001; // Utility dialog is already active.
+            } else if !mem.is_valid_range(params, 0x80) || mem.read_u32(params) < 0x80 {
+                cpu.gpr[2] = 0x8002_00D3; // Invalid parameter buffer.
+            } else {
+                let character_save = crate::savedata::is_portable_3rd_character_save(mem, params);
+                let result = crate::savedata::run(
+                    mem, params, cpu.savedata_directory.as_deref(),
+                    character_save && cpu.character_save_flow.create_only(),
+                );
+                if character_save {
+                    if let Some(root) = cpu.savedata_directory.as_deref() {
+                        cpu.character_save_flow.observe_savedata(mem.read_u32(params + 0x30), result, root);
+                    }
+                }
+                mem.write_u32(params + 0x1C, result);
+                cpu.savedata_status = 3; // PSP_UTILITY_DIALOG_QUIT
+                cpu.gpr[2] = 0;
             }
-            cpu.savedata_status = 3; // PSP_UTILITY_DIALOG_QUIT
-            cpu.gpr[2] = 0;
         }
         NID_SCE_UTILITY_SAVEDATA_UPDATE => {
             cpu.gpr[2] = 0;
@@ -1066,8 +1237,6 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             cpu.gpr[2] = id;
         }
         NID_SCE_KERNEL_CHANGE_CURRENT_THREAD_ATTR
-        | NID_SYSMEM_FE707FDF
-        | NID_SYSMEM_DB83A952
         | NID_SCE_KERNEL_SET_COMPILED_SDK_VER
         | NID_SCE_KERNEL_SET_COMPILER_VER
         | NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD
@@ -1087,10 +1256,6 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
         | NID_SCE_KERNEL_START_VTIMER => {
             cpu.gpr[2] = 0;
         }
-        NID_SCE_KERNEL_DELAY_THREAD_US => {
-            cpu.gpr[2] = 0;
-            cpu.yield_thread_from_stub();
-        }
         NID_SCE_KERNEL_POLL_SEMA => {
             let id = cpu.gpr[4];
             let need = (cpu.gpr[5] as i32).max(1);
@@ -1108,7 +1273,35 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
         NID_SCE_SAS_GET_END_FLAG => {
             cpu.gpr[2] = 0xFFFF_FFFF;
         }
-        NID_SCE_KERNEL_EXIT_DELETE_THREAD => {
+        NID_SCE_KERNEL_POLL_EF => {
+            let id = cpu.gpr[4];
+            let bits = cpu.gpr[5];
+            let mode = cpu.gpr[6];
+            let out_ptr = cpu.gpr[7];
+            let Some(&cur) = cpu.event_flags.get(&id) else {
+                cpu.gpr[2] = 0x8002_01B5; // SCE_KERNEL_ERROR_UNKNOWN_EVFID
+                return;
+            };
+            let matched = if (mode & 0x01) != 0 {
+                (cur & bits) != 0
+            } else {
+                (cur & bits) == bits
+            };
+            if matched {
+                if out_ptr != 0 {
+                    mem.write_u32(out_ptr, cur);
+                }
+                if (mode & 0x20) != 0 {
+                    cpu.event_flags.insert(id, 0);
+                } else if (mode & 0x10) != 0 {
+                    cpu.event_flags.insert(id, cur & !bits);
+                }
+                cpu.gpr[2] = 0;
+            } else {
+                cpu.gpr[2] = 0x8002_01AF; // SCE_KERNEL_ERROR_WAIT_TIMEOUT / poll unmet
+            }
+        }
+        NID_SCE_KERNEL_EXIT_THREAD | NID_SCE_KERNEL_EXIT_DELETE_THREAD => {
             if let Some(cur_idx) = cpu.current_thread_idx {
                 cpu.threads[cur_idx].started = false;
             }

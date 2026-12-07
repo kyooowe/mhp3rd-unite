@@ -2615,6 +2615,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "allegrex",
+ "psp-decrypt",
  "psp-elf",
  "psp-iso",
  "thiserror 2.0.21",

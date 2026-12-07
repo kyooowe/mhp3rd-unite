@@ -1,6 +1,10 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use crate::memory::{PspMemory, VRAM_BASE};
+
+#[path = "keyboard_prompts.rs"]
+mod keyboard_prompts;
+pub use keyboard_prompts::KeyboardPrompts;
 
 struct ScaledSurface {
     pixels: Vec<u32>,
@@ -11,6 +15,7 @@ struct ScaledSurface {
 struct SpriteKey {
     texture: [u32; 5],
     sampling: [u32; 7],
+    alpha_test: [u32; 4],
     uv: [u32; 4],
     bounds: [i32; 8],
     color: u32,
@@ -20,11 +25,15 @@ struct SpriteKey {
 struct CachedSprite {
     key: SpriteKey,
     texture_bytes: Vec<u8>,
+    page_start: u32,
+    page_versions: Vec<u64>,
     palette: [u32; 256],
     pixels: Vec<u32>,
+    covered: Vec<u8>,
+    all_opaque: bool,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct TextureCacheKey {
     addr: u32,
     buf_width: u32,
@@ -42,21 +51,86 @@ struct UpscaledTexture {
     key: TextureCacheKey,
     palette: [u32; 256],
     texture_bytes: Vec<u8>,
+    page_start: u32,
+    page_versions: Vec<u64>,
     scale: u32,
     width: u32,
     height: u32,
     pixels: Vec<u32>,
+    last_used: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Draw3DState {
+    use_tex: bool,
+    upscaled_idx: Option<usize>,
+    z_en: bool,
+    z_func: u32,
+    z_write: bool,
+    a_test: bool,
+    a_test_func: u32,
+    a_test_ref: u32,
+    a_test_mask: u32,
+    a_blend: bool,
+    blend_mode: u32,
+    blend_sfix: u32,
+    blend_dfix: u32,
+    tex_func: u32,
+    clamp_u: bool,
+    clamp_v: bool,
+    min_zi: i32,
+    max_zi: i32,
+}
+
+#[derive(Clone, Copy)]
+struct QueuedTriangle {
+    v0: Vertex3D,
+    v1: Vertex3D,
+    v2: Vertex3D,
+    min_x: i32,
+    max_x: i32,
+    sy0: i32,
+    sy1: i32,
+    batch_idx: usize,
 }
 
 pub struct GeState {
     pub base_addr: u32,
+    pub offset_addr: u32,
     pub vaddr: u32,
     pub iaddr: u32,
     pub vtype: u32,
     pub fb_ptr: u32,
     pub fb_width: u32,
     pub pixel_format: u32,
+    pub zbuf_ptr: u32,
+    pub zbuf_width: u32,
+    pub ztest_enable: bool,
+    pub ztest_func: u32,
+    pub zwrite_disable: bool,
+    pub min_z: u16,
+    pub max_z: u16,
     pub clear_mode: bool,
+    pub clear_flags: u32,
+    pub cull_enable: bool,
+    pub cull_mode: u32,
+    pub reverse_normal: bool,
+    pub lighting_enable: bool,
+    pub light_enable: [bool; 4],
+    pub light_type: [u32; 4],
+    pub light_pos: [[f32; 3]; 4],
+    pub light_dir: [[f32; 3]; 4],
+    pub light_ambient: [u32; 4],
+    pub light_diffuse: [u32; 4],
+    pub light_specular: [u32; 4],
+    pub ambient_color: u32,
+    pub ambient_alpha: u32,
+    pub material_update: u32,
+    pub material_emissive: u32,
+    pub material_ambient: u32,
+    pub material_diffuse: u32,
+    pub material_specular: u32,
+    pub material_alpha: u32,
     pub tex_enable: bool,
     pub alpha_blend_enable: bool,
     pub alpha_test_enable: bool,
@@ -70,6 +144,8 @@ pub struct GeState {
     pub tex_func: u32,
     pub tex_width: u32,
     pub tex_height: u32,
+    tex_scale: [f32; 2],
+    tex_offset: [f32; 2],
     pub tex_clamp_u: bool,
     pub tex_clamp_v: bool,
     pub clut_addr: u32,
@@ -86,6 +162,8 @@ pub struct GeState {
     pub scissor_x2: i32,
     pub scissor_y2: i32,
     pub world_mtx: [f32; 16],
+    pub bone_mtx: [[f32; 16]; 8],
+    bone_idx: usize,
     pub world_idx: usize,
     pub view_mtx: [f32; 16],
     pub view_idx: usize,
@@ -93,8 +171,12 @@ pub struct GeState {
     pub proj_idx: usize,
     pub vp_xscale: f32,
     pub vp_yscale: f32,
+    pub vp_zscale: f32,
     pub vp_xoffset: f32,
     pub vp_yoffset: f32,
+    pub vp_zoffset: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
     pub list_count: u64,
     pub prim_count: u64,
     pub non_through_prim_count: u64,
@@ -104,11 +186,21 @@ pub struct GeState {
     pub next_cbid: u32,
     resolution_scale: u32,
     scaled_surfaces: HashMap<(u32, u32, u32), ScaledSurface>,
+    scaled_depths: HashMap<(u32, u32), Vec<u16>>,
     opaque_sprites: Vec<CachedSprite>,
-    upscaled_textures: VecDeque<UpscaledTexture>,
+    pub(crate) confirmation_cues: Option<crate::character_save::ConfirmationCues>,
+    keyboard_prompts: Option<KeyboardPrompts>,
+    upscaled_textures: Vec<UpscaledTexture>,
+    upscale_lru_tick: u64,
+    list_tex_cache: HashMap<TextureCacheKey, Option<usize>>,
+    in_execute_list: bool,
     synced_surfaces: HashSet<(u32, u32, u32)>,
     scratch_row: Vec<u32>,
     scratch_cov: Vec<bool>,
+    scratch_verts: Vec<Vertex3D>,
+    queued_target: Option<((u32, u32, u32), (u32, u32))>,
+    queued_batches: Vec<Draw3DState>,
+    queued_tris: Vec<QueuedTriangle>,
 }
 
 fn font_trace_enabled() -> bool {
@@ -135,13 +227,41 @@ impl GeState {
     pub fn new() -> Self {
         Self {
             base_addr: 0,
+            offset_addr: 0,
             vaddr: 0,
             iaddr: 0,
             vtype: 0,
             fb_ptr: VRAM_BASE,
             fb_width: 512,
             pixel_format: 3,
+            zbuf_ptr: 0,
+            zbuf_width: 512,
+            ztest_enable: false,
+            ztest_func: 5,
+            zwrite_disable: false,
+            min_z: 0,
+            max_z: 0xFFFF,
             clear_mode: false,
+            clear_flags: 0,
+            cull_enable: false,
+            cull_mode: 0,
+            reverse_normal: false,
+            lighting_enable: false,
+            light_enable: [false; 4],
+            light_type: [0; 4],
+            light_pos: [[0.0; 3]; 4],
+            light_dir: [[0.0; 3]; 4],
+            light_ambient: [0; 4],
+            light_diffuse: [0x00FF_FFFF; 4],
+            light_specular: [0; 4],
+            ambient_color: 0x00FF_FFFF,
+            ambient_alpha: 0xFF,
+            material_update: 0,
+            material_emissive: 0,
+            material_ambient: 0x00FF_FFFF,
+            material_diffuse: 0x00FF_FFFF,
+            material_specular: 0,
+            material_alpha: 0xFF,
             tex_enable: false,
             alpha_blend_enable: false,
             alpha_test_enable: false,
@@ -155,6 +275,8 @@ impl GeState {
             tex_func: 0,
             tex_width: 512,
             tex_height: 512,
+            tex_scale: [1.0; 2],
+            tex_offset: [0.0; 2],
             tex_clamp_u: true,
             tex_clamp_v: true,
             clut_addr: 0,
@@ -171,6 +293,8 @@ impl GeState {
             scissor_x2: 479,
             scissor_y2: 271,
             world_mtx: identity_mtx(),
+            bone_mtx: [identity_mtx(); 8],
+            bone_idx: 0,
             world_idx: 0,
             view_mtx: identity_mtx(),
             view_idx: 0,
@@ -178,8 +302,12 @@ impl GeState {
             proj_idx: 0,
             vp_xscale: 240.0,
             vp_yscale: -136.0,
+            vp_zscale: 0.0,
             vp_xoffset: 240.0,
             vp_yoffset: 136.0,
+            vp_zoffset: 0.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
             list_count: 0,
             prim_count: 0,
             non_through_prim_count: 0,
@@ -189,20 +317,43 @@ impl GeState {
             next_cbid: 1,
             resolution_scale: 1,
             scaled_surfaces: HashMap::new(),
+            scaled_depths: HashMap::new(),
             opaque_sprites: Vec::new(),
-            upscaled_textures: VecDeque::new(),
+            confirmation_cues: None,
+            keyboard_prompts: None,
+            upscaled_textures: Vec::new(),
+            upscale_lru_tick: 0,
+            list_tex_cache: HashMap::new(),
+            in_execute_list: false,
             synced_surfaces: HashSet::new(),
             scratch_row: Vec::new(),
             scratch_cov: Vec::new(),
+            scratch_verts: Vec::new(),
+            queued_target: None,
+            queued_batches: Vec::new(),
+            queued_tris: Vec::new(),
         }
+    }
+
+    pub fn set_keyboard_prompts(&mut self, prompts: KeyboardPrompts) {
+        self.flush_queued_3d();
+        self.upscaled_textures.clear();
+        self.list_tex_cache.clear();
+        self.opaque_sprites.clear();
+        self.keyboard_prompts = Some(prompts);
     }
 
     pub fn set_resolution_scale(&mut self, scale: u32) {
         let scale = scale.clamp(1, 8);
         if self.resolution_scale != scale {
+            self.queued_tris.clear();
+            self.queued_batches.clear();
+            self.queued_target = None;
             self.resolution_scale = scale;
             self.opaque_sprites.clear();
             self.scaled_surfaces.clear();
+            self.scaled_depths.clear();
+            self.list_tex_cache.clear();
             self.synced_surfaces.clear();
         }
     }
@@ -219,6 +370,7 @@ impl GeState {
         if self.synced_surfaces.contains(&key) {
             return;
         }
+        self.flush_queued_3d();
         // Limit cached surfaces to keep memory bounded when games use many targets.
         if !self.scaled_surfaces.contains_key(&key) && self.scaled_surfaces.len() >= 4 {
             self.scaled_surfaces.clear();
@@ -273,6 +425,7 @@ impl GeState {
         if self.resolution_scale == 1 {
             return None;
         }
+        self.flush_queued_3d();
         // Guest writes may happen after the last display list.
         let key = (fb & 0x1fff_ffff, stride, fmt);
         self.synced_surfaces.remove(&key);
@@ -287,8 +440,10 @@ impl GeState {
         stall: u32,
     ) -> Option<String> {
         self.synced_surfaces.clear();
+        self.list_tex_cache.clear();
+        self.in_execute_list = true;
         self.list_count += 1;
-        let mut call_stack: Vec<u32> = Vec::new();
+        let mut call_stack: Vec<(u32, u32)> = Vec::new();
         let mut cmds = 0usize;
 
         while cmds < 20_000 {
@@ -304,32 +459,46 @@ impl GeState {
 
             match op {
                 0x00 => {} // NOP
-                0x01 => self.vaddr = self.base_addr | arg,
-                0x02 => self.iaddr = self.base_addr | arg,
+                0x01 => self.vaddr = (self.base_addr | arg).wrapping_add(self.offset_addr) & 0x0fff_ffff,
+                0x02 => self.iaddr = (self.base_addr | arg).wrapping_add(self.offset_addr) & 0x0fff_ffff,
                 0x04 => {
                     let prim_type = (arg >> 16) & 0x7;
                     let count = (arg & 0xFFFF) as usize;
                     self.prim_count += 1;
                     self.draw_prim(mem, prim_type, count);
                 }
-                0x08 => pc = self.base_addr | (arg & !3),
+                0x08 => pc = (self.base_addr | (arg & !3)).wrapping_add(self.offset_addr) & 0x0fff_ffff,
                 0x0A => {
-                    call_stack.push(pc);
-                    pc = self.base_addr | (arg & !3);
+                    call_stack.push((pc, self.offset_addr));
+                    pc = (self.base_addr | (arg & !3)).wrapping_add(self.offset_addr) & 0x0fff_ffff;
                 }
                 0x0B => {
-                    if let Some(ret) = call_stack.pop() {
+                    if let Some((ret, offset)) = call_stack.pop() {
                         pc = ret;
-                    } else {
-                        break;
+                        self.offset_addr = offset;
                     }
                 }
                 0x0C | 0x0F => break,
                 0x10 => self.base_addr = (arg & 0x000F_0000) << 8,
                 0x12 => self.vtype = arg,
+                0x13 => self.offset_addr = arg << 8,
+                0x14 => self.offset_addr = pc.wrapping_sub(4),
+                0x17 => self.lighting_enable = (arg & 1) != 0,
+                0x18..=0x1B => self.light_enable[(op - 0x18) as usize] = (arg & 1) != 0,
+                0x1D => self.cull_enable = (arg & 1) != 0,
                 0x1E => self.tex_enable = (arg & 1) != 0,
                 0x21 => self.alpha_blend_enable = (arg & 1) != 0,
                 0x22 => self.alpha_test_enable = (arg & 1) != 0,
+                0x23 => self.ztest_enable = (arg & 1) != 0,
+                0x2A => self.bone_idx = (arg & 0x7F) as usize,
+                0x2B => {
+                    if self.bone_idx < 96 {
+                        let matrix = self.bone_idx / 12;
+                        let element = self.bone_idx % 12;
+                        self.bone_mtx[matrix][(element / 3) * 4 + element % 3] = f24_to_f32(arg);
+                        self.bone_idx += 1;
+                    }
+                }
                 0x3A => self.world_idx = (arg & 0xF) as usize,
                 0x3B => {
                     if self.world_idx < 12 {
@@ -357,8 +526,44 @@ impl GeState {
                 }
                 0x42 => self.vp_xscale = f24_to_f32(arg),
                 0x43 => self.vp_yscale = f24_to_f32(arg),
+                0x44 => self.vp_zscale = f24_to_f32(arg),
                 0x45 => self.vp_xoffset = f24_to_f32(arg),
                 0x46 => self.vp_yoffset = f24_to_f32(arg),
+                0x47 => self.vp_zoffset = f24_to_f32(arg),
+                0x48 => self.tex_scale[0] = f24_to_f32(arg),
+                0x49 => self.tex_scale[1] = f24_to_f32(arg),
+                0x4A => self.tex_offset[0] = f24_to_f32(arg),
+                0x4B => self.tex_offset[1] = f24_to_f32(arg),
+                0x4C => self.offset_x = (arg & 0xffff) as f32 / 16.0,
+                0x4D => self.offset_y = (arg & 0xffff) as f32 / 16.0,
+                0x51 => self.reverse_normal = (arg & 1) != 0,
+                0x53 => self.material_update = arg & 0x7,
+                0x54 => self.material_emissive = arg & 0x00FF_FFFF,
+                0x55 => self.material_ambient = arg & 0x00FF_FFFF,
+                0x56 => self.material_diffuse = arg & 0x00FF_FFFF,
+                0x57 => self.material_specular = arg & 0x00FF_FFFF,
+                0x58 => self.material_alpha = arg & 0xFF,
+                0x5C => self.ambient_color = arg & 0x00FF_FFFF,
+                0x5D => self.ambient_alpha = arg & 0xFF,
+                0x5F..=0x62 => self.light_type[(op - 0x5F) as usize] = arg & 0x3,
+                0x63..=0x6E => {
+                    let idx = (op - 0x63) as usize;
+                    self.light_pos[idx / 3][idx % 3] = f24_to_f32(arg);
+                }
+                0x6F..=0x7A => {
+                    let idx = (op - 0x6F) as usize;
+                    self.light_dir[idx / 3][idx % 3] = f24_to_f32(arg);
+                }
+                0x8F..=0x9A => {
+                    let idx = (op - 0x8F) as usize;
+                    let color = arg & 0x00FF_FFFF;
+                    match idx % 3 {
+                        0 => self.light_ambient[idx / 3] = color,
+                        1 => self.light_diffuse[idx / 3] = color,
+                        _ => self.light_specular[idx / 3] = color,
+                    }
+                }
+                0x9B => self.cull_mode = arg & 1,
                 0x9C => {
                     let lo = arg & 0x00FF_FFFF;
                     self.fb_ptr = VRAM_BASE | ((self.fb_ptr & 0x00F0_0000) | lo);
@@ -367,6 +572,15 @@ impl GeState {
                     let hi = (arg & 0x00FF_FFFF) << 8;
                     self.fb_ptr = VRAM_BASE | ((self.fb_ptr & 0x00FF_FFFF) | (hi & 0x00F0_0000));
                     self.fb_width = (arg & 0x07FF).max(64);
+                }
+                0x9E => {
+                    let lo = arg & 0x00FF_FFFF;
+                    self.zbuf_ptr = VRAM_BASE | ((self.zbuf_ptr & 0x00F0_0000) | lo);
+                }
+                0x9F => {
+                    let hi = (arg & 0x00FF_FFFF) << 8;
+                    self.zbuf_ptr = VRAM_BASE | ((self.zbuf_ptr & 0x00FF_FFFF) | (hi & 0x00F0_0000));
+                    self.zbuf_width = (arg & 0x07FF).max(64);
                 }
                 0xA0 => self.tex_addr = (self.tex_addr & 0xFF00_0000) | arg,
                 0xA8 => {
@@ -398,16 +612,22 @@ impl GeState {
                             _ => 0xFFFF_FFFF,
                         };
                     }
+                    self.list_tex_cache.clear();
                 }
                 0xC5 => {
                     self.clut_format = arg & 0x3;
                     self.clut_shift = (arg >> 2) & 0x1F;
                     self.clut_mask = (arg >> 8) & 0xFF;
                     self.clut_start = ((arg >> 16) & 0x1F) << 4;
+                    self.list_tex_cache.clear();
                 }
+                0xCB | 0xCC => self.list_tex_cache.clear(),
                 0xC9 => self.tex_func = arg,
                 0xD2 => self.pixel_format = arg & 0x3,
-                0xD3 => self.clear_mode = (arg & 1) != 0,
+                0xD3 => {
+                    self.clear_mode = (arg & 1) != 0;
+                    self.clear_flags = (arg >> 8) & 0x7;
+                }
                 0xD4 => {
                     self.scissor_x1 = (arg & 0x3FF) as i32;
                     self.scissor_y1 = ((arg >> 10) & 0x3FF) as i32;
@@ -416,18 +636,24 @@ impl GeState {
                     self.scissor_x2 = (arg & 0x3FF) as i32;
                     self.scissor_y2 = ((arg >> 10) & 0x3FF) as i32;
                 }
+                0xD6 => self.min_z = (arg & 0xFFFF) as u16,
+                0xD7 => self.max_z = (arg & 0xFFFF) as u16,
                 0xDB => {
                     self.alpha_test_func = arg & 0x7;
                     self.alpha_test_ref = (arg >> 8) & 0xFF;
                     self.alpha_test_mask = (arg >> 16) & 0xFF;
                 }
+                0xDE => self.ztest_func = arg & 0x7,
                 0xDF => self.blend_mode = arg,
                 0xE0 => self.blend_sfix = arg & 0x00FF_FFFF,
                 0xE1 => self.blend_dfix = arg & 0x00FF_FFFF,
+                0xE7 => self.zwrite_disable = (arg & 1) != 0,
                 _ => {}
             }
         }
 
+        self.flush_queued_3d();
+        self.in_execute_list = false;
         Some(format!(
             "[GE] List #{} ({} cmds, fb=0x{:08X}, w={}, prims={}, px={})",
             self.list_count, cmds, self.fb_ptr, self.fb_width, self.prim_count, self.pixels_written
@@ -441,6 +667,10 @@ impl GeState {
         if !self.skip_render {
             if self.resolution_scale > 1 {
                 let key = (self.fb_ptr & 0x1fff_ffff, self.fb_width, self.pixel_format);
+                let target = (key, (self.zbuf_ptr & 0x1fff_ffff, self.zbuf_width));
+                if !self.queued_tris.is_empty() && self.queued_target != Some(target) {
+                    self.flush_queued_3d();
+                }
                 let bytes = if key.2 == 3 { 4u64 } else { 2u64 };
                 let start = key.0 as u64;
                 let end = start + key.1 as u64 * 272 * bytes;
@@ -462,7 +692,7 @@ impl GeState {
         let weight_fmt = (self.vtype >> 9) & 0x3;
         let idx_fmt = (self.vtype >> 11) & 0x3;
 
-        if idx_fmt == 3 || weight_fmt != 0 || pos_fmt == 0 {
+        if idx_fmt == 3 || pos_fmt == 0 {
             return;
         }
 
@@ -470,16 +700,19 @@ impl GeState {
         let col_size = match col_fmt { 4 | 5 | 6 => 2, 7 => 4, _ => 0 };
         let nrm_size = match nrm_fmt { 1 => 3, 2 => 6, 3 => 12, _ => 0 };
         let pos_size = match pos_fmt { 1 => 3, 2 => 6, 3 => 12, _ => 0 };
+        let weight_size = match weight_fmt { 1 => 1, 2 => 2, 3 => 4, _ => 0 };
+        let weight_count = if weight_fmt == 0 { 0 } else { ((self.vtype >> 14) & 7) as usize + 1 };
 
         let tex_align = if tex_fmt == 3 { 4 } else if tex_fmt == 2 { 2 } else { 1 };
         let col_align = if col_fmt == 7 { 4 } else if col_fmt >= 4 { 2 } else { 1 };
         let pos_align = if pos_fmt == 3 { 4 } else if pos_fmt == 2 { 2 } else { 1 };
-        let max_align = tex_align.max(col_align).max(pos_align).max(1);
+        let normal_align = match nrm_fmt { 2 => 2, 3 => 4, _ => 1 };
+        let max_align = tex_align.max(col_align).max(pos_align).max(normal_align).max(weight_size).max(1);
 
         let align_up = |v: usize, a: usize| (v + a - 1) & !(a - 1);
-        let tex_off = 0usize;
+        let tex_off = align_up(weight_size * weight_count, tex_align);
         let col_off = align_up(tex_off + tex_size, col_align);
-        let nrm_off = align_up(col_off + col_size, 1);
+        let nrm_off = align_up(col_off + col_size, normal_align);
         let pos_off = align_up(nrm_off + nrm_size, pos_align);
         let stride = align_up(pos_off + pos_size, max_align);
 
@@ -508,12 +741,31 @@ impl GeState {
         }
 
         if through && prim_type == 6 && count >= 2 {
+            self.flush_queued_3d();
+            let scale = self.resolution_scale as i32;
+            let surface_key = (self.fb_ptr & 0x1fff_ffff, self.fb_width, self.pixel_format);
+            let mut scaled_surface = if self.resolution_scale > 1 {
+                Some(
+                    self.scaled_surfaces
+                        .remove(&surface_key)
+                        .expect("scaled surface was prepared"),
+                )
+            } else {
+                None
+            };
+            let textured = self.tex_enable && tex_size > 0 && self.tex_addr != 0;
+            let keyboard_atlas = textured && !self.clear_mode && self.uses_keyboard_atlas(mem);
+            let prompt_texture = if self.resolution_scale == 1 && keyboard_atlas {
+                self.prepare_texture(mem, 1)
+            } else {
+                None
+            };
             let mut idx = 0usize;
             while idx + 1 < count {
                 let v0 = vertex_address(mem, idx);
                 let v1 = vertex_address(mem, idx + 1);
-                let (x0, y0, _) = read_pos_3d(mem, v0.wrapping_add(pos_off as u32), pos_fmt);
-                let (x1, y1, _) = read_pos_3d(mem, v1.wrapping_add(pos_off as u32), pos_fmt);
+                let (x0, y0, _) = read_pos_3d(mem, v0.wrapping_add(pos_off as u32), pos_fmt, true);
+                let (x1, y1, z1) = read_pos_3d(mem, v1.wrapping_add(pos_off as u32), pos_fmt, true);
                 if font_trace_enabled()
                     && (20.0..210.0).contains(&y0) && (20.0..110.0).contains(&x0)
                 {
@@ -524,7 +776,7 @@ impl GeState {
                         if x0 == 74.0 && y0 == 59.0 {
                             for offset in [32u32, 64, 96] {
                                 let prev = vertex_base.wrapping_sub(offset);
-                                let (x, y, _) = read_pos_3d(mem, prev.wrapping_add(pos_off as u32), pos_fmt);
+                                let (x, y, _) = read_pos_3d(mem, prev.wrapping_add(pos_off as u32), pos_fmt, true);
                                 let _ = writeln!(log, "previous -{offset} pos={x},{y} words={:08x},{:08x},{:08x},{:08x}", mem.read_u32(prev), mem.read_u32(prev+4), mem.read_u32(prev+8), mem.read_u32(prev+12));
                             }
                         }
@@ -545,6 +797,13 @@ impl GeState {
                 } else {
                     0xFFFF_FFFF
                 };
+                if textured && x1 - x0 == 6.0 && y1 - y0 == 13.0
+                    && u1 - u0 == 14.0 && v_1 - v_0 == 17.0
+                {
+                    if let Some(cues) = &mut self.confirmation_cues {
+                        cues.observe(x0, y0, u0, v_0, color);
+                    }
+                }
 
                 if font_trace_enabled()
                     && (x1 - x0).abs() <= 40.0 && (y1 - y0).abs() <= 40.0
@@ -558,6 +817,13 @@ impl GeState {
                     }
                 }
 
+                let aligned_y = if keyboard_atlas {
+                    keyboard_prompts::align_prompt_sprite(x0, [y0, y1], [u0, v_0, u1, v_1], scale == 1)
+                } else {
+                    [y0, y1]
+                };
+                let prompt_moved = aligned_y != [y0, y1];
+                let [y0, y1] = aligned_y;
                 let (min_x, max_x, lu0, lu1) = if x0 <= x1 {
                     ((x0 as i32).clamp(0, 480), (x1 as i32).clamp(0, 480), u0, u1)
                 } else {
@@ -576,13 +842,72 @@ impl GeState {
                 let cx1 = max_x.min(sx2);
                 let cy0 = min_y.max(sy1);
                 let cy1 = max_y.min(sy2);
-                let w = (max_x - min_x).max(1) as f32;
-                let h = (max_y - min_y).max(1) as f32;
 
-                let textured = self.tex_enable && tex_size > 0 && self.tex_addr != 0;
+                if self.clear_mode && cx0 < cx1 && cy0 < cy1 {
+                    let clear_z = z1.round().clamp(0.0, 65535.0) as u16;
+                    if (self.clear_flags & 1) != 0 {
+                        if self.resolution_scale == 1 {
+                            let packed = pack_fb_pixel(self.pixel_format, color);
+                            let bytes = packed.to_le_bytes();
+                            let bpp = if self.pixel_format >= 3 { 4 } else { 2 };
+                            for y in cy0..cy1 {
+                                let pixel = (y as u32).wrapping_mul(self.fb_width).wrapping_add(cx0 as u32);
+                                let addr = self.fb_ptr.wrapping_add(pixel.wrapping_mul(bpp as u32));
+                                if !mem.fill_graphics_row(addr, (cx1 - cx0) as usize, &bytes[..bpp]) {
+                                    for x in cx0..cx1 {
+                                        write_fb_pixel(mem, self.fb_ptr, self.fb_width, self.pixel_format, x as u32, y as u32, color);
+                                    }
+                                }
+                            }
+                        }
+                        self.pixels_written += ((cx1 - cx0) * (cy1 - cy0)) as u64;
+                        if let Some(surface) = scaled_surface.as_mut() {
+                            let width = 480 * scale as usize;
+                            for y in cy0 * scale..cy1 * scale {
+                                let start = y as usize * width + (cx0 * scale) as usize;
+                                let end = y as usize * width + (cx1 * scale) as usize;
+                                surface.pixels[start..end].fill(color);
+                            }
+                        }
+                    }
+                    if (self.clear_flags & 4) != 0 {
+                        if self.resolution_scale == 1 && self.zbuf_ptr != 0 {
+                            let z_bytes = clear_z.to_le_bytes();
+                            for y in cy0..cy1 {
+                                let addr = z_addr(self.zbuf_ptr, self.zbuf_width, cx0 as u32, y as u32);
+                                if !mem.fill_graphics_row(addr, (cx1 - cx0) as usize, &z_bytes) {
+                                    for x in cx0..cx1 {
+                                        mem.write_u16(z_addr(self.zbuf_ptr, self.zbuf_width, x as u32, y as u32), clear_z);
+                                    }
+                                }
+                            }
+                        }
+                        if self.resolution_scale > 1 {
+                            let scale = self.resolution_scale as usize;
+                            let width = 480 * scale;
+                            let depth = self.scaled_depth_mut();
+                            for y in (cy0 as usize * scale)..(cy1 as usize * scale) {
+                                let start = y * width + cx0 as usize * scale;
+                                let end = y * width + cx1 as usize * scale;
+                                depth[start..end].fill(clear_z);
+                            }
+                        }
+                    }
+                    idx += 2;
+                    continue;
+                }
+                let w = (max_x - min_x).max(1) as f32;
+                let height = if prompt_moved {
+                    (y1 as i32 - y0 as i32).abs()
+                } else {
+                    max_y - min_y
+                };
+                let h = height.max(1) as f32;
+
                 let opaque_blend = self.alpha_blend_enable && self.blend_mode == 0x32 && color >> 24 == 255;
                 let solid_fill = !textured && (!self.alpha_blend_enable || opaque_blend)
                     && alpha_test_pass(color, self.alpha_test_enable, self.alpha_test_func, self.alpha_test_ref, self.alpha_test_mask);
+                if self.resolution_scale == 1 {
                 if solid_fill && cx0 < cx1 && cy0 < cy1 {
                     let fill_color = if opaque_blend { color | 0xff00_0000 } else { color };
                     let r = fill_color & 255;
@@ -615,7 +940,7 @@ impl GeState {
                         let px_col = if textured {
                             let tx = (x - min_x) as f32 / w;
                             let tu = (lu0 + (lu1 - lu0) * tx).max(0.0) as u32;
-                            let texel = self.sample_texel_uv(mem, tu, tv);
+                            let texel = self.sample_prepared_or_native(mem, prompt_texture, tu, tv);
                             apply_tex_func(texel, color, self.tex_func)
                         } else {
                             color
@@ -640,15 +965,12 @@ impl GeState {
                     }
                 }
                 }
-                if self.resolution_scale > 1 && cx0 < cx1 && cy0 < cy1 {
-                    let scale = self.resolution_scale as i32;
-                    let key = (self.fb_ptr & 0x1fff_ffff, self.fb_width, self.pixel_format);
-                    let mut surface = self.scaled_surfaces.remove(&key).expect("scaled surface was prepared");
+                } else if cx0 < cx1 && cy0 < cy1 {
+                    self.pixels_written += ((cx1 - cx0) * (cy1 - cy0)) as u64;
+                }
+                if let Some(surface) = scaled_surface.as_mut().filter(|_| cx0 < cx1 && cy0 < cy1) {
                     let width = 480 * scale as usize;
 
-                    let opaque_blend = self.alpha_blend_enable && self.blend_mode == 0x32 && color >> 24 == 255;
-                    let solid_fill = !textured && (!self.alpha_blend_enable || opaque_blend)
-                        && alpha_test_pass(color, self.alpha_test_enable, self.alpha_test_func, self.alpha_test_ref, self.alpha_test_mask);
                     let solid_alpha_blend = !textured
                         && self.alpha_blend_enable
                         && self.blend_mode == 0x32
@@ -685,47 +1007,122 @@ impl GeState {
                         let end_x = cx1 * scale;
                         let row_width = (end_x - start_x) as usize;
                         let rows = ((cy1 - cy0) * scale) as usize;
-                        let cacheable = textured && row_width * rows >= 16_384
-                            && (!self.alpha_blend_enable || self.blend_mode == 0x32)
-                            && alpha_test_pass(0xff00_0000, self.alpha_test_enable, self.alpha_test_func, self.alpha_test_ref, self.alpha_test_mask);
+                        let cacheable = textured && row_width * rows >= 4_096
+                            && (!self.alpha_blend_enable || self.blend_mode == 0x32);
                         let texture_bytes = cacheable.then(|| self.sprite_texture_bytes(mem)).flatten();
+                        let alpha_test_key = if self.alpha_test_enable {
+                            [1, self.alpha_test_func, self.alpha_test_ref, self.alpha_test_mask]
+                        } else {
+                            [0, 0, 0, 0]
+                        };
                         let sprite_key = SpriteKey {
                             texture: [self.tex_addr, self.tex_buf_width, self.tex_format, self.tex_width, self.tex_height],
                             sampling: [self.tex_swizzle as u32, self.tex_clamp_u as u32, self.tex_clamp_v as u32, self.tex_func, self.clut_shift, self.clut_mask, self.clut_start],
+                            alpha_test: alpha_test_key,
                             uv: [lu0, lv0, lu1, lv1].map(f32::to_bits),
                             bounds: [min_x, min_y, max_x, max_y, cx0, cy0, cx1, cy1],
                             color,
                             scale: scale as u32,
                         };
                         let first = (cy0 * scale) as usize * width + start_x as usize;
+                        let track_pages = mem.tracks_guest_writes();
+                        let sprite_page_start = (self.tex_addr & 0x1fff_ffff) & !4095;
+                        let sprite_page_count = texture_bytes.map_or(0, |b| {
+                            let s = self.tex_addr & 0x1fff_ffff;
+                            let e = (s + b.len().saturating_sub(1) as u32) & !4095;
+                            ((e - sprite_page_start) / 4096) as usize + 1
+                        });
                         if let Some(bytes) = texture_bytes {
-                            if let Some(entry) = self.opaque_sprites.iter().find(|entry|
-                                entry.key == sprite_key && (self.tex_format < 4 || entry.palette == self.clut)
-                                    && entry.texture_bytes == bytes
-                            ) {
-                                for (dst, src) in surface.pixels[first..].chunks_mut(width).zip(entry.pixels.chunks_exact(row_width)) {
-                                    dst[..row_width].copy_from_slice(src);
+                            if let Some(entry) = self.opaque_sprites.iter().find(|entry| {
+                                entry.key == sprite_key
+                                    && (self.tex_format < 4 || entry.palette == self.clut)
+                                    && if track_pages
+                                        && entry.page_start == sprite_page_start
+                                        && entry.page_versions.len() == sprite_page_count
+                                    {
+                                        entry.page_versions.iter().enumerate().all(|(i, &v)| {
+                                            v == mem.page_generation(sprite_page_start + (i as u32) * 4096)
+                                        })
+                                    } else {
+                                        entry.texture_bytes == bytes
+                                    }
+                            }) {
+                                if entry.all_opaque || (!self.alpha_blend_enable && entry.covered.is_empty()) {
+                                    for (dst, src) in surface.pixels[first..].chunks_mut(width).zip(entry.pixels.chunks_exact(row_width)) {
+                                        dst[..row_width].copy_from_slice(src);
+                                    }
+                                } else if entry.covered.is_empty() {
+                                    for (dst_row, src_row) in surface.pixels[first..].chunks_mut(width).zip(entry.pixels.chunks_exact(row_width)) {
+                                        for (dst, &src) in dst_row[..row_width].iter_mut().zip(src_row.iter()) {
+                                            let sa = src >> 24;
+                                            if sa == 255 {
+                                                *dst = src;
+                                            } else if sa == 0 {
+                                                *dst |= 0xff00_0000;
+                                            } else {
+                                                let inv_a = 255 - sa;
+                                                let rb = (((src & 0x00ff_00ff) * sa + (*dst & 0x00ff_00ff) * inv_a + 0x0080_0080) >> 8) & 0x00ff_00ff;
+                                                let g = ((((src >> 8) & 0xff) * sa + ((*dst >> 8) & 0xff) * inv_a + 128) >> 8) & 0xff;
+                                                *dst = 0xff00_0000 | rb | (g << 8);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for ((dst_row, src_row), cov_row) in surface.pixels[first..]
+                                        .chunks_mut(width)
+                                        .zip(entry.pixels.chunks_exact(row_width))
+                                        .zip(entry.covered.chunks_exact(row_width))
+                                    {
+                                        for ((dst, &src), &cov) in dst_row[..row_width].iter_mut().zip(src_row.iter()).zip(cov_row.iter()) {
+                                            if cov != 0 {
+                                                *dst = if !self.alpha_blend_enable {
+                                                    src
+                                                } else {
+                                                    let sa = src >> 24;
+                                                    if sa == 255 {
+                                                        src
+                                                    } else if sa == 0 {
+                                                        *dst | 0xff00_0000
+                                                    } else {
+                                                        let inv_a = 255 - sa;
+                                                        let rb = (((src & 0x00ff_00ff) * sa + (*dst & 0x00ff_00ff) * inv_a + 0x0080_0080) >> 8) & 0x00ff_00ff;
+                                                        let g = ((((src >> 8) & 0xff) * sa + ((*dst >> 8) & 0xff) * inv_a + 128) >> 8) & 0xff;
+                                                        0xff00_0000 | rb | (g << 8)
+                                                    }
+                                                };
+                                            }
+                                        }
+                                    }
                                 }
-                                self.scaled_surfaces.insert(key, surface);
                                 idx += 2;
                                 continue;
                             }
                         }
                         let upscaled_idx = if textured {
-                            self.prepare_upscaled_texture(mem)
+                            self.prepare_texture(mem, self.resolution_scale)
                         } else {
                             None
                         };
                         let tex_scale = upscaled_idx
-                            .map(|idx| self.upscaled_textures[idx].scale)
+                            .map(|u_i| self.upscaled_textures[u_i].scale)
                             .unwrap_or(1);
                         let mut all_opaque = texture_bytes.is_some();
+                        let mut all_covered = texture_bytes.is_some();
+                        let mut cached_pixels = if texture_bytes.is_some() {
+                            Vec::with_capacity(row_width * rows)
+                        } else {
+                            Vec::new()
+                        };
+                        let mut cached_cov = Vec::new();
                         let mut scratch_row = std::mem::take(&mut self.scratch_row);
                         let mut scratch_cov = std::mem::take(&mut self.scratch_cov);
                         scratch_row.resize(row_width, 0);
                         scratch_cov.resize(row_width, false);
                         let source_row = &mut scratch_row[..row_width];
                         let coverage = &mut scratch_cov[..row_width];
+                        let du_dx = (lu1 - lu0) / (w * scale as f32);
+                        let u_start = lu0 + (lu1 - lu0) * ((start_x as f32 + 0.5) / scale as f32 - min_x as f32) / w;
+                        let u_scale = if upscaled_idx.is_some() { tex_scale as f32 } else { 1.0 };
                         let mut copy_row = false;
                         let mut cached_v = None;
                         for y in cy0 * scale..cy1 * scale {
@@ -739,16 +1136,11 @@ impl GeState {
                             if cached_v != Some(tv) {
                                 copy_row = true;
                                 let mut previous_texel = None;
+                                let mut fu = u_start;
                                 for (offset, slot) in source_row.iter_mut().enumerate() {
-                                    let x = start_x + offset as i32;
                                     let src = if textured {
-                                        let tx = ((x as f32 + 0.5) / scale as f32 - min_x as f32) / w;
-                                        let fu = (lu0 + (lu1 - lu0) * tx).max(0.0);
-                                        let tu = if upscaled_idx.is_some() {
-                                            (fu * tex_scale as f32) as u32
-                                        } else {
-                                            fu as u32
-                                        };
+                                        let tu = (fu.max(0.0) * u_scale) as u32;
+                                        fu += du_dx;
                                         match previous_texel {
                                             Some((u, value)) if u == tu => value,
                                             _ => {
@@ -772,14 +1164,23 @@ impl GeState {
                                         color
                                     };
                                     *slot = src;
-                                    all_opaque &= src >> 24 == 255;
-                                    coverage[offset] = alpha_test_pass(src, self.alpha_test_enable, self.alpha_test_func, self.alpha_test_ref, self.alpha_test_mask);
-                                    copy_row &= coverage[offset] && (!self.alpha_blend_enable || (self.blend_mode == 0x32 && src >> 24 == 255));
+                                    let cov = alpha_test_pass(src, self.alpha_test_enable, self.alpha_test_func, self.alpha_test_ref, self.alpha_test_mask);
+                                    coverage[offset] = cov;
+                                    all_covered &= cov;
+                                    all_opaque &= cov && src >> 24 == 255;
+                                    copy_row &= cov && (!self.alpha_blend_enable || (self.blend_mode == 0x32 && src >> 24 == 255));
                                 }
                                 cached_v = Some(tv);
                             }
+                            if texture_bytes.is_some() {
+                                cached_pixels.extend_from_slice(source_row);
+                                if !all_covered {
+                                    cached_cov.resize(cached_pixels.len() - row_width, 1);
+                                    cached_cov.extend(coverage.iter().map(|&c| c as u8));
+                                }
+                            }
                             let row_start = y as usize * width + start_x as usize;
-                            let dst_row = &mut surface.pixels[row_start..row_start + source_row.len()];
+                            let dst_row = &mut surface.pixels[row_start..row_start + row_width];
                             if copy_row {
                                 dst_row.copy_from_slice(&source_row);
                                 continue;
@@ -800,26 +1201,38 @@ impl GeState {
                         }
                         self.scratch_row = scratch_row;
                         self.scratch_cov = scratch_cov;
-                        if all_opaque {
-                            if let Some(bytes) = texture_bytes {
-                                let entry_bytes = (row_width * rows) * 4 + bytes.len();
-                                let used: usize = self.opaque_sprites.iter().map(|entry| entry.pixels.len() * 4 + entry.texture_bytes.len()).sum();
-                                if used + entry_bytes > 48 * 1024 * 1024 {
+                        if let Some(bytes) = texture_bytes {
+                            let cov_vec = if all_covered { Vec::new() } else { cached_cov };
+                            let entry_bytes = cached_pixels.len() * 4 + cov_vec.len() + bytes.len();
+                            if entry_bytes <= 16 * 1024 * 1024 {
+                                let used: usize = self.opaque_sprites.iter().map(|entry| entry.pixels.len() * 4 + entry.covered.len() + entry.texture_bytes.len()).sum();
+                                if used + entry_bytes > 64 * 1024 * 1024 || self.opaque_sprites.len() >= 128 {
                                     self.opaque_sprites.clear();
                                 }
-                                let mut pixels = Vec::with_capacity(row_width * rows);
-                                for row in surface.pixels[first..].chunks(width).take(rows) {
-                                    pixels.extend_from_slice(&row[..row_width]);
-                                }
                                 self.opaque_sprites.push(CachedSprite {
-                                    key: sprite_key, texture_bytes: bytes.to_vec(), palette: self.clut, pixels,
+                                    key: sprite_key,
+                                    texture_bytes: if track_pages { Vec::new() } else { bytes.to_vec() },
+                                    page_start: sprite_page_start,
+                                    page_versions: if track_pages {
+                                        (0..sprite_page_count)
+                                            .map(|i| mem.page_generation(sprite_page_start + (i as u32) * 4096))
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    },
+                                    palette: self.clut,
+                                    pixels: cached_pixels,
+                                    covered: cov_vec,
+                                    all_opaque,
                                 });
                             }
                         }
                     }
-                    self.scaled_surfaces.insert(key, surface);
                 }
                 idx += 2;
+            }
+            if let Some(surface) = scaled_surface {
+                self.scaled_surfaces.insert(surface_key, surface);
             }
             return;
         }
@@ -829,171 +1242,572 @@ impl GeState {
             if !through {
                 self.non_through_prim_count += 1;
             }
-            let mut verts = Vec::with_capacity(count);
+            let mut verts = std::mem::take(&mut self.scratch_verts);
+            verts.clear();
+            verts.reserve(count);
             for i in 0..count {
                 let va = vertex_address(mem, i);
-                let (px, py, pz) = read_pos_3d(mem, va.wrapping_add(pos_off as u32), pos_fmt);
-                let (sx, sy) = if through {
-                    (px, py)
+                let (mut px, mut py, mut pz) =
+                    read_pos_3d(mem, va.wrapping_add(pos_off as u32), pos_fmt, through);
+                let mut nx = 0.0f32;
+                let mut ny = 0.0f32;
+                let mut nz = 1.0f32;
+                let mut world_pos = [px, py, pz];
+                let mut world_nrm = [0.0f32, 0.0, 1.0];
+                if !through {
+                    let scale = match pos_fmt { 1 => 1.0 / 128.0, 2 => 1.0 / 32768.0, _ => 1.0 };
+                    px *= scale; py *= scale; pz *= scale;
+                    if nrm_size > 0 {
+                        (nx, ny, nz) = read_normal(mem, va.wrapping_add(nrm_off as u32), nrm_fmt);
+                    }
+                    if self.reverse_normal {
+                        nx = -nx; ny = -ny; nz = -nz;
+                    }
+                    if weight_count != 0 {
+                        let mut skinned = [0.0; 3];
+                        let mut skinned_nrm = [0.0; 3];
+                        for bone in 0..weight_count {
+                            let addr = va.wrapping_add((bone * weight_size) as u32);
+                            let weight = match weight_fmt {
+                                1 => mem.read_u8(addr) as f32 / 128.0,
+                                2 => mem.read_u16(addr) as f32 / 32768.0,
+                                _ => f32::from_bits(mem.read_u32(addr)),
+                            };
+                            let m = &self.bone_mtx[bone];
+                            for axis in 0..3 {
+                                skinned[axis] += weight * (m[axis] * px + m[4 + axis] * py + m[8 + axis] * pz + m[12 + axis]);
+                                if nrm_size > 0 {
+                                    skinned_nrm[axis] += weight * (m[axis] * nx + m[4 + axis] * ny + m[8 + axis] * nz);
+                                }
+                            }
+                        }
+                        [px, py, pz] = skinned;
+                        if nrm_size > 0 {
+                            [nx, ny, nz] = skinned_nrm;
+                        }
+                    }
+                    world_pos = [
+                        self.world_mtx[0] * px + self.world_mtx[4] * py + self.world_mtx[8] * pz + self.world_mtx[12],
+                        self.world_mtx[1] * px + self.world_mtx[5] * py + self.world_mtx[9] * pz + self.world_mtx[13],
+                        self.world_mtx[2] * px + self.world_mtx[6] * py + self.world_mtx[10] * pz + self.world_mtx[14],
+                    ];
+                    let wnx = self.world_mtx[0] * nx + self.world_mtx[4] * ny + self.world_mtx[8] * nz;
+                    let wny = self.world_mtx[1] * nx + self.world_mtx[5] * ny + self.world_mtx[9] * nz;
+                    let wnz = self.world_mtx[2] * nx + self.world_mtx[6] * ny + self.world_mtx[10] * nz;
+                    let len = (wnx * wnx + wny * wny + wnz * wnz).sqrt();
+                    world_nrm = if len > 1e-6 {
+                        [wnx / len, wny / len, wnz / len]
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    };
+                }
+                let (sx, sy, sz, inv_w) = if through {
+                    (px, py, pz.clamp(self.min_z as f32, self.max_z as f32), 1.0)
                 } else {
-                    self.project_vertex(px, py, pz)
+                    self.project_world_vertex(world_pos[0], world_pos[1], world_pos[2])
                 };
-                let (u, v) = if tex_size > 0 {
+                let (mut u, mut v) = if tex_size > 0 {
                     read_uv(mem, va.wrapping_add(tex_off as u32), tex_fmt)
                 } else {
                     (0.0, 0.0)
                 };
-                let col = if col_size > 0 {
-                    read_color(mem, va.wrapping_add(col_off as u32), col_fmt)
+                if !through {
+                    let divisor = match tex_fmt { 1 => 128.0, 2 => 32768.0, _ => 1.0 };
+                    u = (u / divisor * self.tex_scale[0] + self.tex_offset[0]) * self.tex_width as f32;
+                    v = (v / divisor * self.tex_scale[1] + self.tex_offset[1]) * self.tex_height as f32;
+                }
+                let vcol = if col_size > 0 {
+                    Some(read_color(mem, va.wrapping_add(col_off as u32), col_fmt))
                 } else {
-                    0xFFFF_FFFF
+                    None
                 };
-                verts.push((sx, sy, u, v, col));
+                let col = if !through && self.lighting_enable {
+                    self.compute_lit_color(vcol, world_pos, world_nrm)
+                } else {
+                    vcol.unwrap_or((self.material_alpha << 24) | (self.material_ambient & 0x00FF_FFFF))
+                };
+                verts.push(Vertex3D { sx, sy, sz, inv_w, u, v, col });
             }
 
-            let tris: Vec<(usize, usize, usize)> = match prim_type {
-                3 => (0..count / 3).map(|t| (t * 3, t * 3 + 1, t * 3 + 2)).collect(),
-                4 => (0..count - 2)
-                    .map(|i| if i % 2 == 0 { (i, i + 1, i + 2) } else { (i + 1, i, i + 2) })
-                    .collect(),
-                5 => (1..count - 1).map(|i| (0, i, i + 1)).collect(),
-                _ => Vec::new(),
+            let tri_count = match prim_type {
+                3 => count / 3,
+                4 | 5 => count - 2,
+                _ => 0,
             };
 
             let use_tex = self.tex_enable && tex_size > 0 && self.tex_addr != 0;
-            for (i0, i1, i2) in tris {
-                self.raster_triangle(mem, verts[i0], verts[i1], verts[i2], use_tex);
+            if self.resolution_scale > 1 {
+                let upscaled_idx = if use_tex {
+                    // An edge-aware filter can magnify transparent atlas neighbors into
+                    // visible holes when a small patch is stretched across a UI panel.
+                    let texture_scale = if through && stretches_texture(&verts) {
+                        1
+                    } else {
+                        self.resolution_scale
+                    };
+                    self.prepare_texture(mem, texture_scale)
+                } else {
+                    None
+                };
+                if use_tex && upscaled_idx.is_none() {
+                    self.flush_queued_3d();
+                    let key = (self.fb_ptr & 0x1fff_ffff, self.fb_width, self.pixel_format);
+                    let mut surface = self.scaled_surfaces.remove(&key).expect("scaled surface was prepared");
+                    let z_key = (self.zbuf_ptr & 0x1fff_ffff, self.zbuf_width);
+                    let depth_len = (480 * self.resolution_scale as usize) * (272 * self.resolution_scale as usize);
+                    let mut depth = self
+                        .scaled_depths
+                        .remove(&z_key)
+                        .unwrap_or_else(|| vec![0xFFFF; depth_len]);
+                    for t in 0..tri_count {
+                        let (i0, i1, i2) = match prim_type {
+                            3 => (t * 3, t * 3 + 1, t * 3 + 2),
+                            4 => if t % 2 == 0 { (t, t + 1, t + 2) } else { (t + 1, t, t + 2) },
+                            _ => (0, t + 1, t + 2),
+                        };
+                        let (v0, v1, v2) = (verts[i0], verts[i1], verts[i2]);
+                        if v0.inv_w <= 0.0 || v1.inv_w <= 0.0 || v2.inv_w <= 0.0 {
+                            continue;
+                        }
+                        self.raster_triangle_with_buffers(
+                            mem,
+                            v0,
+                            v1,
+                            v2,
+                            use_tex,
+                            upscaled_idx,
+                            Some((&mut surface.pixels, &mut depth)),
+                        );
+                    }
+                    self.scaled_depths.insert(z_key, depth);
+                    self.scaled_surfaces.insert(key, surface);
+                } else {
+                    let fb_key = (self.fb_ptr & 0x1fff_ffff, self.fb_width, self.pixel_format);
+                    let z_key = (self.zbuf_ptr & 0x1fff_ffff, self.zbuf_width);
+                    self.queued_target = Some((fb_key, z_key));
+                    let state = Draw3DState {
+                        use_tex,
+                        upscaled_idx,
+                        z_en: self.ztest_enable,
+                        z_func: self.ztest_func,
+                        z_write: !self.zwrite_disable,
+                        a_test: self.alpha_test_enable,
+                        a_test_func: self.alpha_test_func,
+                        a_test_ref: self.alpha_test_ref,
+                        a_test_mask: self.alpha_test_mask,
+                        a_blend: self.alpha_blend_enable,
+                        blend_mode: self.blend_mode,
+                        blend_sfix: self.blend_sfix,
+                        blend_dfix: self.blend_dfix,
+                        tex_func: self.tex_func,
+                        clamp_u: self.tex_clamp_u,
+                        clamp_v: self.tex_clamp_v,
+                        min_zi: self.min_z as i32,
+                        max_zi: self.max_z as i32,
+                    };
+                    let batch_idx = if self.queued_batches.last() == Some(&state) {
+                        self.queued_batches.len() - 1
+                    } else {
+                        self.queued_batches.push(state);
+                        self.queued_batches.len() - 1
+                    };
+                    let scale = self.resolution_scale as i32;
+                    for t in 0..tri_count {
+                        let (i0, i1, i2) = match prim_type {
+                            3 => (t * 3, t * 3 + 1, t * 3 + 2),
+                            4 => if t % 2 == 0 { (t, t + 1, t + 2) } else { (t + 1, t, t + 2) },
+                            _ => (0, t + 1, t + 2),
+                        };
+                        let (v0, v1, v2) = (verts[i0], verts[i1], verts[i2]);
+                        if v0.inv_w <= 0.0 || v1.inv_w <= 0.0 || v2.inv_w <= 0.0 {
+                            continue;
+                        }
+                        let min_x = (v0.sx.min(v1.sx).min(v2.sx).floor() as i32).max(self.scissor_x1).clamp(0, 479);
+                        let max_x = (v0.sx.max(v1.sx).max(v2.sx).ceil() as i32).min(self.scissor_x2).clamp(0, 479);
+                        let min_y = (v0.sy.min(v1.sy).min(v2.sy).floor() as i32).max(self.scissor_y1).clamp(0, 271);
+                        let max_y = (v0.sy.max(v1.sy).max(v2.sy).ceil() as i32).min(self.scissor_y2).clamp(0, 271);
+                        if min_x > max_x || min_y > max_y {
+                            continue;
+                        }
+                        let area = edge(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
+                        if area.abs() < 1e-4 {
+                            continue;
+                        }
+                        if self.cull_enable && ((self.cull_mode == 0 && area <= 0.0) || (self.cull_mode == 1 && area >= 0.0)) {
+                            continue;
+                        }
+                        self.queued_tris.push(QueuedTriangle {
+                            v0,
+                            v1,
+                            v2,
+                            min_x,
+                            max_x,
+                            sy0: min_y * scale,
+                            sy1: (max_y + 1) * scale - 1,
+                            batch_idx,
+                        });
+                    }
+                }
+            } else {
+                let prompt_texture = if use_tex && self.uses_keyboard_atlas(mem) {
+                    self.prepare_texture(mem, 1)
+                } else {
+                    None
+                };
+                for t in 0..tri_count {
+                    let (i0, i1, i2) = match prim_type {
+                        3 => (t * 3, t * 3 + 1, t * 3 + 2),
+                        4 => if t % 2 == 0 { (t, t + 1, t + 2) } else { (t + 1, t, t + 2) },
+                        _ => (0, t + 1, t + 2),
+                    };
+                    let (v0, v1, v2) = (verts[i0], verts[i1], verts[i2]);
+                    if v0.inv_w <= 0.0 || v1.inv_w <= 0.0 || v2.inv_w <= 0.0 {
+                        continue;
+                    }
+                    self.raster_triangle_with_buffers(mem, v0, v1, v2, use_tex, prompt_texture, None);
+                }
             }
+            self.scratch_verts = verts;
         }
     }
 
-    fn project_vertex(&self, x: f32, y: f32, z: f32) -> (f32, f32) {
-        let wx = self.world_mtx[0] * x + self.world_mtx[4] * y + self.world_mtx[8] * z + self.world_mtx[12];
-        let wy = self.world_mtx[1] * x + self.world_mtx[5] * y + self.world_mtx[9] * z + self.world_mtx[13];
-        let wz = self.world_mtx[2] * x + self.world_mtx[6] * y + self.world_mtx[10] * z + self.world_mtx[14];
+    fn scaled_depth_mut(&mut self) -> &mut Vec<u16> {
+        let scale = self.resolution_scale as usize;
+        let key = (self.zbuf_ptr & 0x1fff_ffff, self.zbuf_width);
+        let len = (480 * scale) * (272 * scale);
+        self.scaled_depths.entry(key).or_insert_with(|| vec![0xFFFF; len])
+    }
 
+    fn project_world_vertex(&self, wx: f32, wy: f32, wz: f32) -> (f32, f32, f32, f32) {
         let vx = self.view_mtx[0] * wx + self.view_mtx[4] * wy + self.view_mtx[8] * wz + self.view_mtx[12];
         let vy = self.view_mtx[1] * wx + self.view_mtx[5] * wy + self.view_mtx[9] * wz + self.view_mtx[13];
         let vz = self.view_mtx[2] * wx + self.view_mtx[6] * wy + self.view_mtx[10] * wz + self.view_mtx[14];
 
         let cx = self.proj_mtx[0] * vx + self.proj_mtx[4] * vy + self.proj_mtx[8] * vz + self.proj_mtx[12];
         let cy = self.proj_mtx[1] * vx + self.proj_mtx[5] * vy + self.proj_mtx[9] * vz + self.proj_mtx[13];
+        let cz = self.proj_mtx[2] * vx + self.proj_mtx[6] * vy + self.proj_mtx[10] * vz + self.proj_mtx[14];
         let cw = self.proj_mtx[3] * vx + self.proj_mtx[7] * vy + self.proj_mtx[11] * vz + self.proj_mtx[15];
 
-        let inv_w = if cw.abs() > 1e-6 { 1.0 / cw } else { 1.0 };
-        let sx = (cx * inv_w) * self.vp_xscale + self.vp_xoffset;
-        let sy = (cy * inv_w) * self.vp_yscale + self.vp_yoffset;
-        (sx, sy)
+        let inv_w = if cw > 1e-6 {
+            1.0 / cw
+        } else if cw.abs() <= 1e-6 {
+            1.0
+        } else {
+            return (0.0, 0.0, 0.0, -1.0);
+        };
+        let sx = (cx * inv_w) * self.vp_xscale + self.vp_xoffset - self.offset_x;
+        let sy = (cy * inv_w) * self.vp_yscale + self.vp_yoffset - self.offset_y;
+        let sz = if self.vp_zscale != 0.0 || self.vp_zoffset != 0.0 {
+            ((cz * inv_w) * self.vp_zscale + self.vp_zoffset).clamp(self.min_z as f32, self.max_z as f32)
+        } else {
+            ((cz * inv_w) * 32767.5 + 32767.5).clamp(self.min_z as f32, self.max_z as f32)
+        };
+        (sx, sy, sz, inv_w)
     }
 
+    fn compute_lit_color(&self, vcol: Option<u32>, world_pos: [f32; 3], nrm: [f32; 3]) -> u32 {
+        let unpack = |c: u32| -> [f32; 3] {
+            [
+                (c & 0xFF) as f32 / 255.0,
+                ((c >> 8) & 0xFF) as f32 / 255.0,
+                ((c >> 16) & 0xFF) as f32 / 255.0,
+            ]
+        };
+        let v_rgb = vcol.map(unpack);
+        let mat_amb = if (self.material_update & 1) != 0 {
+            v_rgb.unwrap_or_else(|| unpack(self.material_ambient))
+        } else {
+            unpack(self.material_ambient)
+        };
+        let mat_dif = if (self.material_update & 2) != 0 {
+            v_rgb.unwrap_or_else(|| unpack(self.material_diffuse))
+        } else {
+            unpack(self.material_diffuse)
+        };
+        let mut acc = unpack(self.material_emissive);
+        let amb_g = unpack(self.ambient_color);
+        for c in 0..3 {
+            acc[c] += amb_g[c] * mat_amb[c];
+        }
+        for i in 0..4 {
+            if !self.light_enable[i] {
+                continue;
+            }
+            let la = unpack(self.light_ambient[i]);
+            let ld = unpack(self.light_diffuse[i]);
+            for c in 0..3 {
+                acc[c] += la[c] * mat_amb[c];
+            }
+            let raw_dir = if self.light_type[i] == 0 {
+                self.light_pos[i]
+            } else {
+                [
+                    self.light_pos[i][0] - world_pos[0],
+                    self.light_pos[i][1] - world_pos[1],
+                    self.light_pos[i][2] - world_pos[2],
+                ]
+            };
+            let len = (raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2]).sqrt();
+            if len > 1e-6 {
+                let ndotl = ((nrm[0] * raw_dir[0] + nrm[1] * raw_dir[1] + nrm[2] * raw_dir[2]) / len).max(0.0);
+                for c in 0..3 {
+                    acc[c] += ld[c] * mat_dif[c] * ndotl;
+                }
+            }
+        }
+        let r = (acc[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+        let g = (acc[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+        let b = (acc[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+        let a = if (self.material_update & 1) != 0 {
+            vcol.map(|c| (c >> 24) & 0xFF).unwrap_or(self.material_alpha)
+        } else {
+            self.material_alpha
+        };
+        (a << 24) | (b << 16) | (g << 8) | r
+    }
+
+    #[cfg(test)]
     fn raster_triangle(
         &mut self,
         mem: &mut PspMemory,
-        v0: (f32, f32, f32, f32, u32),
-        v1: (f32, f32, f32, f32, u32),
-        v2: (f32, f32, f32, f32, u32),
+        v0: Vertex3D,
+        v1: Vertex3D,
+        v2: Vertex3D,
         use_tex: bool,
     ) {
-        let min_x = (v0.0.min(v1.0).min(v2.0).floor() as i32).max(self.scissor_x1).clamp(0, 479);
-        let max_x = (v0.0.max(v1.0).max(v2.0).ceil() as i32).min(self.scissor_x2).clamp(0, 479);
-        let min_y = (v0.1.min(v1.1).min(v2.1).floor() as i32).max(self.scissor_y1).clamp(0, 271);
-        let max_y = (v0.1.max(v1.1).max(v2.1).ceil() as i32).min(self.scissor_y2).clamp(0, 271);
-
-        let area = edge(v0.0, v0.1, v1.0, v1.1, v2.0, v2.1);
-        if area.abs() < 1e-4 {
-            return;
-        }
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                let px = x as f32 + 0.5;
-                let py = y as f32 + 0.5;
-                let w0 = edge(v1.0, v1.1, v2.0, v2.1, px, py) / area;
-                let w1 = edge(v2.0, v2.1, v0.0, v0.1, px, py) / area;
-                let w2 = edge(v0.0, v0.1, v1.0, v1.1, px, py) / area;
-                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                    let src = if use_tex {
-                        let u = (w0 * v0.2 + w1 * v1.2 + w2 * v2.2).max(0.0) as u32;
-                        let v = (w0 * v0.3 + w1 * v1.3 + w2 * v2.3).max(0.0) as u32;
-                        let texel = self.sample_texel_uv(mem, u, v);
-                        apply_tex_func(texel, v0.4, self.tex_func)
-                    } else {
-                        v0.4
-                    };
-                    if !alpha_test_pass(
-                        src,
-                        self.alpha_test_enable,
-                        self.alpha_test_func,
-                        self.alpha_test_ref,
-                        self.alpha_test_mask,
-                    ) {
-                        continue;
-                    }
-                    let final_col = if self.alpha_blend_enable {
-                        let dst = read_fb_pixel(mem, self.fb_ptr, self.fb_width, self.pixel_format, x as u32, y as u32);
-                        blend_ge(src, dst, self.blend_mode, self.blend_sfix, self.blend_dfix)
-                    } else {
-                        src
-                    };
-                    write_fb_pixel(mem, self.fb_ptr, self.fb_width, self.pixel_format, x as u32, y as u32, final_col);
-                    self.pixels_written += 1;
-                }
-            }
-        }
         if self.resolution_scale > 1 {
-            let scale = self.resolution_scale as i32;
             let upscaled_idx = if use_tex {
-                self.prepare_upscaled_texture(mem)
+                self.prepare_texture(mem, self.resolution_scale)
             } else {
                 None
             };
-            let tex_scale = upscaled_idx
-                .map(|idx| self.upscaled_textures[idx].scale)
-                .unwrap_or(1);
             let key = (self.fb_ptr & 0x1fff_ffff, self.fb_width, self.pixel_format);
             let mut surface = self.scaled_surfaces.remove(&key).expect("scaled surface was prepared");
-            let width = 480 * scale as usize;
-            for y in min_y * scale..(max_y + 1) * scale {
-                for x in min_x * scale..(max_x + 1) * scale {
-                    let px = (x as f32 + 0.5) / scale as f32;
-                    let py = (y as f32 + 0.5) / scale as f32;
-                    let w0 = edge(v1.0, v1.1, v2.0, v2.1, px, py) / area;
-                    let w1 = edge(v2.0, v2.1, v0.0, v0.1, px, py) / area;
-                    let w2 = edge(v0.0, v0.1, v1.0, v1.1, px, py) / area;
-                    if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                        let src = if use_tex {
-                            let fu = (w0 * v0.2 + w1 * v1.2 + w2 * v2.2).max(0.0);
-                            let fv = (w0 * v0.3 + w1 * v1.3 + w2 * v2.3).max(0.0);
-                            let texel = if let Some(u_idx) = upscaled_idx {
-                                sample_upscaled_coords(
-                                    &self.upscaled_textures[u_idx],
-                                    (fu * tex_scale as f32) as u32,
-                                    (fv * tex_scale as f32) as u32,
-                                    self.tex_clamp_u,
-                                    self.tex_clamp_v,
-                                )
-                            } else {
-                                self.sample_texel_uv(mem, fu as u32, fv as u32)
-                            };
-                            apply_tex_func(texel, v0.4, self.tex_func)
-                        } else {
-                            v0.4
-                        };
-                        if alpha_test_pass(src, self.alpha_test_enable, self.alpha_test_func, self.alpha_test_ref, self.alpha_test_mask) {
-                            let dst = &mut surface.pixels[y as usize * width + x as usize];
-                            *dst = if !self.alpha_blend_enable {
-                                src
-                            } else if self.blend_mode == 0x32 && src >> 24 == 255 {
-                                src | 0xff00_0000
-                            } else if self.blend_mode == 0x32 && src >> 24 == 0 {
-                                *dst | 0xff00_0000
-                            } else {
-                                blend_ge(src, *dst, self.blend_mode, self.blend_sfix, self.blend_dfix)
-                            };
-                        }
-                    }
+            let z_key = (self.zbuf_ptr & 0x1fff_ffff, self.zbuf_width);
+            let depth_len = (480 * self.resolution_scale as usize) * (272 * self.resolution_scale as usize);
+            let mut depth = self
+                .scaled_depths
+                .remove(&z_key)
+                .unwrap_or_else(|| vec![0xFFFF; depth_len]);
+            self.raster_triangle_with_buffers(
+                mem,
+                v0,
+                v1,
+                v2,
+                use_tex,
+                upscaled_idx,
+                Some((&mut surface.pixels, &mut depth)),
+            );
+            self.scaled_depths.insert(z_key, depth);
+            self.scaled_surfaces.insert(key, surface);
+        } else {
+            self.raster_triangle_with_buffers(mem, v0, v1, v2, use_tex, None, None);
+        }
+    }
+
+    fn raster_triangle_with_buffers(
+        &mut self,
+        mem: &mut PspMemory,
+        v0: Vertex3D,
+        v1: Vertex3D,
+        v2: Vertex3D,
+        use_tex: bool,
+        upscaled_idx: Option<usize>,
+        scaled: Option<(&mut [u32], &mut [u16])>,
+    ) {
+        let min_x = (v0.sx.min(v1.sx).min(v2.sx).floor() as i32).max(self.scissor_x1).clamp(0, 479);
+        let max_x = (v0.sx.max(v1.sx).max(v2.sx).ceil() as i32).min(self.scissor_x2).clamp(0, 479);
+        let min_y = (v0.sy.min(v1.sy).min(v2.sy).floor() as i32).max(self.scissor_y1).clamp(0, 271);
+        let max_y = (v0.sy.max(v1.sy).max(v2.sy).ceil() as i32).min(self.scissor_y2).clamp(0, 271);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+
+        let area = edge(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
+        if area.abs() < 1e-4 {
+            return;
+        }
+        if self.cull_enable && ((self.cull_mode == 0 && area <= 0.0) || (self.cull_mode == 1 && area >= 0.0)) {
+            return;
+        }
+        let inv_area = 1.0 / area;
+        let uniform_col = v0.col == v1.col && v1.col == v2.col;
+        let perspective_uv = (v0.inv_w - v1.inv_w).abs() > 1e-6 || (v1.inv_w - v2.inv_w).abs() > 1e-6;
+        let u0w = v0.u * v0.inv_w;
+        let u1w = v1.u * v1.inv_w;
+        let u2w = v2.u * v2.inv_w;
+        let v0w = v0.v * v0.inv_w;
+        let v1w = v1.v * v1.inv_w;
+        let v2w = v2.v * v2.inv_w;
+
+        let span_bounds = |w_row: [f32; 3], dw_dx: [f32; 3], max_k: i32| -> Option<(i32, i32)> {
+            let mut k0 = 0i32;
+            let mut k1 = max_k;
+            for i in 0..3 {
+                let d = dw_dx[i];
+                let w = w_row[i];
+                if d > 1e-7 {
+                    let k = (-w / d).floor() as i32 - 1;
+                    if k > k0 { k0 = k; }
+                } else if d < -1e-7 {
+                    let k = (-w / d).ceil() as i32 + 1;
+                    if k < k1 { k1 = k; }
+                } else if w < -1e-5 {
+                    return None;
                 }
             }
-            self.scaled_surfaces.insert(key, surface);
+            (k0 <= k1).then_some((k0, k1))
+        };
+
+        if let Some((pixels, depth)) = scaled {
+            let scale = self.resolution_scale as i32;
+            let state = Draw3DState {
+                use_tex,
+                upscaled_idx,
+                z_en: self.ztest_enable,
+                z_func: self.ztest_func,
+                z_write: !self.zwrite_disable,
+                a_test: self.alpha_test_enable,
+                a_test_func: self.alpha_test_func,
+                a_test_ref: self.alpha_test_ref,
+                a_test_mask: self.alpha_test_mask,
+                a_blend: self.alpha_blend_enable,
+                blend_mode: self.blend_mode,
+                blend_sfix: self.blend_sfix,
+                blend_dfix: self.blend_dfix,
+                tex_func: self.tex_func,
+                clamp_u: self.tex_clamp_u,
+                clamp_v: self.tex_clamp_v,
+                min_zi: self.min_z as i32,
+                max_zi: self.max_z as i32,
+            };
+            let tri = QueuedTriangle {
+                v0,
+                v1,
+                v2,
+                min_x,
+                max_x,
+                sy0: min_y * scale,
+                sy1: (max_y + 1) * scale - 1,
+                batch_idx: 0,
+            };
+            let tex_fb = GeTexFallback {
+                mem,
+                tex_addr: self.tex_addr,
+                tex_buf_width: self.tex_buf_width,
+                tex_format: self.tex_format,
+                tex_swizzle: self.tex_swizzle,
+                clut: &self.clut,
+                clut_shift: self.clut_shift,
+                clut_mask: self.clut_mask,
+                clut_start: self.clut_start,
+            };
+            let upscaled_tex = upscaled_idx.map(|idx| &self.upscaled_textures[idx]);
+            raster_tri_scaled_band(
+                &state,
+                &tri,
+                scale,
+                0,
+                272 * scale - 1,
+                upscaled_tex,
+                Some(&tex_fb),
+                pixels,
+                depth,
+            );
+        } else {
+            let dw_dx = [
+                (v2.sy - v1.sy) * inv_area,
+                (v0.sy - v2.sy) * inv_area,
+                (v1.sy - v0.sy) * inv_area,
+            ];
+            let dw_dy = [
+                -(v2.sx - v1.sx) * inv_area,
+                -(v0.sx - v2.sx) * inv_area,
+                -(v1.sx - v0.sx) * inv_area,
+            ];
+            let dz_dx = dw_dx[0] * v0.sz + dw_dx[1] * v1.sz + dw_dx[2] * v2.sz;
+            let px0 = min_x as f32 + 0.5;
+            let py0 = min_y as f32 + 0.5;
+            let mut w_row = [
+                edge(v1.sx, v1.sy, v2.sx, v2.sy, px0, py0) * inv_area,
+                edge(v2.sx, v2.sy, v0.sx, v0.sy, px0, py0) * inv_area,
+                edge(v0.sx, v0.sy, v1.sx, v1.sy, px0, py0) * inv_area,
+            ];
+            let max_k = max_x - min_x;
+            for y in min_y..=max_y {
+                if let Some((k0, k1)) = span_bounds(w_row, dw_dx, max_k) {
+                    let fk = k0 as f32;
+                    let mut w0 = w_row[0] + fk * dw_dx[0];
+                    let mut w1 = w_row[1] + fk * dw_dx[1];
+                    let mut w2 = w_row[2] + fk * dw_dx[2];
+                    let mut z_cur = w0 * v0.sz + w1 * v1.sz + w2 * v2.sz;
+                    for k in k0..=k1 {
+                        if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                            let x = (min_x + k) as u32;
+                            let pz = (z_cur + 0.5).clamp(self.min_z as f32, self.max_z as f32) as u16;
+                            let mut z_pass = true;
+                            if self.ztest_enable && self.zbuf_ptr != 0 {
+                                let za = z_addr(self.zbuf_ptr, self.zbuf_width, x, y as u32);
+                                let old_z = mem.read_u16(za);
+                                if !z_test_pass(pz, old_z, self.ztest_func) {
+                                    z_pass = false;
+                                }
+                            }
+                            if z_pass {
+                                let vert_col = if uniform_col { v0.col } else { lerp_rgba(v0.col, v1.col, v2.col, w0, w1, w2) };
+                                let src = if use_tex {
+                                    let (fu, fv) = if perspective_uv {
+                                        let pw_sum = w0 * v0.inv_w + w1 * v1.inv_w + w2 * v2.inv_w;
+                                        if pw_sum > 0.0 {
+                                            let inv_sum = 1.0 / pw_sum;
+                                            (
+                                                (w0 * u0w + w1 * u1w + w2 * u2w) * inv_sum,
+                                                (w0 * v0w + w1 * v1w + w2 * v2w) * inv_sum,
+                                            )
+                                        } else {
+                                            (w0 * v0.u + w1 * v1.u + w2 * v2.u, w0 * v0.v + w1 * v1.v + w2 * v2.v)
+                                        }
+                                    } else {
+                                        (w0 * v0.u + w1 * v1.u + w2 * v2.u, w0 * v0.v + w1 * v1.v + w2 * v2.v)
+                                    };
+                                    let texel = self.sample_prepared_or_native(
+                                        mem, upscaled_idx, fu.max(0.0) as u32, fv.max(0.0) as u32,
+                                    );
+                                    apply_tex_func(texel, vert_col, self.tex_func)
+                                } else {
+                                    vert_col
+                                };
+                                if alpha_test_pass(
+                                    src,
+                                    self.alpha_test_enable,
+                                    self.alpha_test_func,
+                                    self.alpha_test_ref,
+                                    self.alpha_test_mask,
+                                ) {
+                                    if self.ztest_enable && self.zbuf_ptr != 0 && !self.zwrite_disable {
+                                        mem.write_u16(z_addr(self.zbuf_ptr, self.zbuf_width, x, y as u32), pz);
+                                    }
+                                    let final_col = if self.alpha_blend_enable {
+                                        let dst = read_fb_pixel(mem, self.fb_ptr, self.fb_width, self.pixel_format, x, y as u32);
+                                        blend_ge(src, dst, self.blend_mode, self.blend_sfix, self.blend_dfix)
+                                    } else {
+                                        src
+                                    };
+                                    write_fb_pixel(mem, self.fb_ptr, self.fb_width, self.pixel_format, x, y as u32, final_col);
+                                    self.pixels_written += 1;
+                                }
+                            }
+                        }
+                        w0 += dw_dx[0];
+                        w1 += dw_dx[1];
+                        w2 += dw_dx[2];
+                        z_cur += dz_dx;
+                    }
+                }
+                w_row[0] += dw_dy[0];
+                w_row[1] += dw_dy[1];
+                w_row[2] += dw_dy[2];
+            }
         }
     }
 
@@ -1048,10 +1862,30 @@ impl GeState {
         )
     }
 
-    fn prepare_upscaled_texture(&mut self, mem: &PspMemory) -> Option<usize> {
-        let mut tex_scale = self.resolution_scale.clamp(1, 4);
-        if tex_scale <= 1
-            || self.tex_width == 0
+    #[inline]
+    fn sample_prepared_or_native(&self, mem: &PspMemory, texture: Option<usize>, u: u32, v: u32) -> u32 {
+        if let Some(index) = texture {
+            sample_upscaled_coords(&self.upscaled_textures[index], u, v, self.tex_clamp_u, self.tex_clamp_v)
+        } else {
+            self.sample_texel_uv(mem, u, v)
+        }
+    }
+
+    fn has_keyboard_atlas_format(&self) -> bool {
+        self.tex_format == 4 && self.tex_swizzle && self.tex_buf_width == 256
+            && self.tex_width == 256 && self.tex_height == 256
+    }
+
+    fn uses_keyboard_atlas(&self, mem: &PspMemory) -> bool {
+        self.keyboard_prompts.is_some()
+            && self.has_keyboard_atlas_format()
+            && self.sprite_texture_bytes(mem).is_some_and(KeyboardPrompts::is_atlas)
+            && KeyboardPrompts::font().is_some()
+    }
+
+    fn prepare_texture(&mut self, mem: &PspMemory, scale: u32) -> Option<usize> {
+        let mut tex_scale = scale.clamp(1, 4);
+        if self.tex_width == 0
             || self.tex_height == 0
             || self.tex_width > 512
             || self.tex_height > 512
@@ -1061,7 +1895,6 @@ impl GeState {
         if self.tex_width * self.tex_height > 256 * 256 {
             tex_scale = tex_scale.min(2);
         }
-        let bytes = self.sprite_texture_bytes(mem)?;
         let key = TextureCacheKey {
             addr: self.tex_addr,
             buf_width: self.tex_buf_width,
@@ -1074,35 +1907,122 @@ impl GeState {
             clut_mask: self.clut_mask,
             clut_start: self.clut_start,
         };
+        if self.in_execute_list {
+            if let Some(&cached) = self.list_tex_cache.get(&key) {
+                return cached;
+            }
+        }
+        let Some(bytes) = self.sprite_texture_bytes(mem) else {
+            if self.in_execute_list {
+                self.list_tex_cache.insert(key, None);
+            }
+            return None;
+        };
+        let track_pages = mem.tracks_guest_writes();
+        let start_addr = self.tex_addr & 0x1fff_ffff;
+        let page_start = start_addr & !4095;
+        let page_end = (start_addr + bytes.len().saturating_sub(1) as u32) & !4095;
+        let page_count = ((page_end - page_start) / 4096) as usize + 1;
+
         if let Some(pos) = self.upscaled_textures.iter().position(|entry| {
             entry.key == key
                 && (self.tex_format < 4 || entry.palette == self.clut)
-                && entry.texture_bytes == bytes
+                && if track_pages && entry.page_start == page_start && entry.page_versions.len() == page_count {
+                    entry.page_versions.iter().enumerate().all(|(i, &v)| {
+                        v == mem.page_generation(page_start + (i as u32) * 4096)
+                    })
+                } else {
+                    entry.texture_bytes == bytes
+                }
         }) {
+            self.upscale_lru_tick += 1;
+            self.upscaled_textures[pos].last_used = self.upscale_lru_tick;
+            if self.in_execute_list {
+                self.list_tex_cache.insert(key, Some(pos));
+            }
             return Some(pos);
         }
 
         let w = self.tex_width as usize;
         let h = self.tex_height as usize;
-        let mut base = Vec::with_capacity(w * h);
-        for v in 0..self.tex_height {
-            for u in 0..self.tex_width {
-                base.push(sample_texel(
-                    mem,
-                    &self.clut,
-                    self.clut_shift,
-                    self.clut_mask,
-                    self.clut_start,
-                    self.tex_addr,
-                    self.tex_buf_width,
-                    self.tex_format,
-                    self.tex_swizzle,
-                    u,
-                    v,
-                ));
+        let mut base = vec![0u32; w * h];
+        let mut decoded_fast = false;
+        if self.tex_swizzle && self.tex_format == 4 && (w & 31) == 0 && (h & 7) == 0 && self.tex_buf_width >= self.tex_width {
+            let row_bytes = (self.tex_buf_width as usize * 4) / 8;
+            let blocks_per_row = (row_bytes / 16).max(1);
+            let w_tiles = w / 32;
+            let h_tiles = h / 8;
+            let needed = ((h_tiles - 1) * blocks_per_row + (w_tiles - 1)) * 128 + 128;
+            if bytes.len() >= needed {
+                let mut lut = [0u32; 16];
+                for n in 0..16u32 {
+                    let ci = (((n >> self.clut_shift) & self.clut_mask) | self.clut_start) & 0xFF;
+                    lut[n as usize] = self.clut[ci as usize];
+                }
+                for ty in 0..h_tiles {
+                    for tx in 0..w_tiles {
+                        let tile_base = (ty * blocks_per_row + tx) * 128;
+                        for r in 0..8 {
+                            let src = &bytes[tile_base + r * 16..tile_base + r * 16 + 16];
+                            let dst = &mut base[(ty * 8 + r) * w + tx * 32..(ty * 8 + r) * w + tx * 32 + 32];
+                            for (bi, &b) in src.iter().enumerate() {
+                                dst[bi * 2] = lut[(b & 0xF) as usize];
+                                dst[bi * 2 + 1] = lut[(b >> 4) as usize];
+                            }
+                        }
+                    }
+                }
+                decoded_fast = true;
+            }
+        } else if self.tex_swizzle && self.tex_format == 5 && (w & 15) == 0 && (h & 7) == 0 && self.tex_buf_width >= self.tex_width {
+            let row_bytes = (self.tex_buf_width as usize * 8) / 8;
+            let blocks_per_row = (row_bytes / 16).max(1);
+            let w_tiles = w / 16;
+            let h_tiles = h / 8;
+            let needed = ((h_tiles - 1) * blocks_per_row + (w_tiles - 1)) * 128 + 128;
+            if bytes.len() >= needed {
+                let mut lut = [0u32; 256];
+                for n in 0..256u32 {
+                    let ci = (((n >> self.clut_shift) & self.clut_mask) | self.clut_start) & 0xFF;
+                    lut[n as usize] = self.clut[ci as usize];
+                }
+                for ty in 0..h_tiles {
+                    for tx in 0..w_tiles {
+                        let tile_base = (ty * blocks_per_row + tx) * 128;
+                        for r in 0..8 {
+                            let src = &bytes[tile_base + r * 16..tile_base + r * 16 + 16];
+                            let dst = &mut base[(ty * 8 + r) * w + tx * 16..(ty * 8 + r) * w + tx * 16 + 16];
+                            for (bi, &b) in src.iter().enumerate() {
+                                dst[bi] = lut[b as usize];
+                            }
+                        }
+                    }
+                }
+                decoded_fast = true;
             }
         }
-        let (up_w, up_h, pixels) = match tex_scale {
+        if !decoded_fast {
+            for v in 0..self.tex_height {
+                let row_dst = &mut base[v as usize * w..(v as usize + 1) * w];
+                for u in 0..self.tex_width {
+                    row_dst[u as usize] = sample_texel(
+                        mem,
+                        &self.clut,
+                        self.clut_shift,
+                        self.clut_mask,
+                        self.clut_start,
+                        self.tex_addr,
+                        self.tex_buf_width,
+                        self.tex_format,
+                        self.tex_swizzle,
+                        u,
+                        v,
+                    );
+                }
+            }
+        }
+        let (up_w, up_h, mut pixels) = match tex_scale {
+            1 => (w, h, base),
             2 => (w * 2, h * 2, scale2x_rgba(&base, w, h)),
             3 => (w * 3, h * 3, scale3x_rgba(&base, w, h)),
             _ => {
@@ -1110,6 +2030,11 @@ impl GeState {
                 (w * 4, h * 4, scale2x_rgba(&mid, w * 2, h * 2))
             }
         };
+        if let Some(prompts) = &self.keyboard_prompts {
+            if self.has_keyboard_atlas_format() && KeyboardPrompts::is_atlas(bytes) {
+                prompts.paint_atlas(&mut pixels, tex_scale as usize);
+            }
+        }
 
         let entry_bytes = pixels.len() * 4 + bytes.len();
         let mut used: usize = self
@@ -1117,24 +2042,656 @@ impl GeState {
             .iter()
             .map(|e| e.pixels.len() * 4 + e.texture_bytes.len())
             .sum();
-        while (used + entry_bytes > 64 * 1024 * 1024 || self.upscaled_textures.len() >= 64)
+        let mut evicted = false;
+        while (used + entry_bytes > 128 * 1024 * 1024 || self.upscaled_textures.len() >= 256)
             && !self.upscaled_textures.is_empty()
         {
-            if let Some(old) = self.upscaled_textures.pop_front() {
+            if !evicted {
+                self.flush_queued_3d();
+            }
+            if let Some((lru_idx, _)) = self.upscaled_textures.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+                let old = self.upscaled_textures.swap_remove(lru_idx);
                 used = used.saturating_sub(old.pixels.len() * 4 + old.texture_bytes.len());
+                evicted = true;
+            } else {
+                break;
             }
         }
-        self.upscaled_textures.push_back(UpscaledTexture {
-            key,
+        if evicted {
+            self.list_tex_cache.clear();
+        }
+        let page_versions: Vec<u64> = if track_pages {
+            (0..page_count)
+                .map(|i| mem.page_generation(page_start + (i as u32) * 4096))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.upscale_lru_tick += 1;
+        let tick = self.upscale_lru_tick;
+        self.upscaled_textures.push(UpscaledTexture {
+            key: key.clone(),
             palette: self.clut,
-            texture_bytes: bytes.to_vec(),
+            texture_bytes: if track_pages { Vec::new() } else { bytes.to_vec() },
+            page_start,
+            page_versions,
             scale: tex_scale,
             width: up_w as u32,
             height: up_h as u32,
             pixels,
+            last_used: tick,
         });
-        Some(self.upscaled_textures.len() - 1)
+        let idx = self.upscaled_textures.len() - 1;
+        if self.in_execute_list {
+            self.list_tex_cache.insert(key, Some(idx));
+        }
+        Some(idx)
     }
+
+    fn flush_queued_3d(&mut self) {
+        if self.queued_tris.is_empty() {
+            self.queued_batches.clear();
+            return;
+        }
+        let Some((fb_key, z_key)) = self.queued_target else {
+            self.queued_tris.clear();
+            self.queued_batches.clear();
+            return;
+        };
+        let scale = self.resolution_scale as usize;
+        let width = 480 * scale;
+        let total_rows = 272 * scale;
+        let Some(mut surface) = self.scaled_surfaces.remove(&fb_key) else {
+            self.queued_tris.clear();
+            self.queued_batches.clear();
+            return;
+        };
+        let depth_len = width * total_rows;
+        let mut depth = self
+            .scaled_depths
+            .remove(&z_key)
+            .unwrap_or_else(|| vec![0xFFFF; depth_len]);
+
+        let est_px: u64 = self
+            .queued_tris
+            .iter()
+            .map(|t| (t.sy1 - t.sy0 + 1) as u64 * ((t.max_x - t.min_x + 1) as u64 * scale as u64))
+            .sum::<u64>()
+            / 2;
+        let workers = if est_px >= 65_536 {
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 8))
+                .unwrap_or(4)
+        } else {
+            1
+        };
+
+        let batches = &self.queued_batches;
+        let tris = &self.queued_tris;
+        let upscaled_textures = &self.upscaled_textures;
+        let scale_i32 = scale as i32;
+
+        if workers <= 1 {
+            let band_y0 = 0i32;
+            let band_y1 = total_rows as i32 - 1;
+            for tri in tris {
+                let state = &batches[tri.batch_idx];
+                let up_tex = state.upscaled_idx.map(|i| &upscaled_textures[i]);
+                raster_tri_scaled_band(
+                    state,
+                    tri,
+                    scale_i32,
+                    band_y0,
+                    band_y1,
+                    up_tex,
+                    None,
+                    &mut surface.pixels,
+                    &mut depth,
+                );
+            }
+        } else {
+            let band_rows = (total_rows + workers - 1) / workers;
+            let chunk_len = band_rows * width;
+            std::thread::scope(|s| {
+                let mut px_chunks = surface.pixels.chunks_mut(chunk_len);
+                let mut dp_chunks = depth.chunks_mut(chunk_len);
+                let first_px = px_chunks.next();
+                let first_dp = dp_chunks.next();
+                for (b_idx, (band_px, band_dp)) in (1usize..).zip(px_chunks.zip(dp_chunks)) {
+                    let band_y0 = (b_idx * band_rows) as i32;
+                    let band_y1 = band_y0 + (band_px.len() / width) as i32 - 1;
+                    s.spawn(move || {
+                        for tri in tris {
+                            if tri.sy1 < band_y0 || tri.sy0 > band_y1 {
+                                continue;
+                            }
+                            let state = &batches[tri.batch_idx];
+                            let up_tex = state.upscaled_idx.map(|i| &upscaled_textures[i]);
+                            raster_tri_scaled_band(
+                                state,
+                                tri,
+                                scale_i32,
+                                band_y0,
+                                band_y1,
+                                up_tex,
+                                None,
+                                band_px,
+                                band_dp,
+                            );
+                        }
+                    });
+                }
+                if let (Some(band_px), Some(band_dp)) = (first_px, first_dp) {
+                    let band_y0 = 0i32;
+                    let band_y1 = (band_px.len() / width) as i32 - 1;
+                    for tri in tris {
+                        if tri.sy1 < band_y0 || tri.sy0 > band_y1 {
+                            continue;
+                        }
+                        let state = &batches[tri.batch_idx];
+                        let up_tex = state.upscaled_idx.map(|i| &upscaled_textures[i]);
+                        raster_tri_scaled_band(
+                            state,
+                            tri,
+                            scale_i32,
+                            band_y0,
+                            band_y1,
+                            up_tex,
+                            None,
+                            band_px,
+                            band_dp,
+                        );
+                    }
+                }
+            });
+        }
+
+        self.scaled_depths.insert(z_key, depth);
+        self.scaled_surfaces.insert(fb_key, surface);
+        self.queued_tris.clear();
+        self.queued_batches.clear();
+    }
+}
+
+struct GeTexFallback<'a> {
+    mem: &'a PspMemory,
+    tex_addr: u32,
+    tex_buf_width: u32,
+    tex_format: u32,
+    tex_swizzle: bool,
+    clut: &'a [u32; 256],
+    clut_shift: u32,
+    clut_mask: u32,
+    clut_start: u32,
+}
+
+fn raster_tri_scaled_band(
+    state: &Draw3DState,
+    tri: &QueuedTriangle,
+    scale: i32,
+    band_y0: i32,
+    band_y1: i32,
+    upscaled_tex: Option<&UpscaledTexture>,
+    tex_fallback: Option<&GeTexFallback<'_>>,
+    pixels: &mut [u32],
+    depth: &mut [u16],
+) {
+    let sy0 = tri.sy0.max(band_y0);
+    let sy1 = tri.sy1.min(band_y1);
+    if sy0 > sy1 {
+        return;
+    }
+    let (v0, v1, v2) = (tri.v0, tri.v1, tri.v2);
+    let area = edge(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
+    if area.abs() < 1e-4 {
+        return;
+    }
+    let inv_area = 1.0 / area;
+    let uniform_col = v0.col == v1.col && v1.col == v2.col;
+    let perspective_uv = (v0.inv_w - v1.inv_w).abs() > 1e-6 || (v1.inv_w - v2.inv_w).abs() > 1e-6;
+    let u0w = v0.u * v0.inv_w;
+    let u1w = v1.u * v1.inv_w;
+    let u2w = v2.u * v2.inv_w;
+    let v0w = v0.v * v0.inv_w;
+    let v1w = v1.v * v1.inv_w;
+    let v2w = v2.v * v2.inv_w;
+
+    let inv_scale = 1.0 / scale as f32;
+    let tex_scale = upscaled_tex.map(|t| t.scale as f32).unwrap_or(1.0);
+    let width = 480 * scale as usize;
+    let sx0 = tri.min_x * scale;
+    let sx1 = (tri.max_x + 1) * scale - 1;
+    let max_k = sx1 - sx0;
+    let step = inv_area * inv_scale;
+    let dw_dx = [
+        (v2.sy - v1.sy) * step,
+        (v0.sy - v2.sy) * step,
+        (v1.sy - v0.sy) * step,
+    ];
+    let dw_dy = [
+        -(v2.sx - v1.sx) * step,
+        -(v0.sx - v2.sx) * step,
+        -(v1.sx - v0.sx) * step,
+    ];
+    let dz_dx = dw_dx[0] * v0.sz + dw_dx[1] * v1.sz + dw_dx[2] * v2.sz;
+    let dpw_dx = dw_dx[0] * v0.inv_w + dw_dx[1] * v1.inv_w + dw_dx[2] * v2.inv_w;
+    let dpu_dx = dw_dx[0] * u0w + dw_dx[1] * u1w + dw_dx[2] * u2w;
+    let dpv_dx = dw_dx[0] * v0w + dw_dx[1] * v1w + dw_dx[2] * v2w;
+    let px0 = (sx0 as f32 + 0.5) * inv_scale;
+    let py0 = (sy0 as f32 + 0.5) * inv_scale;
+    let mut w_row = [
+        edge(v1.sx, v1.sy, v2.sx, v2.sy, px0, py0) * inv_area,
+        edge(v2.sx, v2.sy, v0.sx, v0.sy, px0, py0) * inv_area,
+        edge(v0.sx, v0.sy, v1.sx, v1.sy, px0, py0) * inv_area,
+    ];
+    let c0 = [
+        (v0.col & 0xFF) as f32,
+        ((v0.col >> 8) & 0xFF) as f32,
+        ((v0.col >> 16) & 0xFF) as f32,
+        ((v0.col >> 24) & 0xFF) as f32,
+    ];
+    let c1 = [
+        (v1.col & 0xFF) as f32,
+        ((v1.col >> 8) & 0xFF) as f32,
+        ((v1.col >> 16) & 0xFF) as f32,
+        ((v1.col >> 24) & 0xFF) as f32,
+    ];
+    let c2 = [
+        (v2.col & 0xFF) as f32,
+        ((v2.col >> 8) & 0xFF) as f32,
+        ((v2.col >> 16) & 0xFF) as f32,
+        ((v2.col >> 24) & 0xFF) as f32,
+    ];
+    let dc_dx = if uniform_col {
+        [0; 4]
+    } else {
+        [
+            ((dw_dx[0] * c0[0] + dw_dx[1] * c1[0] + dw_dx[2] * c2[0]) * 65536.0) as i32,
+            ((dw_dx[0] * c0[1] + dw_dx[1] * c1[1] + dw_dx[2] * c2[1]) * 65536.0) as i32,
+            ((dw_dx[0] * c0[2] + dw_dx[1] * c1[2] + dw_dx[2] * c2[2]) * 65536.0) as i32,
+            ((dw_dx[0] * c0[3] + dw_dx[1] * c1[3] + dw_dx[2] * c2[3]) * 65536.0) as i32,
+        ]
+    };
+    let env = ScaledSpanEnv {
+        tex_fallback,
+        v0,
+        v1,
+        v2,
+        u0w,
+        u1w,
+        u2w,
+        v0w,
+        v1w,
+        v2w,
+        c0,
+        c1,
+        c2,
+        dc_dx,
+        dw_dx,
+        dw_dy,
+        dz_fp: (dz_dx as f64 * 65536.0) as i64,
+        dpw_dx,
+        dpu_dx,
+        dpv_dx,
+        perspective_uv,
+        z_en: state.z_en,
+        z_func: state.z_func,
+        z_write: state.z_write,
+        a_test: state.a_test,
+        a_test_func: state.a_test_func,
+        a_test_ref: state.a_test_ref,
+        a_test_mask: state.a_test_mask,
+        a_blend: state.a_blend,
+        blend_mode: state.blend_mode,
+        blend_sfix: state.blend_sfix,
+        blend_dfix: state.blend_dfix,
+        tex_func: state.tex_func,
+        tex_scale,
+        upscaled_tex,
+        clamp_u: state.clamp_u,
+        clamp_v: state.clamp_v,
+        min_zi: state.min_zi,
+        max_zi: state.max_zi,
+        width,
+        sx0,
+        max_k,
+        sy0,
+        sy1,
+        band_y0,
+    };
+    let pot_tex = state.use_tex
+        && upscaled_tex.is_some_and(|t| t.width.is_power_of_two() && t.height.is_power_of_two());
+    let simple_blend = !state.a_blend || state.blend_mode == 0x32;
+    match (state.use_tex, uniform_col, simple_blend, pot_tex) {
+        (true, true, true, true) => raster_scaled_rows::<true, true, true, true>(&env, pixels, depth, &mut w_row),
+        (true, false, true, true) => raster_scaled_rows::<true, false, true, true>(&env, pixels, depth, &mut w_row),
+        (true, true, false, true) => raster_scaled_rows::<true, true, false, true>(&env, pixels, depth, &mut w_row),
+        (true, false, false, true) => raster_scaled_rows::<true, false, false, true>(&env, pixels, depth, &mut w_row),
+        (true, true, true, false) => raster_scaled_rows::<true, true, true, false>(&env, pixels, depth, &mut w_row),
+        (true, false, true, false) => raster_scaled_rows::<true, false, true, false>(&env, pixels, depth, &mut w_row),
+        (true, true, false, false) => raster_scaled_rows::<true, true, false, false>(&env, pixels, depth, &mut w_row),
+        (true, false, false, false) => raster_scaled_rows::<true, false, false, false>(&env, pixels, depth, &mut w_row),
+        (false, true, true, _) => raster_scaled_rows::<false, true, true, false>(&env, pixels, depth, &mut w_row),
+        (false, false, true, _) => raster_scaled_rows::<false, false, true, false>(&env, pixels, depth, &mut w_row),
+        (false, true, false, _) => raster_scaled_rows::<false, true, false, false>(&env, pixels, depth, &mut w_row),
+        (false, false, false, _) => raster_scaled_rows::<false, false, false, false>(&env, pixels, depth, &mut w_row),
+    }
+}
+
+struct ScaledSpanEnv<'a> {
+    tex_fallback: Option<&'a GeTexFallback<'a>>,
+    v0: Vertex3D,
+    v1: Vertex3D,
+    v2: Vertex3D,
+    u0w: f32,
+    u1w: f32,
+    u2w: f32,
+    v0w: f32,
+    v1w: f32,
+    v2w: f32,
+    c0: [f32; 4],
+    c1: [f32; 4],
+    c2: [f32; 4],
+    dc_dx: [i32; 4],
+    dw_dx: [f32; 3],
+    dw_dy: [f32; 3],
+    dz_fp: i64,
+    dpw_dx: f32,
+    dpu_dx: f32,
+    dpv_dx: f32,
+    perspective_uv: bool,
+    z_en: bool,
+    z_func: u32,
+    z_write: bool,
+    a_test: bool,
+    a_test_func: u32,
+    a_test_ref: u32,
+    a_test_mask: u32,
+    a_blend: bool,
+    blend_mode: u32,
+    blend_sfix: u32,
+    blend_dfix: u32,
+    tex_func: u32,
+    tex_scale: f32,
+    upscaled_tex: Option<&'a UpscaledTexture>,
+    clamp_u: bool,
+    clamp_v: bool,
+    min_zi: i32,
+    max_zi: i32,
+    width: usize,
+    sx0: i32,
+    max_k: i32,
+    sy0: i32,
+    sy1: i32,
+    band_y0: i32,
+}
+
+#[allow(unused)]
+fn raster_scaled_rows<
+    const USE_TEX: bool,
+    const UNIFORM_COL: bool,
+    const SIMPLE_BLEND: bool,
+    const POT_TEX: bool,
+>(
+    env: &ScaledSpanEnv<'_>,
+    pixels: &mut [u32],
+    depth: &mut [u16],
+    w_row: &mut [f32; 3],
+) {
+    let (tex_pixels, w_mask, h_mask, w_shift) = if POT_TEX {
+        let t = env.upscaled_tex.expect("pot texture present");
+        let len = (t.width * t.height) as usize;
+        assert!(t.pixels.len() >= len);
+        (&t.pixels[..len], t.width - 1, t.height - 1, t.width.trailing_zeros())
+    } else {
+        (&[][..], 0, 0, 0)
+    };
+    let clamp_u = env.clamp_u;
+    let clamp_v = env.clamp_v;
+    let tex_func = env.tex_func;
+    let tex_scale = env.tex_scale;
+    let z_en = env.z_en;
+    let z_func = env.z_func;
+    let z_write = env.z_write;
+    let a_test = env.a_test;
+    let a_blend = env.a_blend;
+    let blend_mode = env.blend_mode;
+    let blend_sfix = env.blend_sfix;
+    let blend_dfix = env.blend_dfix;
+    let min_zi = env.min_zi;
+    let max_zi = env.max_zi;
+    let dw_dx = env.dw_dx;
+    let dw_dy = env.dw_dy;
+
+    for y in env.sy0..=env.sy1 {
+        let mut k0 = 0i32;
+        let mut k1 = env.max_k;
+        let mut valid = true;
+        for i in 0..3 {
+            let d = dw_dx[i];
+            let w = w_row[i];
+            if d > 1e-7 {
+                let k = (-w / d).floor() as i32 - 1;
+                if k > k0 { k0 = k; }
+            } else if d < -1e-7 {
+                let k = (-w / d).ceil() as i32 + 1;
+                if k < k1 { k1 = k; }
+            } else if w < -1e-5 {
+                valid = false;
+                break;
+            }
+        }
+        if valid && k0 <= k1 {
+            while k0 <= k1 {
+                let fk = k0 as f32;
+                if w_row[0] + fk * dw_dx[0] >= 0.0
+                    && w_row[1] + fk * dw_dx[1] >= 0.0
+                    && w_row[2] + fk * dw_dx[2] >= 0.0
+                {
+                    break;
+                }
+                k0 += 1;
+            }
+            while k1 >= k0 {
+                let fk = k1 as f32;
+                if w_row[0] + fk * dw_dx[0] >= 0.0
+                    && w_row[1] + fk * dw_dx[1] >= 0.0
+                    && w_row[2] + fk * dw_dx[2] >= 0.0
+                {
+                    break;
+                }
+                k1 -= 1;
+            }
+            if k0 <= k1 {
+                let fk = k0 as f32;
+                let w0 = w_row[0] + fk * dw_dx[0];
+                let w1 = w_row[1] + fk * dw_dx[1];
+                let w2 = w_row[2] + fk * dw_dx[2];
+                let mut z_fp = ((w0 as f64 * env.v0.sz as f64
+                    + w1 as f64 * env.v1.sz as f64
+                    + w2 as f64 * env.v2.sz as f64)
+                    * 65536.0
+                    + 32768.0) as i64;
+                let (mut r_fp, mut g_fp, mut b_fp, mut a_fp) = if UNIFORM_COL {
+                    (0, 0, 0, 0)
+                } else {
+                    (
+                        ((w0 * env.c0[0] + w1 * env.c1[0] + w2 * env.c2[0]) * 65536.0 + 32768.0) as i32,
+                        ((w0 * env.c0[1] + w1 * env.c1[1] + w2 * env.c2[1]) * 65536.0 + 32768.0) as i32,
+                        ((w0 * env.c0[2] + w1 * env.c1[2] + w2 * env.c2[2]) * 65536.0 + 32768.0) as i32,
+                        ((w0 * env.c0[3] + w1 * env.c1[3] + w2 * env.c2[3]) * 65536.0 + 32768.0) as i32,
+                    )
+                };
+                let mut pw_cur = w0 * env.v0.inv_w + w1 * env.v1.inv_w + w2 * env.v2.inv_w;
+                let mut pu_cur = w0 * env.u0w + w1 * env.u1w + w2 * env.u2w;
+                let mut pv_cur = w0 * env.v0w + w1 * env.v1w + w2 * env.v2w;
+                let span_len = (k1 - k0 + 1) as usize;
+                let row_start = (y - env.band_y0) as usize * env.width + (env.sx0 + k0) as usize;
+                let row_pixels = &mut pixels[row_start..row_start + span_len];
+                let row_depth = &mut depth[row_start..row_start + span_len];
+
+                let mut step_k = 0usize;
+                while step_k < span_len {
+                    let chunk = (span_len - step_k).min(16);
+                    let (mut u_step, mut v_step, du, dv) = if USE_TEX {
+                        let inv0 = if pw_cur > 0.0 { 1.0 / pw_cur } else { 1.0 };
+                        let u_start = pu_cur * inv0;
+                        let v_start = pv_cur * inv0;
+                        if chunk > 1 && env.perspective_uv {
+                            let fc = (chunk - 1) as f32;
+                            let pw_end = pw_cur + fc * env.dpw_dx;
+                            let inv1 = if pw_end > 0.0 { 1.0 / pw_end } else { inv0 };
+                            let u_end = (pu_cur + fc * env.dpu_dx) * inv1;
+                            let v_end = (pv_cur + fc * env.dpv_dx) * inv1;
+                            let inv_c = 1.0 / fc;
+                            (u_start, v_start, (u_end - u_start) * inv_c, (v_end - v_start) * inv_c)
+                        } else if env.perspective_uv {
+                            (u_start, v_start, 0.0, 0.0)
+                        } else {
+                            (u_start, v_start, env.dpu_dx * inv0, env.dpv_dx * inv0)
+                        }
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0)
+                    };
+
+                    let use_fp_uv = if POT_TEX {
+                        let u0s = u_step * tex_scale;
+                        let dus = du * tex_scale;
+                        let u1s = u0s + (chunk - 1) as f32 * dus;
+                        let v0s = v_step * tex_scale;
+                        let dvs = dv * tex_scale;
+                        let v1s = v0s + (chunk - 1) as f32 * dvs;
+                        u0s >= 0.0
+                            && u1s >= 0.0
+                            && v0s >= 0.0
+                            && v1s >= 0.0
+                            && u0s < 32768.0
+                            && u1s < 32768.0
+                            && v0s < 32768.0
+                            && v1s < 32768.0
+                    } else {
+                        false
+                    };
+                    let (mut u_fx, mut v_fx, du_fx, dv_fx) = if use_fp_uv {
+                        (
+                            (u_step * tex_scale * 65536.0) as i32,
+                            (v_step * tex_scale * 65536.0) as i32,
+                            (du * tex_scale * 65536.0) as i32,
+                            (dv * tex_scale * 65536.0) as i32,
+                        )
+                    } else {
+                        (0, 0, 0, 0)
+                    };
+
+                    for i in 0..chunk {
+                        let idx = step_k + i;
+                        let pz = ((z_fp >> 16) as i32).clamp(min_zi, max_zi) as u16;
+                        if !z_en || z_test_pass(pz, row_depth[idx], z_func) {
+                            let vert_col = if UNIFORM_COL {
+                                env.v0.col
+                            } else {
+                                let r = ((r_fp >> 16).clamp(0, 255)) as u32;
+                                let g = ((g_fp >> 16).clamp(0, 255)) as u32;
+                                let b = ((b_fp >> 16).clamp(0, 255)) as u32;
+                                let a = ((a_fp >> 16).clamp(0, 255)) as u32;
+                                (a << 24) | (b << 16) | (g << 8) | r
+                            };
+                            let src = if USE_TEX {
+                                let texel = if POT_TEX {
+                                    let (tu, tv) = if use_fp_uv {
+                                        ((u_fx.max(0) as u32) >> 16, (v_fx.max(0) as u32) >> 16)
+                                    } else {
+                                        ((u_step.max(0.0) * tex_scale) as u32, (v_step.max(0.0) * tex_scale) as u32)
+                                    };
+                                    let u = if clamp_u { tu.min(w_mask) } else { tu & w_mask };
+                                    let v = if clamp_v { tv.min(h_mask) } else { tv & h_mask };
+                                    tex_pixels[((v << w_shift) | u) as usize]
+                                } else {
+                                    let tu = (u_step.max(0.0) * tex_scale) as u32;
+                                    let tv = (v_step.max(0.0) * tex_scale) as u32;
+                                    if let Some(tex) = env.upscaled_tex {
+                                        sample_upscaled_coords(tex, tu, tv, clamp_u, clamp_v)
+                                    } else if let Some(fb) = env.tex_fallback {
+                                        sample_texel(
+                                            fb.mem,
+                                            fb.clut,
+                                            fb.clut_shift,
+                                            fb.clut_mask,
+                                            fb.clut_start,
+                                            fb.tex_addr,
+                                            fb.tex_buf_width,
+                                            fb.tex_format,
+                                            fb.tex_swizzle,
+                                            tu,
+                                            tv,
+                                        )
+                                    } else {
+                                        0xFFFF_FFFF
+                                    }
+                                };
+                                apply_tex_func(texel, vert_col, tex_func)
+                            } else {
+                                vert_col
+                            };
+                            if !a_test
+                                || alpha_test_pass(src, true, env.a_test_func, env.a_test_ref, env.a_test_mask)
+                            {
+                                if z_en && z_write {
+                                    row_depth[idx] = pz;
+                                }
+                                let dst = &mut row_pixels[idx];
+                                *dst = if !a_blend {
+                                    src
+                                } else if SIMPLE_BLEND {
+                                    let sa = src >> 24;
+                                    if sa == 255 {
+                                        src | 0xff00_0000
+                                    } else if sa == 0 {
+                                        *dst | 0xff00_0000
+                                    } else {
+                                        let inv_a = 255 - sa;
+                                        let rb = (((src & 0x00ff_00ff) * sa + (*dst & 0x00ff_00ff) * inv_a + 0x0080_0080) >> 8)
+                                            & 0x00ff_00ff;
+                                        let g = ((((src >> 8) & 0xff) * sa + ((*dst >> 8) & 0xff) * inv_a + 128) >> 8)
+                                            & 0xff;
+                                        0xff00_0000 | rb | (g << 8)
+                                    }
+                                } else {
+                                    blend_ge(src, *dst, blend_mode, blend_sfix, blend_dfix)
+                                };
+                            }
+                        }
+                        z_fp += env.dz_fp;
+                        if !UNIFORM_COL {
+                            r_fp += env.dc_dx[0];
+                            g_fp += env.dc_dx[1];
+                            b_fp += env.dc_dx[2];
+                            a_fp += env.dc_dx[3];
+                        }
+                        if POT_TEX && use_fp_uv {
+                            u_fx += du_fx;
+                            v_fx += dv_fx;
+                        } else if USE_TEX {
+                            u_step += du;
+                            v_step += dv;
+                        }
+                    }
+                    pw_cur += chunk as f32 * env.dpw_dx;
+                    pu_cur += chunk as f32 * env.dpu_dx;
+                    pv_cur += chunk as f32 * env.dpv_dx;
+                    step_k += chunk;
+                }
+            }
+        }
+        w_row[0] += dw_dy[0];
+        w_row[1] += dw_dy[1];
+        w_row[2] += dw_dy[2];
+    }
+}
+
+#[inline(always)]
+fn div255(x: u32) -> u32 {
+    (x + 1 + (x >> 8)) >> 8
 }
 
 #[inline(always)]
@@ -1165,6 +2722,45 @@ fn sample_upscaled_coords(
 fn scale2x_rgba(src: &[u32], w: usize, h: usize) -> Vec<u32> {
     let out_w = w * 2;
     let mut dst = vec![0u32; out_w * h * 2];
+    if w >= 2 && h >= 2 {
+        assert!(src.len() >= w * h);
+        for y in 0..h {
+            let ym = if y > 0 { y - 1 } else { 0 };
+            let yp = if y + 1 < h { y + 1 } else { h - 1 };
+            let row_m = &src[ym * w..ym * w + w];
+            let row = &src[y * w..y * w + w];
+            let row_p = &src[yp * w..yp * w + w];
+            let (out0, out1) = dst[(y * 2) * out_w..(y * 2 + 2) * out_w].split_at_mut(out_w);
+            let mut step = |x: usize, xm: usize, xp: usize| {
+                let p = row[x];
+                let a = row_m[x];
+                let b = row[xp];
+                let c = row[xm];
+                let d = row_p[x];
+                let (e0, e1, e2, e3) = if c != b && a != d {
+                    (
+                        if c == a { c } else { p },
+                        if a == b { b } else { p },
+                        if d == c { c } else { p },
+                        if b == d { b } else { p },
+                    )
+                } else {
+                    (p, p, p, p)
+                };
+                let ox = x * 2;
+                out0[ox] = e0;
+                out0[ox + 1] = e1;
+                out1[ox] = e2;
+                out1[ox + 1] = e3;
+            };
+            step(0, 0, 1);
+            for x in 1..w - 1 {
+                step(x, x - 1, x + 1);
+            }
+            step(w - 1, w - 2, w - 1);
+        }
+        return dst;
+    }
     for y in 0..h {
         let ym = y.saturating_sub(1);
         let yp = (y + 1).min(h - 1);
@@ -1275,18 +2871,18 @@ fn alpha_test_pass(col: u32, enabled: bool, func: u32, r: u32, mask: u32) -> boo
     }
 }
 
+#[inline(always)]
 fn apply_tex_func(texel: u32, vert: u32, tex_func: u32) -> u32 {
     let mode = tex_func & 0x7;
-    if mode == 3 {
-        // REPLACE
+    if mode == 3 || (vert == 0xFFFF_FFFF && (tex_func & 0x100) != 0) {
         return texel;
     }
     // MODULATE (default): texel * vert / 255
-    let r = (((texel & 0xFF) * (vert & 0xFF)) / 255) & 0xFF;
-    let g = ((((texel >> 8) & 0xFF) * ((vert >> 8) & 0xFF)) / 255) & 0xFF;
-    let b = ((((texel >> 16) & 0xFF) * ((vert >> 16) & 0xFF)) / 255) & 0xFF;
+    let r = div255((texel & 0xFF) * (vert & 0xFF));
+    let g = div255(((texel >> 8) & 0xFF) * ((vert >> 8) & 0xFF));
+    let b = div255(((texel >> 16) & 0xFF) * ((vert >> 16) & 0xFF));
     let a = if (tex_func & 0x100) != 0 {
-        ((((texel >> 24) & 0xFF) * ((vert >> 24) & 0xFF)) / 255) & 0xFF
+        div255(((texel >> 24) & 0xFF) * ((vert >> 24) & 0xFF))
     } else {
         (vert >> 24) & 0xFF
     };
@@ -1330,8 +2926,8 @@ fn blend_ge(src: u32, dst: u32, blend_mode: u32, sfix: u32, dfix: u32) -> u32 {
     let chan = |sc: u32, dc: u32, sf_fix: u32, df_fix: u32| -> u32 {
         let sf = factor(src_f, sf_fix, dc);
         let df = factor(dst_f, df_fix, sc);
-        let s = (sc * sf) / 255;
-        let d = (dc * df) / 255;
+        let s = div255(sc * sf);
+        let d = div255(dc * df);
         match op {
             1 => s.saturating_sub(d),
             2 => d.saturating_sub(s),
@@ -1471,17 +3067,86 @@ fn sample_texel(
     }
 }
 
-fn read_pos_3d(mem: &PspMemory, addr: u32, pos_fmt: u32) -> (f32, f32, f32) {
+#[derive(Clone, Copy)]
+struct Vertex3D {
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    inv_w: f32,
+    u: f32,
+    v: f32,
+    col: u32,
+}
+
+fn stretches_texture(vertices: &[Vertex3D]) -> bool {
+    let mut min = [f32::INFINITY; 4];
+    let mut max = [f32::NEG_INFINITY; 4];
+    for vertex in vertices {
+        for (axis, value) in [vertex.sx, vertex.sy, vertex.u, vertex.v].into_iter().enumerate() {
+            min[axis] = min[axis].min(value);
+            max[axis] = max[axis].max(value);
+        }
+    }
+    let [width, height, u_span, v_span] = std::array::from_fn(|i| max[i] - min[i]);
+    // Use native texels for patches enlarged at least eightfold in both axes.
+    width >= 8.0 * u_span.max(1.0) && height >= 8.0 * v_span.max(1.0)
+}
+
+#[inline(always)]
+fn z_addr(zbuf_ptr: u32, zbuf_width: u32, x: u32, y: u32) -> u32 {
+    zbuf_ptr.wrapping_add(y.wrapping_mul(zbuf_width).wrapping_add(x).wrapping_mul(2))
+}
+
+#[inline(always)]
+fn z_test_pass(new_z: u16, old_z: u16, func: u32) -> bool {
+    match func {
+        0 => false,
+        1 => true,
+        2 => new_z == old_z,
+        3 => new_z != old_z,
+        4 => new_z < old_z,
+        5 => new_z <= old_z,
+        6 => new_z > old_z,
+        _ => new_z >= old_z,
+    }
+}
+
+#[inline(always)]
+fn lerp_rgba(c0: u32, c1: u32, c2: u32, w0: f32, w1: f32, w2: f32) -> u32 {
+    let ch = |shift: u32| -> u32 {
+        let v = w0 * ((c0 >> shift) & 0xFF) as f32
+            + w1 * ((c1 >> shift) & 0xFF) as f32
+            + w2 * ((c2 >> shift) & 0xFF) as f32;
+        v.round().clamp(0.0, 255.0) as u32
+    };
+    (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+#[inline(always)]
+fn pack_fb_pixel(fmt: u32, col: u32) -> u32 {
+    let r = col & 255;
+    let g = (col >> 8) & 255;
+    let b = (col >> 16) & 255;
+    let a = (col >> 24) & 255;
+    match fmt {
+        0 => ((b >> 3) << 11) | ((g >> 2) << 5) | (r >> 3),
+        1 => (if a >= 128 { 0x8000 } else { 0 }) | ((b >> 3) << 10) | ((g >> 3) << 5) | (r >> 3),
+        2 => ((a >> 4) << 12) | ((b >> 4) << 8) | ((g >> 4) << 4) | (r >> 4),
+        _ => col,
+    }
+}
+
+fn read_pos_3d(mem: &PspMemory, addr: u32, pos_fmt: u32, through: bool) -> (f32, f32, f32) {
     match pos_fmt {
         1 => (
             mem.read_u8(addr) as i8 as f32,
             mem.read_u8(addr + 1) as i8 as f32,
-            mem.read_u8(addr + 2) as i8 as f32,
+            if through { mem.read_u8(addr + 2) as f32 } else { mem.read_u8(addr + 2) as i8 as f32 },
         ),
         2 => (
             mem.read_u16(addr) as i16 as f32,
             mem.read_u16(addr + 2) as i16 as f32,
-            mem.read_u16(addr + 4) as i16 as f32,
+            if through { mem.read_u16(addr + 4) as f32 } else { mem.read_u16(addr + 4) as i16 as f32 },
         ),
         3 => (
             f32::from_bits(mem.read_u32(addr)),
@@ -1489,6 +3154,27 @@ fn read_pos_3d(mem: &PspMemory, addr: u32, pos_fmt: u32) -> (f32, f32, f32) {
             f32::from_bits(mem.read_u32(addr + 8)),
         ),
         _ => (0.0, 0.0, 0.0),
+    }
+}
+
+fn read_normal(mem: &PspMemory, addr: u32, nrm_fmt: u32) -> (f32, f32, f32) {
+    match nrm_fmt {
+        1 => (
+            mem.read_u8(addr) as i8 as f32 / 127.0,
+            mem.read_u8(addr + 1) as i8 as f32 / 127.0,
+            mem.read_u8(addr + 2) as i8 as f32 / 127.0,
+        ),
+        2 => (
+            mem.read_u16(addr) as i16 as f32 / 32767.0,
+            mem.read_u16(addr + 2) as i16 as f32 / 32767.0,
+            mem.read_u16(addr + 4) as i16 as f32 / 32767.0,
+        ),
+        3 => (
+            f32::from_bits(mem.read_u32(addr)),
+            f32::from_bits(mem.read_u32(addr + 4)),
+            f32::from_bits(mem.read_u32(addr + 8)),
+        ),
+        _ => (0.0, 0.0, 1.0),
     }
 }
 
@@ -1522,6 +3208,56 @@ fn read_color(mem: &PspMemory, addr: u32, col_fmt: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relative_display_list_calls_restore_the_callers_origin() {
+        let mut mem = PspMemory::new();
+        let mut ge = GeState::new();
+        // Relative CALL at origin RAM_BASE targets RAM_BASE + 0x100.
+        for (i, command) in [0x1400_0000, 0x0a00_0100, 0x0100_0200, 0x0c00_0000].into_iter().enumerate() {
+            mem.write_u32(RAM_BASE + i as u32 * 4, command);
+        }
+        mem.write_u32(RAM_BASE + 0x100, 0x1400_0000);
+        mem.write_u32(RAM_BASE + 0x104, 0x0200_0030);
+        mem.write_u32(RAM_BASE + 0x108, 0x0b00_0000);
+        ge.execute_list(&mut mem, RAM_BASE, 0);
+        assert_eq!(ge.iaddr, RAM_BASE + 0x130);
+        assert_eq!(ge.vaddr, RAM_BASE + 0x200);
+    }
+
+    #[test]
+    fn weighted_character_vertices_use_bones_and_viewport_offsets() {
+        for weight_format in 1..=3 {
+            let mut mem = PspMemory::new();
+            let mut ge = GeState::new();
+            ge.vaddr = RAM_BASE;
+            ge.vtype = (weight_format << 9) | (7 << 2) | (3 << 7);
+            ge.vp_xscale = 1.0;
+            ge.vp_yscale = 1.0;
+            ge.vp_xoffset = 2048.0;
+            ge.vp_yoffset = 2048.0;
+            ge.offset_x = 2048.0;
+            ge.offset_y = 2048.0;
+            ge.bone_mtx[0][12] = 10.0;
+            ge.bone_mtx[0][13] = 20.0;
+            for (i, (x, y)) in [(0.0f32, 0.0f32), (4.0, 0.0), (0.0, 4.0)].into_iter().enumerate() {
+                let addr = RAM_BASE + i as u32 * 20;
+                match weight_format {
+                    1 => mem.write_u8(addr, 128),
+                    2 => mem.write_u16(addr, 32768),
+                    _ => mem.write_u32(addr, 1.0f32.to_bits()),
+                }
+                mem.write_u32(addr + 4, 0xff00_00ff);
+                mem.write_u32(addr + 8, x.to_bits());
+                mem.write_u32(addr + 12, y.to_bits());
+                mem.write_u32(addr + 16, 0);
+            }
+            ge.draw_prim(&mut mem, 3, 3);
+            assert_eq!(read_fb_pixel(&mem, VRAM_BASE, 512, 3, 11, 21), 0xff00_00ff);
+            assert_eq!(ge.non_through_prim_count, 1);
+            assert_eq!(ge.vaddr, RAM_BASE + 60);
+        }
+    }
+
     use super::*;
     use crate::memory::RAM_BASE;
 
@@ -1534,9 +3270,9 @@ mod tests {
         ge.sync_scaled_surface(&mem, VRAM_BASE, 512, 3);
         ge.raster_triangle(
             &mut mem,
-            (0.0, 0.0, 0.0, 0.0, 0xffff_ffff),
-            (1.0, 0.0, 0.0, 0.0, 0xffff_ffff),
-            (0.0, 1.0, 0.0, 0.0, 0xffff_ffff),
+            Vertex3D { sx: 0.0, sy: 0.0, sz: 0.0, inv_w: 1.0, u: 0.0, v: 0.0, col: 0xffff_ffff },
+            Vertex3D { sx: 1.0, sy: 0.0, sz: 0.0, inv_w: 1.0, u: 0.0, v: 0.0, col: 0xffff_ffff },
+            Vertex3D { sx: 0.0, sy: 1.0, sz: 0.0, inv_w: 1.0, u: 0.0, v: 0.0, col: 0xffff_ffff },
             false,
         );
         let pixels = ge.scaled_framebuffer(&mem, VRAM_BASE, 512, 3).unwrap();
@@ -1673,6 +3409,54 @@ mod tests {
     }
 
     #[test]
+    fn scaled_stretched_panel_preserves_corner_coverage() {
+        let mut mem = PspMemory::new();
+        let mut ge = GeState::new();
+        ge.vtype = (1 << 23) | (2 << 7) | 2; // Through, i16 position and u16 UV.
+        ge.tex_enable = true;
+        ge.tex_format = 3;
+        ge.tex_func = 3;
+        ge.tex_addr = RAM_BASE + 256;
+        ge.tex_width = 8;
+        ge.tex_height = 8;
+        ge.tex_buf_width = 8;
+        ge.alpha_blend_enable = true;
+        ge.blend_mode = 0x32;
+
+        let panel_color = 0xff12_3456;
+        for v in 2..5 {
+            for u in 2..5 {
+                mem.write_u32(ge.tex_addr + (v * 8 + u) * 4, panel_color);
+            }
+        }
+        let vertices = [
+            (10, 10, 2, 2),
+            (130, 10, 5, 2),
+            (10, 106, 2, 5),
+            (130, 106, 5, 5),
+        ];
+        for (i, (x, y, u, v)) in vertices.into_iter().enumerate() {
+            let addr = RAM_BASE + (i * 10) as u32;
+            mem.write_u16(addr, u);
+            mem.write_u16(addr + 2, v);
+            mem.write_u16(addr + 4, x);
+            mem.write_u16(addr + 6, y);
+            mem.write_u16(addr + 8, 0);
+        }
+
+        for scale in [2, 3, 4] {
+            ge.set_resolution_scale(scale);
+            ge.vaddr = RAM_BASE;
+            ge.draw_prim(&mut mem, 4, 4);
+            let pixels = ge.scaled_framebuffer(&mem, VRAM_BASE, 512, 3).unwrap();
+            for (x, y) in [(12, 13), (127, 13), (12, 102), (127, 102)] {
+                let offset = ((y * 480 * scale + x) * scale) as usize;
+                assert_eq!(pixels[offset], panel_color, "{scale}x at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
     fn upscaled_texture_smooths_diagonal_and_tracks_writes() {
         let mut mem = PspMemory::new();
         let mut ge = GeState::new();
@@ -1701,7 +3485,7 @@ mod tests {
 
         for scale in [2u32, 3, 8] {
             ge.set_resolution_scale(scale);
-            let idx = ge.prepare_upscaled_texture(&mem).expect("upscaled texture");
+            let idx = ge.prepare_texture(&mem, ge.resolution_scale).expect("upscaled texture");
             let up = &ge.upscaled_textures[idx];
             let expected_scale = scale.min(4);
             assert_eq!(up.width, 3 * expected_scale);
@@ -1717,8 +3501,90 @@ mod tests {
         ge.set_resolution_scale(4);
         let prev_len = ge.upscaled_textures.len();
         mem.write_u32(tex_addr + 4, b);
-        let idx = ge.prepare_upscaled_texture(&mem).expect("re-upscaled texture");
+        let idx = ge.prepare_texture(&mem, 4).expect("re-upscaled texture");
         assert_eq!(ge.upscaled_textures.len(), prev_len + 1);
         assert_eq!(sample_upscaled_coords(&ge.upscaled_textures[idx], 4, 4, true, true), b);
+    }
+
+    #[test]
+    fn clear_mode_and_ztest_keep_closer_triangles() {
+        let mut mem = PspMemory::new();
+        let mut ge = GeState::new();
+        ge.fb_ptr = VRAM_BASE;
+        ge.fb_width = 512;
+        ge.pixel_format = 3;
+        ge.zbuf_ptr = VRAM_BASE + 0x8_8000;
+        ge.zbuf_width = 512;
+
+        // Clear color + Z to 0xFFFF via through-sprite in clear mode (1x).
+        ge.vaddr = RAM_BASE;
+        ge.vtype = (1 << 23) | (7 << 2) | (2 << 7); // through + 8888 col + i16 pos
+        for (i, (x, y, z)) in [(0i16, 0i16, 0u16), (10, 10, 0xFFFF)].into_iter().enumerate() {
+            let a = RAM_BASE + (i * 12) as u32;
+            mem.write_u32(a, 0xff11_2233);
+            mem.write_u16(a + 4, x as u16);
+            mem.write_u16(a + 6, y as u16);
+            mem.write_u16(a + 8, z);
+        }
+        ge.clear_mode = true;
+        ge.clear_flags = 7;
+        ge.draw_prim(&mut mem, 6, 2);
+        ge.clear_mode = false;
+        assert_eq!(read_fb_pixel(&mem, ge.fb_ptr, ge.fb_width, 3, 2, 2), 0xff11_2233);
+        assert_eq!(mem.read_u16(z_addr(ge.zbuf_ptr, ge.zbuf_width, 2, 2)), 0xFFFF);
+
+        ge.ztest_enable = true;
+        ge.ztest_func = 5; // LEQUAL
+        let near_v = |sx, sy| Vertex3D { sx, sy, sz: 100.0, inv_w: 1.0, u: 0.0, v: 0.0, col: 0xff00_ff00 };
+        let far_v = |sx, sy| Vertex3D { sx, sy, sz: 500.0, inv_w: 1.0, u: 0.0, v: 0.0, col: 0xff00_00ff };
+        ge.raster_triangle(&mut mem, near_v(0.0, 0.0), near_v(6.0, 0.0), near_v(0.0, 6.0), false);
+        ge.raster_triangle(&mut mem, far_v(0.0, 0.0), far_v(6.0, 0.0), far_v(0.0, 6.0), false);
+        assert_eq!(read_fb_pixel(&mem, ge.fb_ptr, ge.fb_width, 3, 1, 1), 0xff00_ff00);
+
+        // Verify scaled depth path at 2x as well.
+        ge.set_resolution_scale(2);
+        ge.sync_scaled_surface(&mem, ge.fb_ptr, ge.fb_width, ge.pixel_format);
+        ge.clear_mode = true;
+        ge.vaddr = RAM_BASE;
+        ge.draw_prim(&mut mem, 6, 2);
+        ge.clear_mode = false;
+        ge.raster_triangle(&mut mem, near_v(0.0, 0.0), near_v(6.0, 0.0), near_v(0.0, 6.0), false);
+        ge.raster_triangle(&mut mem, far_v(0.0, 0.0), far_v(6.0, 0.0), far_v(0.0, 6.0), false);
+        let scaled = ge.scaled_framebuffer(&mem, ge.fb_ptr, ge.fb_width, 3).unwrap();
+        assert_eq!(scaled[2 * 960 + 2], 0xff00_ff00);
+    }
+
+    #[test]
+    fn cull_mode_skips_backfacing_triangles() {
+        let mut mem = PspMemory::new();
+        let mut ge = GeState::new();
+        ge.cull_enable = true;
+        ge.cull_mode = 0; // cull CW (area <= 0 in Y-down screen space), keep CCW (area > 0)
+        let v = |sx, sy| Vertex3D { sx, sy, sz: 0.0, inv_w: 1.0, u: 0.0, v: 0.0, col: 0xffff_ffff };
+        // CW in Y-down screen space: area < 0 -> culled.
+        ge.raster_triangle(&mut mem, v(0.0, 0.0), v(8.0, 0.0), v(0.0, 8.0), false);
+        assert_eq!(ge.pixels_written, 0);
+        // CCW in Y-down screen space: area > 0 -> drawn.
+        ge.raster_triangle(&mut mem, v(0.0, 0.0), v(0.0, 8.0), v(8.0, 0.0), false);
+        assert!(ge.pixels_written > 0);
+    }
+
+    #[test]
+    fn lighting_shades_normals_with_material_diffuse_and_ambient() {
+        let mut ge = GeState::new();
+        ge.lighting_enable = true;
+        ge.light_enable[0] = true;
+        ge.light_type[0] = 0;
+        ge.light_pos[0] = [0.0, 0.0, 1.0];
+        ge.light_ambient[0] = 0x0040_4040;
+        ge.light_diffuse[0] = 0x0080_8080;
+        ge.ambient_color = 0x0000_0000;
+        ge.material_ambient = 0x00ff_ffff;
+        ge.material_diffuse = 0x0040_6090; // R=0x90, G=0x60, B=0x40 in ABGR
+        ge.material_alpha = 0xff;
+        let front = ge.compute_lit_color(None, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let back = ge.compute_lit_color(None, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+        assert!((front & 0xFF) > (back & 0xFF));
+        assert!(((front >> 16) & 0xFF) < (front & 0xFF));
     }
 }

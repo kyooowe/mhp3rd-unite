@@ -99,6 +99,17 @@ cargo test --workspace
 
 ## Current Status
 
+New Game now renders its submenu and supports hunter-name entry through a launcher dialog. The character preview and the rest of character creation are still incomplete; reaching the menu does not yet mean that a new game can be played or saved.
+
+To check the NPJB40001 menu/name-entry path using your own disc image:
+
+```powershell
+$env:MHP3RD_ISO = 'path\to\your\game.iso'
+cargo run --release -p psp-hle --example new_game_smoke
+```
+
+This headless check supplies a test name and checks for crashes and invalid camera math. It does not verify full 3D rendering or save support.
+
 The launcher, ISO/CSO reader, pure-Rust `EBOOT.BIN` decrypter, ELF/NID parser, Allegrex/VFPU decoder, and `psp-hle` runtime are implemented—booting *Monster Hunter Portable 3rd* through the splash screens into the title and main menu with `1x–8x` internal resolution scaling, texture upscaling, and mouse/keyboard/gamepad navigation.
 
 ### Progress

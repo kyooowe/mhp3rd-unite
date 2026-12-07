@@ -34,6 +34,14 @@ impl Default for PspMemory {
 }
 
 impl PspMemory {
+    pub fn is_valid_range(&self, address: u32, len: usize) -> bool {
+        self.translate(address).is_some_and(|(slice, offset)| len <= slice.len() - offset)
+    }
+
+    pub(crate) fn read_slice(&self, address: u32, len: usize) -> Option<&[u8]> {
+        let (slice, offset) = self.translate(address)?;
+        slice.get(offset..offset.checked_add(len)?)
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -70,6 +78,10 @@ impl PspMemory {
 
     pub fn set_scaled_tracking(&mut self, enabled: bool) {
         self.track_guest_writes = enabled;
+    }
+
+    pub fn tracks_guest_writes(&self) -> bool {
+        self.track_guest_writes
     }
 
     /// Returns the last guest write affecting the page containing this address.

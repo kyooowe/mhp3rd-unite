@@ -10,3 +10,6 @@ allegrex = { path = "../allegrex" }
 thiserror.workspace = true
 
 ab_glyph = "0.2"
+
+[dev-dependencies]
+psp-decrypt = { path = "../psp-decrypt" }

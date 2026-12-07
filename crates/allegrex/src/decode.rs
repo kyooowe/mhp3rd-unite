@@ -243,11 +243,11 @@ pub fn decode(word: u32, pc: u32) -> Insn {
         0x12 => match rs {
             0x03 => Insn::Mfv {
                 rt,
-                vd: (word & 0x7F) as u8,
+                vd: (word & 0xFF) as u8,
             },
             0x07 => Insn::Mtv {
                 rt,
-                vd: (word & 0x7F) as u8,
+                vd: (word & 0xFF) as u8,
             },
             0x08 => Insn::VfpuBranch {
                 cc: ((word >> 18) & 7) as u8,

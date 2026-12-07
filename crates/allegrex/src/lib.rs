@@ -54,4 +54,12 @@ mod tests {
             Insn::VfpuOp { opcode: 0x18, size: 3, .. }
         ));
     }
+
+    #[test]
+    fn decodes_mfvc_and_mtvc_control_registers() {
+        let mfvc = (0x12u32 << 26) | (0x03u32 << 21) | (2u32 << 16) | 131;
+        assert_eq!(decode(mfvc, 0), Insn::Mfv { rt: 2, vd: 131 });
+        let mtvc = (0x12u32 << 26) | (0x07u32 << 21) | (2u32 << 16) | 255;
+        assert_eq!(decode(mtvc, 0), Insn::Mtv { rt: 2, vd: 255 });
+    }
 }

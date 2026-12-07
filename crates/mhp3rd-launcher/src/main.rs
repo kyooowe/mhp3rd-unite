@@ -49,15 +49,18 @@ struct SharedFramebuffer {
 struct RuntimeShared {
     stop: AtomicBool,
     running: AtomicBool,
-    title_menu_row: AtomicU8,
     pending_tap_buttons: AtomicU32,
     ctrl_buttons: AtomicU32,
     ctrl_lx: AtomicU8,
     ctrl_ly: AtomicU8,
+    keyboard_prompts: Mutex<Option<psp_hle::ge::KeyboardPrompts>>,
     resolution_scale: AtomicU32,
     frame_interval_us: AtomicU64,
     frame_seq: AtomicU64,
     fb: Mutex<SharedFramebuffer>,
+    repaint_ctx: Mutex<Option<(egui::Context, egui::ViewportId)>>,
+    text_request: Mutex<Option<psp_hle::utility::TextRequest>>,
+    text_response: Mutex<Option<(u64, Option<Vec<String>>)>>,
 }
 
 struct RuntimeSession {
@@ -70,6 +73,8 @@ struct RuntimeSession {
     window_mode_applied: Option<WindowMode>,
     window_aspect_applied: Option<AspectRatio>,
     window_resolution_applied: Option<Option<[u32; 2]>>,
+    text_request_id: Option<u64>,
+    text_values: Vec<String>,
 }
 
 impl Drop for RuntimeSession {
@@ -93,12 +98,23 @@ fn spawn_emulation_worker(
             let mut last_vblank_at = Instant::now();
             let mut last_publish_at = Instant::now();
             let mut last_list_count = u64::MAX;
+            let mut last_fb_state: Option<(u32, u32, u32, usize)> = None;
+            let mut last_fb_gens: Vec<u64> = Vec::new();
             let mut menu_fast_forward_frames = 0u8;
             let mut prev_menu_action_buttons = 0u32;
             let mut on_title_menu = false;
             let mut menu_render_cooldown = 0u8;
+            let mut save_render_cooldown = 0u8;
+            let mut rendered_title_menu_row = 0;
 
             while !shared.stop.load(Ordering::Relaxed) && cpu.running {
+                if let Some(prompts) = shared.keyboard_prompts.lock().ok().and_then(|mut slot| slot.take()) {
+                    cpu.ge.set_keyboard_prompts(prompts);
+                    menu_render_cooldown = 0;
+                }
+                if let Some((id, response)) = shared.text_response.lock().ok().and_then(|mut r| r.take()) {
+                    cpu.osk.complete(&mut mem, id, response);
+                }
                 let taps = shared.pending_tap_buttons.swap(0, Ordering::AcqRel);
                 let buttons = shared.ctrl_buttons.load(Ordering::Relaxed) | taps;
                 cpu.ctrl_buttons = buttons;
@@ -116,21 +132,30 @@ fn spawn_emulation_worker(
                 let scale = shared.resolution_scale.load(Ordering::Relaxed).clamp(1, 8);
                 mem.set_scaled_tracking(scale > 1);
                 cpu.ge.set_resolution_scale(scale);
-                let skip_static_menu = on_title_menu && menu_render_cooldown > 0;
-                cpu.ge.skip_render = menu_fast_forward_frames > 0 || skip_static_menu;
+                let skip_static_menu = on_title_menu
+                    && menu_render_cooldown > 0
+                    && mem.read_u32(TITLE_MENU_ROW_ADDR) == rendered_title_menu_row;
+                let speed_up_save = buttons == 0 && cpu.can_speed_up_character_save();
+                let skip_save_frame = speed_up_save && save_render_cooldown > 0;
+                cpu.ge.skip_render =
+                    menu_fast_forward_frames > 0 || skip_static_menu || skip_save_frame;
+                save_render_cooldown = if skip_save_frame {
+                    save_render_cooldown - 1
+                } else if speed_up_save {
+                    // Render every third VBlank so both phases of a 30 FPS scene get sampled.
+                    2
+                } else {
+                    0
+                };
 
+                let pixels_before = cpu.ge.pixels_written;
                 psp_hle::interp::run_frame(&mut cpu, &mut mem, 1_500_000);
+                if let Ok(mut request) = shared.text_request.lock() {
+                    *request = cpu.osk.request.clone();
+                }
                 cpu.hle_logs.clear();
 
-                if on_title_menu {
-                    let row = mem.read_u32(0x09F4_FB80).min(3) as u8;
-                    shared.title_menu_row.store(row, Ordering::Relaxed);
-                    if menu_render_cooldown > 0 {
-                        menu_render_cooldown -= 1;
-                    } else {
-                        menu_render_cooldown = 15;
-                    }
-                }
+                menu_render_cooldown = menu_render_cooldown.saturating_sub(1);
 
                 if menu_fast_forward_frames > 0 {
                     menu_fast_forward_frames -= 1;
@@ -138,49 +163,94 @@ fn spawn_emulation_worker(
 
                 let now = Instant::now();
                 let list_changed = cpu.ge.list_count != last_list_count;
-                let publish_due = menu_fast_forward_frames == 0
-                    && !skip_static_menu
-                    && (last_list_count == u64::MAX
-                        || ((cpu.vblank_wait || list_changed)
-                            && now.duration_since(last_publish_at) >= Duration::from_millis(8)));
-                if publish_due {
-                    let stride = cpu.display_buf_width.max(480);
-                    let fb = cpu.display_fb_addr;
-                    let fmt = cpu.display_pixel_format;
-                    let scale_usize = cpu.ge.resolution_scale() as usize;
-                    let size = [480 * scale_usize, 272 * scale_usize];
-                    let total = size[0] * size[1];
-                    scratch_pixels.clear();
-                    scratch_pixels.reserve(total);
-                    if let Some(surface) = cpu.ge.scaled_framebuffer(&mem, fb, stride, fmt) {
-                        scratch_pixels.extend(surface.iter().copied().map(|word| {
-                            egui::Color32::from_rgb(word as u8, (word >> 8) as u8, (word >> 16) as u8)
-                        }));
+                let stride = cpu.display_buf_width.max(480);
+                let fb = cpu.display_fb_addr;
+                let fmt = cpu.display_pixel_format;
+                let scale_usize = cpu.ge.resolution_scale() as usize;
+                let fb_state = (fb, stride, fmt, scale_usize);
+                let mut fb_dirty = last_fb_state != Some(fb_state);
+                if !fb_dirty && !list_changed && mem.tracks_guest_writes() {
+                    let bpp = if fmt == 3 { 4u32 } else { 2u32 };
+                    let start = fb & 0x1fff_ffff;
+                    let page_start = start & !4095;
+                    let end = start.saturating_add(stride.saturating_mul(272).saturating_mul(bpp).saturating_sub(1));
+                    let page_end = end & !4095;
+                    let page_count = ((page_end.saturating_sub(page_start)) / 4096) as usize + 1;
+                    if last_fb_gens.len() != page_count {
+                        fb_dirty = true;
                     } else {
-                        for y in 0..272 {
-                            for x in 0..480 {
-                                let word = psp_hle::ge::decode_fb_pixel(&mem, fb, stride, fmt, x, y);
-                                scratch_pixels.push(egui::Color32::from_rgb(
-                                    word as u8,
-                                    (word >> 8) as u8,
-                                    (word >> 16) as u8,
-                                ));
+                        for (i, &prev) in last_fb_gens.iter().enumerate() {
+                            if mem.page_generation(page_start.wrapping_add((i as u32) * 4096)) != prev {
+                                fb_dirty = true;
+                                break;
                             }
                         }
                     }
-                    on_title_menu = detect_title_menu(&scratch_pixels, size[0], scale_usize);
-                    let menu_row = if on_title_menu {
-                        menu_render_cooldown = 15;
-                        mem.read_u32(0x09F4_FB80).min(3) as u8
+                }
+                let content_changed = last_list_count == u64::MAX
+                    || list_changed
+                    || fb_dirty
+                    || (!mem.tracks_guest_writes() && cpu.vblank_wait);
+                let publish_due = menu_fast_forward_frames == 0
+                    && !skip_static_menu
+                    && !skip_save_frame
+                    && (last_list_count == u64::MAX
+                        || (content_changed
+                            && now.duration_since(last_publish_at) >= Duration::from_millis(8)));
+                if publish_due {
+                    let size = [480 * scale_usize, 272 * scale_usize];
+                    let total = size[0] * size[1];
+                    scratch_pixels.resize(total, egui::Color32::BLACK);
+                    if let Some(surface) = cpu.ge.scaled_framebuffer(&mem, fb, stride, fmt) {
+                        for (dst, &word) in scratch_pixels.iter_mut().zip(surface.iter()) {
+                            *dst = egui::Color32::from_rgb(
+                                word as u8,
+                                (word >> 8) as u8,
+                                (word >> 16) as u8,
+                            );
+                        }
                     } else {
-                        u8::MAX
-                    };
-                    shared.title_menu_row.store(menu_row, Ordering::Relaxed);
+                        for y in 0..272 {
+                            let row_off = y as usize * 480;
+                            for x in 0..480 {
+                                let word = psp_hle::ge::decode_fb_pixel(&mem, fb, stride, fmt, x, y);
+                                scratch_pixels[row_off + x as usize] = egui::Color32::from_rgb(
+                                    word as u8,
+                                    (word >> 8) as u8,
+                                    (word >> 16) as u8,
+                                );
+                            }
+                        }
+                    }
+                    if mem.tracks_guest_writes() {
+                        let bpp = if fmt == 3 { 4u32 } else { 2u32 };
+                        let start = fb & 0x1fff_ffff;
+                        let page_start = start & !4095;
+                        let end = start.saturating_add(stride.saturating_mul(272).saturating_mul(bpp).saturating_sub(1));
+                        let page_end = end & !4095;
+                        let page_count = ((page_end.saturating_sub(page_start)) / 4096) as usize + 1;
+                        last_fb_gens.clear();
+                        for i in 0..page_count {
+                            last_fb_gens.push(mem.page_generation(page_start.wrapping_add((i as u32) * 4096)));
+                        }
+                    }
+                    last_fb_state = Some(fb_state);
+                    on_title_menu = detect_title_menu(&scratch_pixels, size[0], scale_usize);
+                    if on_title_menu && cpu.ge.pixels_written != pixels_before {
+                        rendered_title_menu_row = mem.read_u32(TITLE_MENU_ROW_ADDR);
+                        menu_render_cooldown = 15;
+                    }
                     if let Ok(mut guard) = shared.fb.lock() {
                         std::mem::swap(&mut guard.pixels, &mut scratch_pixels);
                         guard.size = size;
                         guard.seq = guard.seq.wrapping_add(1);
                         shared.frame_seq.store(guard.seq, Ordering::Release);
+                    }
+                    if let Ok(slot) = shared.repaint_ctx.lock() {
+                        if let Some((ctx, vp_id)) = slot.as_ref() {
+                            ctx.request_repaint_of(*vp_id);
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        }
                     }
                     last_list_count = cpu.ge.list_count;
                     last_publish_at = now;
@@ -192,7 +262,7 @@ fn spawn_emulation_worker(
                     } else {
                         shared.frame_interval_us.load(Ordering::Relaxed)
                     };
-                    if interval_us > 0 && menu_fast_forward_frames == 0 {
+                    if interval_us > 0 && menu_fast_forward_frames == 0 && !speed_up_save {
                         let iv = Duration::from_micros(interval_us);
                         let elapsed = last_vblank_at.elapsed();
                         if elapsed < iv {
@@ -497,6 +567,7 @@ impl LauncherApp {
         let raw_path = PathBuf::from("extracted")
             .join(&disc.disc_id)
             .join("PSP_GAME/SYSDIR/EBOOT.BIN");
+        let disc_id = disc.disc_id.clone();
 
         let target = if dec_path.exists() {
             dec_path.clone()
@@ -539,6 +610,9 @@ impl LauncherApp {
                         let mut cpu = CpuState::new();
                         cpu.logging_enabled = false;
                         cpu.load_elf(&elf, &mut mem);
+                        cpu.configure_disc(&disc_id);
+                        cpu.savedata_directory = Some(saves::savedata_dir());
+                        cpu.ge.set_keyboard_prompts(self.resolved_bindings.keyboard_prompts());
                         if let Some(ref iso_path) = self.config.iso_path {
                             if let Ok(iso) = IsoReader::open(iso_path) {
                                 cpu.iso = Some(iso);
@@ -564,11 +638,11 @@ impl LauncherApp {
                         let shared = Arc::new(RuntimeShared {
                             stop: AtomicBool::new(false),
                             running: AtomicBool::new(cpu.running),
-                            title_menu_row: AtomicU8::new(u8::MAX),
                             pending_tap_buttons: AtomicU32::new(0),
                             ctrl_buttons: AtomicU32::new(0),
                             ctrl_lx: AtomicU8::new(128),
                             ctrl_ly: AtomicU8::new(128),
+                            keyboard_prompts: Mutex::new(None),
                             resolution_scale: AtomicU32::new(scale),
                             frame_interval_us: AtomicU64::new(frame_interval_us),
                             frame_seq: AtomicU64::new(0),
@@ -577,6 +651,9 @@ impl LauncherApp {
                                 pixels: vec![egui::Color32::from_rgb(10, 12, 16); 480 * 272],
                                 seq: 0,
                             }),
+                            repaint_ctx: Mutex::new(None),
+                            text_request: Mutex::new(None),
+                            text_response: Mutex::new(None),
                         });
                         let worker = spawn_emulation_worker(cpu, mem, Arc::clone(&shared));
                         self.runtime = Some(RuntimeSession {
@@ -589,6 +666,8 @@ impl LauncherApp {
                             window_mode_applied: None,
                             window_aspect_applied: None,
                             window_resolution_applied: None,
+                            text_request_id: None,
+                            text_values: Vec::new(),
                         });
                         self.game_running_since = Some(Instant::now());
                     }
@@ -646,9 +725,18 @@ impl LauncherApp {
         });
         if let Some(key_name) = pressed {
             self.config.controls.bindings.insert(action, key_name);
-            self.resolved_bindings = ResolvedKeyBindings::from_config(&self.config.controls);
+            self.refresh_keyboard_bindings();
             self.rebinding_action = None;
             let _ = self.config.save();
+        }
+    }
+
+    fn refresh_keyboard_bindings(&mut self) {
+        self.resolved_bindings = ResolvedKeyBindings::from_config(&self.config.controls);
+        if let Some(runtime) = &self.runtime {
+            if let Ok(mut pending) = runtime.shared.keyboard_prompts.lock() {
+                *pending = Some(self.resolved_bindings.keyboard_prompts());
+            }
         }
     }
 }
@@ -758,6 +846,11 @@ impl LauncherApp {
             .with_resizable(true);
 
         ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
+            if let Ok(mut slot) = rt.shared.repaint_ctx.lock() {
+                if slot.is_none() {
+                    *slot = Some((ctx.clone(), vp_id));
+                }
+            }
             let mode = self.config.window_mode();
             if rt.window_mode_applied != Some(mode) {
                 rt.window_aspect_applied = None;
@@ -806,13 +899,17 @@ impl LauncherApp {
                 close_requested = true;
             }
 
-            let manual_buttons = poll_input_to_cpu(
+            let text_request = rt.shared.text_request.lock().ok().and_then(|r| r.clone());
+            let manual_buttons = if text_request.is_some() {
+                rt.shared.pending_tap_buttons.store(0, Ordering::Relaxed);
+                0
+            } else { poll_input_to_cpu(
                 ctx,
                 &self.resolved_bindings,
                 self.config.right_stick_camera,
                 rt.gilrs.as_mut(),
                 &rt.shared,
-            );
+            ) };
             rt.shared.ctrl_buttons.store(manual_buttons, Ordering::Relaxed);
 
             egui::CentralPanel::default()
@@ -860,26 +957,63 @@ impl LauncherApp {
                     egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
-                let menu_row = rt.shared.title_menu_row.load(Ordering::Relaxed);
-                if menu_row <= 3 {
-                    draw_bamboo_pointer(ui.painter(), rect, MENU_ITEM_CENTER_Y[menu_row as usize]);
-                }
             });
+
+            if let Some(request) = text_request {
+                let first_frame = rt.text_request_id != Some(request.id);
+                if first_frame {
+                    rt.text_request_id = Some(request.id);
+                    rt.text_values = request.fields.iter().map(|f| f.initial.clone()).collect();
+                }
+                egui::Window::new("Name your hunter")
+                    .id(egui::Id::new("hunter-name-dialog"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .default_width(360.0)
+                    .show(ctx, |ui| {
+                        let mut confirm = false;
+                        for (i, field) in request.fields.iter().enumerate() {
+                            if !field.description.is_empty() { ui.label(&field.description); }
+                            let edit = ui.add(egui::TextEdit::singleline(&mut rt.text_values[i]).desired_width(f32::INFINITY));
+                            let mut units = 0;
+                            let keep_bytes = rt.text_values[i].char_indices().find_map(|(offset, ch)| {
+                                units += ch.len_utf16();
+                                (units > field.max_units).then_some(offset)
+                            });
+                            if let Some(end) = keep_bytes { rt.text_values[i].truncate(end); }
+                            if first_frame && i == 0 { edit.request_focus(); }
+                            confirm |= edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        }
+                        let mut cancel = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                        ui.horizontal(|ui| {
+                            confirm |= ui.button("Confirm").clicked();
+                            cancel |= ui.button("Cancel").clicked();
+                        });
+                        if confirm || cancel {
+                            if let Ok(mut response) = rt.shared.text_response.lock() {
+                                *response = Some((request.id, if cancel { None } else { Some(rt.text_values.clone()) }));
+                            }
+                        }
+                    });
+            } else {
+                rt.text_request_id = None;
+            }
 
             let is_running = rt.shared.running.load(Ordering::Relaxed);
             if is_running {
                 match frame_interval {
                     Some(iv) => ctx.request_repaint_after(iv.min(Duration::from_millis(16))),
-                    None => ctx.request_repaint(),
+                    None => ctx.request_repaint_after(Duration::from_millis(8)),
                 }
             }
         });
 
         if rt.shared.running.load(Ordering::Relaxed) {
-            match frame_interval {
-                Some(iv) => ctx.request_repaint_after(iv.min(Duration::from_millis(16))),
-                None => ctx.request_repaint(),
-            }
+            let iv = frame_interval
+                .map(|iv| iv.max(Duration::from_millis(16)))
+                .unwrap_or_else(|| Duration::from_millis(16));
+            ctx.request_repaint_after(iv);
         }
 
         if close_requested {
@@ -1373,8 +1507,7 @@ impl LauncherApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Reset to Defaults").clicked() {
                             self.config.controls = KeyBindings::default();
-                            self.resolved_bindings =
-                                ResolvedKeyBindings::from_config(&self.config.controls);
+                            self.refresh_keyboard_bindings();
                             self.rebinding_action = None;
                             changed = true;
                         }
@@ -1923,6 +2056,43 @@ struct ResolvedKeyBindings {
 }
 
 impl ResolvedKeyBindings {
+    fn keyboard_prompts(&self) -> psp_hle::ge::KeyboardPrompts {
+        let label = |binding| -> String {
+            use egui::Key;
+            match binding {
+                Some(BoundKey::Shift) => "Shift",
+                Some(BoundKey::Ctrl) => "Ctrl",
+                Some(BoundKey::Alt) => "Alt",
+                Some(BoundKey::Key(key)) => match key {
+                    Key::ArrowUp => "↑",
+                    Key::ArrowLeft => "←",
+                    Key::ArrowDown => "↓",
+                    Key::ArrowRight => "→",
+                    Key::Escape => "Esc",
+                    Key::Backspace => "Bksp",
+                    Key::Insert => "Ins",
+                    Key::Delete => "Del",
+                    Key::PageUp => "PgUp",
+                    Key::PageDown => "PgDn",
+                    key => key.symbol_or_name(),
+                },
+                None => "—",
+            }.into()
+        };
+        psp_hle::ge::KeyboardPrompts {
+            circle: label(self.circle),
+            cross: label(self.cross),
+            triangle: label(self.triangle),
+            square: label(self.square),
+            left_trigger: label(self.l_trigger),
+            right_trigger: label(self.r_trigger),
+            start: label(self.start),
+            select: label(self.select),
+            movement: [self.move_up, self.move_left, self.move_down, self.move_right].map(label),
+            dpad: [self.dpad_up, self.dpad_left, self.dpad_down, self.dpad_right].map(label),
+        }
+    }
+
     fn from_config(controls: &KeyBindings) -> Self {
         let resolve = |action: &str| {
             controls
@@ -1951,7 +2121,7 @@ impl ResolvedKeyBindings {
     }
 }
 
-const MENU_ITEM_CENTER_Y: [f32; 4] = [68.4, 105.9, 141.6, 177.8];
+const TITLE_MENU_ROW_ADDR: u32 = 0x09F4_FB80;
 
 fn detect_title_menu(pixels: &[egui::Color32], width: usize, scale: usize) -> bool {
     let is_parchment = |px: usize, py: usize| -> bool {
@@ -1980,66 +2150,6 @@ fn detect_title_menu(pixels: &[egui::Color32], width: usize, scale: usize) -> bo
             .count()
             >= 5
     })
-}
-
-fn draw_bamboo_pointer(painter: &egui::Painter, rect: egui::Rect, center_y_psp: f32) {
-    let to_screen = |x_psp: f32, y_psp: f32| -> egui::Pos2 {
-        egui::pos2(
-            rect.min.x + (x_psp / 480.0) * rect.width(),
-            rect.min.y + (y_psp / 272.0) * rect.height(),
-        )
-    };
-
-    // Subtle modern row highlight pill (cleanly framed around the item)
-    let row_rect = egui::Rect::from_min_max(
-        to_screen(46.0, center_y_psp - 12.0),
-        to_screen(232.0, center_y_psp + 12.0),
-    );
-    painter.rect_filled(
-        row_rect,
-        6.0,
-        egui::Color32::from_rgba_unmultiplied(18, 34, 24, 38),
-    );
-    painter.rect_stroke(
-        row_rect,
-        6.0,
-        egui::Stroke::new(
-            1.2_f32,
-            egui::Color32::from_rgba_unmultiplied(98, 168, 90, 145),
-        ),
-        egui::StrokeKind::Inside,
-    );
-
-    // Left bamboo accent bar with node notch
-    let bar_rect = egui::Rect::from_min_max(
-        to_screen(48.5, center_y_psp - 8.0),
-        to_screen(51.5, center_y_psp + 8.0),
-    );
-    painter.rect_filled(bar_rect, 1.5, egui::Color32::from_rgb(94, 174, 86));
-    painter.circle_filled(
-        to_screen(50.0, center_y_psp),
-        (row_rect.height() * 0.055).clamp(1.5, 2.5),
-        egui::Color32::from_rgb(228, 188, 92),
-    );
-
-    // Sleek modern bamboo-leaf chevron positioned cleanly left of the text (x = 57..68)
-    let chevron = vec![
-        to_screen(57.5, center_y_psp - 5.2),
-        to_screen(67.5, center_y_psp),
-        to_screen(57.5, center_y_psp + 5.2),
-        to_screen(60.6, center_y_psp),
-    ];
-    let shadow_off = egui::vec2(1.0, 1.5);
-    painter.add(egui::Shape::convex_polygon(
-        chevron.iter().map(|p| *p + shadow_off).collect(),
-        egui::Color32::from_rgba_unmultiplied(12, 20, 12, 85),
-        egui::Stroke::NONE,
-    ));
-    painter.add(egui::Shape::convex_polygon(
-        chevron,
-        egui::Color32::from_rgb(118, 198, 104),
-        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 76, 36)),
-    ));
 }
 
 fn poll_input_to_cpu(
@@ -2245,6 +2355,24 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{BoundKey, KeyBindings, ResolvedKeyBindings};
+
+    #[test]
+    fn keyboard_prompts_use_the_same_remapped_keys_as_input() {
+        let mut controls = KeyBindings::default();
+        controls.bindings.insert("L Trigger (Camera Reset / Target)".into(), "Tab".into());
+        controls.bindings.insert("Triangle (Attack)".into(), "K".into());
+        controls.bindings.insert("Move Up".into(), "I".into());
+        controls.bindings.insert("Camera Down (D-Pad Down)".into(), "PageDown".into());
+        let resolved = ResolvedKeyBindings::from_config(&controls);
+        let prompts = resolved.keyboard_prompts();
+        assert_eq!(prompts.left_trigger, "Tab");
+        assert_eq!(prompts.right_trigger, "Shift");
+        assert_eq!(prompts.cross, "Space");
+        assert_eq!(prompts.triangle, "K");
+        assert_eq!(prompts.movement, ["I", "A", "S", "D"]);
+        assert_eq!(prompts.dpad, ["↑", "←", "PgDn", "→"]);
+        assert_eq!(resolved.triangle, Some(BoundKey::Key(egui::Key::K)));
+    }
     use eframe::egui;
 
     #[test]

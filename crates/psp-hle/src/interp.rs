@@ -1,11 +1,23 @@
 use allegrex::decode::{decode, Insn};
 
-use crate::cpu::{CpuState, RETURN_SENTINEL};
+use crate::cpu::{CpuState, OpeningMovieSkip, RETURN_SENTINEL};
 use crate::memory::{PspMemory, RAM_BASE, RAM_SIZE};
 
 /// Executes up to `max_steps` instructions, stopping early on VBlank or halt.
 pub fn run_frame(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> usize {
     cpu.vblank_wait = false;
+    let pixels_before = cpu.ge.pixels_written;
+    cpu.opening_movie_skip = match cpu.opening_movie_skip {
+        OpeningMovieSkip::Waiting(1) => OpeningMovieSkip::Pressing(3),
+        OpeningMovieSkip::Waiting(frames) => OpeningMovieSkip::Waiting(frames - 1),
+        OpeningMovieSkip::Pressing(1) => OpeningMovieSkip::Disabled,
+        OpeningMovieSkip::Pressing(frames) => OpeningMovieSkip::Pressing(frames - 1),
+        state => state,
+    };
+    for t in &mut cpu.threads {
+        t.waiting_frame = false;
+        t.waiting_vblank = false;
+    }
     let mut steps = 0usize;
     while cpu.running && !cpu.vblank_wait && steps < max_steps {
         let chunk = (max_steps - steps).min(300_000);
@@ -20,6 +32,14 @@ pub fn run_frame(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> u
         if cpu.running && !cpu.vblank_wait && (steps - start_steps) == 300_000 {
             cpu.yield_thread();
         }
+    }
+    if let Some(cues) = &mut cpu.ge.confirmation_cues {
+        cpu.character_save_flow.advance(
+            std::mem::take(cues),
+            cpu.ctrl_buttons,
+            cpu.savedata_directory.as_deref(),
+            cpu.ge.pixels_written != pixels_before,
+        );
     }
     steps
 }
@@ -39,10 +59,15 @@ pub fn call_guest_fn3(
     a2: u32,
 ) {
     let saved_pc = cpu.pc;
-    let saved_ra = cpu.gpr[31];
-    let saved_a0 = cpu.gpr[4];
-    let saved_a1 = cpu.gpr[5];
-    let saved_a2 = cpu.gpr[6];
+    let saved_gpr = cpu.gpr;
+    let saved_fpr = cpu.fpr;
+    let saved_vfpu = cpu.vfpu;
+    let saved_prefix = cpu.vfpu_prefix;
+    let saved_cc = (cpu.fcr31_cc, cpu.vfpu_cc, cpu.fcr31);
+    let saved_hilo = (cpu.hi, cpu.lo);
+    let saved_thread = cpu.current_thread_idx.take();
+    let saved_wait = cpu.vblank_wait;
+    let saved_switched = cpu.switched_thread;
     let saved_running = cpu.running;
 
     cpu.pc = fn_addr;
@@ -59,12 +84,21 @@ pub fn call_guest_fn3(
         step(cpu, mem);
     }
 
+    let completed = cpu.running && cpu.pc == RETURN_SENTINEL;
+    if !completed {
+        cpu.hle_logs.push(format!("[CPU] Callback 0x{fn_addr:08X} failed to return (PC=0x{:08X})", cpu.pc));
+    }
     cpu.pc = saved_pc;
-    cpu.gpr[31] = saved_ra;
-    cpu.gpr[4] = saved_a0;
-    cpu.gpr[5] = saved_a1;
-    cpu.gpr[6] = saved_a2;
-    cpu.running = saved_running;
+    cpu.gpr = saved_gpr;
+    cpu.fpr = saved_fpr;
+    cpu.vfpu = saved_vfpu;
+    cpu.vfpu_prefix = saved_prefix;
+    (cpu.fcr31_cc, cpu.vfpu_cc, cpu.fcr31) = saved_cc;
+    (cpu.hi, cpu.lo) = saved_hilo;
+    cpu.current_thread_idx = saved_thread;
+    cpu.vblank_wait = saved_wait;
+    cpu.switched_thread = saved_switched;
+    cpu.running = saved_running && completed;
 }
 
 #[inline]
@@ -94,6 +128,11 @@ pub fn step(cpu: &mut CpuState, mem: &mut PspMemory) {
             cpu.current_thread_idx = Some(idx);
             cpu.gpr = cpu.threads[idx].gpr;
             cpu.fpr = cpu.threads[idx].fpr;
+            cpu.vfpu = cpu.threads[idx].vfpu;
+            cpu.vfpu_prefix = cpu.threads[idx].vfpu_prefix;
+            cpu.vfpu_cc = cpu.threads[idx].vfpu_cc;
+            cpu.fcr31_cc = cpu.threads[idx].fcr31_cc;
+            cpu.fcr31 = cpu.threads[idx].fcr31;
             cpu.lo = cpu.threads[idx].lo;
             cpu.hi = cpu.threads[idx].hi;
             cpu.pc = cpu.threads[idx].pc;
@@ -447,15 +486,30 @@ fn exec_simple(cpu: &mut CpuState, mem: &mut PspMemory, pc: u32, insn: Insn) {
             cpu.hi = (res >> 32) as u32;
         }
         Insn::Mfv { rt, vd } => {
-            cpu.gpr[rt as usize] = vfpu_get_s(cpu, vd).to_bits();
+            if rt != 0 {
+                if vd < 128 {
+                    cpu.gpr[rt as usize] = vfpu_get_s(cpu, vd).to_bits();
+                } else if (128..=130).contains(&vd) {
+                    cpu.gpr[rt as usize] = cpu.vfpu_prefix[(vd - 128) as usize];
+                } else if vd == 131 {
+                    cpu.gpr[rt as usize] = cpu.vfpu_cc as u32;
+                }
+            }
         }
         Insn::Mtv { rt, vd } => {
-            vfpu_set_s(cpu, vd, f32::from_bits(cpu.gpr[rt as usize]));
+            let val = cpu.gpr[rt as usize];
+            if vd < 128 {
+                vfpu_set_s(cpu, vd, f32::from_bits(val));
+            } else if (128..=130).contains(&vd) {
+                cpu.vfpu_prefix[(vd - 128) as usize] = val;
+            } else if vd == 131 {
+                cpu.vfpu_cc = (val & 0x3F) as u8;
+            }
         }
         Insn::VfpuLoad { vt, rs, off, quad } => {
             let addr = cpu.gpr[rs as usize].wrapping_add(off as i32 as u32);
             if quad {
-                let idxs = vfpu_vec_indices(vt, 4);
+                let idxs = crate::vfpu::indices(vt, 4);
                 for (i, idx) in idxs.into_iter().enumerate() {
                     cpu.vfpu[idx] = f32::from_bits(mem.read_u32(addr.wrapping_add((i * 4) as u32)));
                 }
@@ -466,7 +520,7 @@ fn exec_simple(cpu: &mut CpuState, mem: &mut PspMemory, pc: u32, insn: Insn) {
         Insn::VfpuStore { vt, rs, off, quad } => {
             let addr = cpu.gpr[rs as usize].wrapping_add(off as i32 as u32);
             if quad {
-                let idxs = vfpu_vec_indices(vt, 4);
+                let idxs = crate::vfpu::indices(vt, 4);
                 for (i, idx) in idxs.into_iter().enumerate() {
                     mem.write_u32(addr.wrapping_add((i * 4) as u32), cpu.vfpu[idx].to_bits());
                 }
@@ -474,72 +528,7 @@ fn exec_simple(cpu: &mut CpuState, mem: &mut PspMemory, pc: u32, insn: Insn) {
                 mem.write_u32(addr, vfpu_get_s(cpu, vt).to_bits());
             }
         }
-        Insn::VfpuOp { opcode, vs, vt, vd, size } => {
-            let lanes = (size as usize) + 1;
-            let dst_idx = vfpu_vec_indices(vd, lanes);
-            let s_idx = vfpu_vec_indices(vs, lanes);
-            let t_idx = vfpu_vec_indices(vt, lanes);
-            let sub = (vt >> 3) & 0x7; // rough sub-op selector for 0x18/0x19/0x1B
-            match opcode {
-                0x18 => {
-                    // vadd / vsub
-                    let is_sub = (mem.read_u32(pc) >> 23) & 0x7 == 1;
-                    for i in 0..lanes {
-                        let a = cpu.vfpu[s_idx[i]];
-                        let b = cpu.vfpu[t_idx[i]];
-                        cpu.vfpu[dst_idx[i]] = if is_sub { a - b } else { a + b };
-                    }
-                }
-                0x19 => {
-                    // vmul / vdot / vscl
-                    let sub_op = (mem.read_u32(pc) >> 23) & 0x7;
-                    match sub_op {
-                        0 => {
-                            for i in 0..lanes {
-                                cpu.vfpu[dst_idx[i]] = cpu.vfpu[s_idx[i]] * cpu.vfpu[t_idx[i]];
-                            }
-                        }
-                        1 => {
-                            let mut sum = 0.0f32;
-                            for i in 0..lanes {
-                                sum += cpu.vfpu[s_idx[i]] * cpu.vfpu[t_idx[i]];
-                            }
-                            cpu.vfpu[dst_idx[0]] = sum;
-                        }
-                        2 => {
-                            let scale = vfpu_get_s(cpu, vt);
-                            for i in 0..lanes {
-                                cpu.vfpu[dst_idx[i]] = cpu.vfpu[s_idx[i]] * scale;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                0x1B => {
-                    let _ = sub;
-                    let sub2 = (mem.read_u32(pc) >> 16) & 0x1F;
-                    match sub2 {
-                        0x00 => {
-                            for i in 0..lanes {
-                                cpu.vfpu[dst_idx[i]] = cpu.vfpu[s_idx[i]];
-                            }
-                        }
-                        0x06 => {
-                            for i in 0..lanes {
-                                cpu.vfpu[dst_idx[i]] = 0.0;
-                            }
-                        }
-                        0x07 => {
-                            for i in 0..lanes {
-                                cpu.vfpu[dst_idx[i]] = 1.0;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        }
+        Insn::VfpuOp { .. } => crate::vfpu::execute(cpu, mem.read_u32(pc)),
         Insn::Mfhi { rd } => cpu.gpr[rd as usize] = cpu.hi,
         Insn::Mflo { rd } => cpu.gpr[rd as usize] = cpu.lo,
         Insn::Mthi { rs } => cpu.hi = cpu.gpr[rs as usize],
@@ -614,10 +603,15 @@ fn exec_simple(cpu: &mut CpuState, mem: &mut PspMemory, pc: u32, insn: Insn) {
             let addr = cpu.gpr[rs as usize].wrapping_add(off as i32 as u32);
             mem.write_u32(addr, cpu.fpr[ft as usize].to_bits());
         }
-        Insn::Cfc1 { rt, .. } => {
-            cpu.gpr[rt as usize] = 0;
+        Insn::Cfc1 { rt, fs } => {
+            cpu.gpr[rt as usize] = if fs == 31 { (cpu.fcr31 & !(1 << 23)) | ((cpu.fcr31_cc as u32) << 23) } else { 0 };
         }
-        Insn::Ctc1 { .. } => {}
+        Insn::Ctc1 { rt, fs } => {
+            if fs == 31 {
+                cpu.fcr31 = cpu.gpr[rt as usize];
+                cpu.fcr31_cc = cpu.fcr31 & (1 << 23) != 0;
+            }
+        }
         Insn::Mfc1 { rt, fs } => {
             cpu.gpr[rt as usize] = cpu.fpr[fs as usize].to_bits();
         }
@@ -636,11 +630,17 @@ fn exec_simple(cpu: &mut CpuState, mem: &mut PspMemory, pc: u32, insn: Insn) {
                 0x05 => cpu.fpr[fd as usize] = a.abs(), // abs.s
                 0x06 => cpu.fpr[fd as usize] = a, // mov.s
                 0x07 => cpu.fpr[fd as usize] = -a, // neg.s
-                0x24 => cpu.fpr[fd as usize] = f32::from_bits((a as i32) as u32), // cvt.w.s
+                0x0C..=0x0F | 0x24 => {
+                    let mode = if funct == 0x24 { cpu.fcr31 & 3 } else { funct as u32 - 0x0C };
+                    let integer = match mode { 0 => a.round_ties_even(), 1 => a.trunc(), 2 => a.ceil(), _ => a.floor() };
+                    let result = if integer.is_nan() { i32::MAX } else { integer as i32 };
+                    cpu.fpr[fd as usize] = f32::from_bits(result as u32);
+                }
                 0x20 => {} // cvt.s.d
-                0x32 => cpu.fcr31_cc = a == b, // c.eq.s
-                0x3C => cpu.fcr31_cc = a < b,  // c.lt.s
-                0x3E => cpu.fcr31_cc = a <= b, // c.le.s
+                0x30..=0x3F => {
+                    cpu.fcr31_cc = (funct & 1 != 0 && (a.is_nan() || b.is_nan()))
+                        || (funct & 2 != 0 && a == b) || (funct & 4 != 0 && a < b);
+                }
                 _ => {}
             }
         }
@@ -651,9 +651,7 @@ fn exec_simple(cpu: &mut CpuState, mem: &mut PspMemory, pc: u32, insn: Insn) {
                 cpu.fpr[fd as usize] = int_val as f32;
             }
         }
-        Insn::VfpuRaw { op, word } => {
-            exec_vfpu_raw(cpu, op, word);
-        }
+        Insn::VfpuRaw { word, .. } => crate::vfpu::execute(cpu, word),
         Insn::Syscall { code } => cpu.syscall(code, mem),
         Insn::Break { code } => {
             cpu.hle_logs.push(format!("[CPU] BREAK 0x{code:05X} @ 0x{pc:08X}"));
@@ -668,96 +666,35 @@ fn exec_simple(cpu: &mut CpuState, mem: &mut PspMemory, pc: u32, insn: Insn) {
     }
 }
 
-fn vfpu_s_index(reg: u8) -> usize {
-    let mtx = ((reg >> 2) & 0x7) as usize;
-    let col = (reg & 0x3) as usize;
-    let row = ((reg >> 5) & 0x3) as usize;
-    mtx * 16 + col * 4 + row
-}
-
 fn vfpu_get_s(cpu: &CpuState, reg: u8) -> f32 {
-    cpu.vfpu[vfpu_s_index(reg)]
+    cpu.vfpu[crate::vfpu::scalar_index(reg)]
 }
 
-fn vfpu_set_s(cpu: &mut CpuState, reg: u8, val: f32) {
-    cpu.vfpu[vfpu_s_index(reg)] = val;
-}
-
-fn vfpu_vec_indices(reg: u8, lanes: usize) -> Vec<usize> {
-    let mtx = ((reg >> 2) & 0x7) as usize;
-    let idx = (reg & 0x3) as usize;
-    let offset = ((reg >> 5) & 0x3) as usize;
-    let transposed = (reg & 0x20) != 0;
-    (0..lanes)
-        .map(|i| {
-            let (col, row) = if transposed {
-                ((offset + i) & 3, idx)
-            } else {
-                (idx, (offset + i) & 3)
-            };
-            mtx * 16 + col * 4 + row
-        })
-        .collect()
-}
-
-fn exec_vfpu_raw(cpu: &mut CpuState, op: u8, word: u32) {
-    let size = ((((word >> 15) & 1) << 1) | ((word >> 7) & 1)) as usize + 1;
-    let vd = (word & 0x7F) as u8;
-    let vs = ((word >> 8) & 0x7F) as u8;
-    let rs = ((word >> 21) & 0x1F) as u8;
-    match op {
-        0x34 => {
-            let dst = vfpu_vec_indices(vd, size);
-            let src = vfpu_vec_indices(vs, size);
-            let sub = (word >> 16) & 0x1F;
-            if rs == 0x00 {
-                match sub {
-                    0x00 => {
-                        for i in 0..size { cpu.vfpu[dst[i]] = cpu.vfpu[src[i]]; }
-                    }
-                    0x01 => {
-                        for i in 0..size { cpu.vfpu[dst[i]] = cpu.vfpu[src[i]].abs(); }
-                    }
-                    0x02 => {
-                        for i in 0..size { cpu.vfpu[dst[i]] = -cpu.vfpu[src[i]]; }
-                    }
-                    0x06 => {
-                        for i in 0..size { cpu.vfpu[dst[i]] = 0.0; }
-                    }
-                    0x07 => {
-                        for i in 0..size { cpu.vfpu[dst[i]] = 1.0; }
-                    }
-                    0x10 => {
-                        for i in 0..size { cpu.vfpu[dst[i]] = 1.0 / cpu.vfpu[src[i]]; }
-                    }
-                    0x11 => {
-                        for i in 0..size { cpu.vfpu[dst[i]] = 1.0 / cpu.vfpu[src[i]].sqrt(); }
-                    }
-                    0x16 => {
-                        for i in 0..size { cpu.vfpu[dst[i]] = cpu.vfpu[src[i]].sqrt(); }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        0x37 => {
-            // viim.s (rs == 0x1C) / vfim.s (rs == 0x1F)
-            let vt = ((word >> 16) & 0x7F) as u8;
-            let imm = (word & 0xFFFF) as i16;
-            if rs == 0x1C {
-                vfpu_set_s(cpu, vt, imm as f32);
-            } else if rs == 0x1F {
-                // half-float 16-bit immediate
-                vfpu_set_s(cpu, vt, imm as f32);
-            }
-        }
-        _ => {}
-    }
+fn vfpu_set_s(cpu: &mut CpuState, reg: u8, value: f32) {
+    cpu.vfpu[crate::vfpu::scalar_index(reg)] = value;
 }
 
 #[cfg(test)]
 mod menu_text_tests {
     use super::*;
+
+    #[test]
+    fn float_conversions_produce_integer_bits_for_ui_and_materials() {
+        let mut cpu = CpuState::new();
+        let mut mem = PspMemory::new();
+        for (value, function, expected) in [(127.9, 13, 127i32), (-4.5, 13, -4), (2.5, 12, 2), (3.5, 12, 4), (-4.5, 14, -4), (-4.5, 15, -5)] {
+            cpu.fpr[0] = value;
+            exec_simple(&mut cpu, &mut mem, 0, Insn::FpuS { funct: function, ft: 0, fs: 0, fd: 1 });
+            assert_eq!(cpu.fpr[1].to_bits(), expected as u32);
+        }
+        cpu.gpr[2] = 2 | (1 << 23);
+        exec_simple(&mut cpu, &mut mem, 0, Insn::Ctc1 { rt: 2, fs: 31 });
+        exec_simple(&mut cpu, &mut mem, 0, Insn::Cfc1 { rt: 3, fs: 31 });
+        assert_eq!(cpu.gpr[3], cpu.gpr[2]);
+        cpu.fpr[0] = 2.25;
+        exec_simple(&mut cpu, &mut mem, 0, Insn::FpuS { funct: 0x24, ft: 0, fs: 0, fd: 1 });
+        assert_eq!(cpu.fpr[1].to_bits(), 3);
+    }
 
     #[test]
     fn translated_menu_labels_keep_their_first_letter() {

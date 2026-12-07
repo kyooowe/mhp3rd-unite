@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use psp_elf::PspElf;
 use psp_iso::iso9660::IsoReader;
@@ -13,18 +14,41 @@ pub const RETURN_SENTINEL: u32 = 0xFFFF_FFF0;
 pub const HEAP_START: u32 = 0x0A30_0000;
 pub const HEAP_END: u32 = 0x0BF0_0000;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum OpeningMovieSkip {
+    #[default]
+    Disabled,
+    Armed,
+    Waiting(u8),
+    Pressing(u8),
+}
+
 #[derive(Debug, Clone)]
 pub struct PspThread {
     pub id: u32,
     pub entry: u32,
     pub gpr: [u32; 32],
     pub fpr: [f32; 32],
+    pub vfpu: [f32; 128],
+    pub vfpu_prefix: [u32; 3],
+    pub vfpu_cc: u8,
+    pub fcr31_cc: bool,
+    pub fcr31: u32,
     pub lo: u32,
     pub hi: u32,
     pub pc: u32,
     pub started: bool,
     pub waiting_sema: Option<(u32, i32)>,
     pub waiting_ef: Option<(u32, u32, u32, u32)>,
+    pub waiting_mutex: Option<(u32, u32)>,
+    pub waiting_frame: bool,
+    pub waiting_vblank: bool,
+}
+
+pub struct PspMutex {
+    pub owner: Option<usize>,
+    pub count: u32,
+    pub recursive: bool,
 }
 
 pub struct OpenFile {
@@ -39,10 +63,12 @@ pub struct CpuState {
     pub gpr: [u32; 32],
     pub fpr: [f32; 32],
     pub vfpu: [f32; 128],
+    pub vfpu_prefix: [u32; 3],
     pub lo: u32,
     pub hi: u32,
     pub pc: u32,
     pub fcr31_cc: bool,
+    pub fcr31: u32,
     pub vfpu_cc: u8,
     pub running: bool,
     pub vblank_wait: bool,
@@ -52,6 +78,7 @@ pub struct CpuState {
     pub display_buf_width: u32,
     pub display_pixel_format: u32,
     pub ctrl_buttons: u32,
+    pub(crate) opening_movie_skip: OpeningMovieSkip,
     pub ctrl_lx: u8,
     pub ctrl_ly: u8,
     pub functions: HashMap<u32, RecompiledFn>,
@@ -67,8 +94,12 @@ pub struct CpuState {
     pub next_block_id: u32,
     pub semas: HashMap<u32, i32>,
     pub event_flags: HashMap<u32, u32>,
+    pub mutexes: HashMap<u32, PspMutex>,
     pub callbacks: HashMap<u32, (u32, u32)>,
     pub savedata_status: u32,
+    pub savedata_directory: Option<PathBuf>,
+    pub(crate) character_save_flow: crate::character_save::CharacterSaveFlow,
+    pub osk: crate::utility::OskState,
     pub iso: Option<IsoReader>,
     pub open_files: HashMap<u32, OpenFile>,
     pub next_fd: u32,
@@ -89,10 +120,12 @@ impl Default for CpuState {
             gpr,
             fpr: [0.0; 32],
             vfpu: [0.0; 128],
+            vfpu_prefix: [0xe4, 0xe4, 0],
             lo: 0,
             hi: 0,
             pc: 0,
             fcr31_cc: false,
+            fcr31: 0,
             vfpu_cc: 0,
             running: false,
             vblank_wait: false,
@@ -102,6 +135,7 @@ impl Default for CpuState {
             display_buf_width: 512,
             display_pixel_format: 3,
             ctrl_buttons: 0,
+            opening_movie_skip: OpeningMovieSkip::Disabled,
             ctrl_lx: 128,
             ctrl_ly: 128,
             functions: HashMap::new(),
@@ -117,8 +151,12 @@ impl Default for CpuState {
             next_block_id: 1,
             semas: HashMap::new(),
             event_flags: HashMap::new(),
+            mutexes: HashMap::new(),
             callbacks: HashMap::new(),
             savedata_status: 0,
+            savedata_directory: None,
+            character_save_flow: Default::default(),
+            osk: crate::utility::OskState::default(),
             iso: None,
             open_files: HashMap::new(),
             next_fd: 10,
@@ -133,6 +171,21 @@ impl Default for CpuState {
 impl CpuState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn configure_disc(&mut self, disc_id: &str) {
+        let portable_3rd_hd = disc_id.eq_ignore_ascii_case("NPJB40001");
+        self.character_save_flow = Default::default();
+        self.ge.confirmation_cues = portable_3rd_hd.then(Default::default);
+        self.opening_movie_skip = if portable_3rd_hd {
+            OpeningMovieSkip::Armed
+        } else {
+            OpeningMovieSkip::Disabled
+        };
+    }
+
+    pub fn can_speed_up_character_save(&self) -> bool {
+        self.character_save_flow.can_speed_up()
     }
 
     pub fn load_elf(&mut self, elf: &PspElf, mem: &mut PspMemory) {
@@ -206,48 +259,86 @@ impl CpuState {
     /// Saves current thread context (resuming at `pc`, or `$ra` when yielding from a stub)
     /// and switches to the next started thread.
     pub fn yield_thread(&mut self) {
-        self.yield_thread_at(self.pc);
+        let _ = self.yield_thread_at(self.pc);
     }
 
     pub fn yield_thread_from_stub(&mut self) {
-        self.yield_thread_at(self.gpr[31]);
-        self.switched_thread = true;
+        self.switched_thread = self.yield_thread_at(self.gpr[31]);
     }
 
-    fn yield_thread_at(&mut self, resume_pc: u32) {
+    fn yield_thread_at(&mut self, resume_pc: u32) -> bool {
         let Some(cur) = self.current_thread_idx else {
-            return;
+            return false;
         };
-        if self.threads.len() <= 1 {
-            return;
-        }
+        let is_runnable = |t: &PspThread| {
+            t.started
+                && t.waiting_sema.is_none()
+                && t.waiting_ef.is_none()
+                && t.waiting_mutex.is_none()
+                && !t.waiting_frame
+        };
         let n = self.threads.len();
         let mut next = None;
-        for step in 1..n {
+        for step in 1..=n {
             let idx = (cur + step) % n;
-            if self.threads[idx].started
-                && self.threads[idx].waiting_sema.is_none()
-                && self.threads[idx].waiting_ef.is_none()
-            {
+            if is_runnable(&self.threads[idx]) {
                 next = Some(idx);
                 break;
             }
         }
+        if next.is_none() {
+            let mut woke_frame = false;
+            let mut woke_vblank = false;
+            for t in &mut self.threads {
+                if t.started && t.waiting_frame {
+                    woke_frame = true;
+                    woke_vblank |= t.waiting_vblank;
+                    t.waiting_frame = false;
+                    t.waiting_vblank = false;
+                }
+            }
+            if woke_frame {
+                if woke_vblank {
+                    self.vblank_wait = true;
+                }
+                for step in 1..=n {
+                    let idx = (cur + step) % n;
+                    if is_runnable(&self.threads[idx]) {
+                        next = Some(idx);
+                        break;
+                    }
+                }
+            }
+        }
         let Some(next_idx) = next else {
-            return;
+            return false;
         };
+        if next_idx == cur {
+            return false;
+        }
 
         self.threads[cur].gpr = self.gpr;
         self.threads[cur].fpr = self.fpr;
+        self.threads[cur].vfpu = self.vfpu;
+        self.threads[cur].vfpu_prefix = self.vfpu_prefix;
+        self.threads[cur].vfpu_cc = self.vfpu_cc;
+        self.threads[cur].fcr31_cc = self.fcr31_cc;
+        self.threads[cur].fcr31 = self.fcr31;
         self.threads[cur].lo = self.lo;
         self.threads[cur].hi = self.hi;
         self.threads[cur].pc = resume_pc;
 
         self.gpr = self.threads[next_idx].gpr;
         self.fpr = self.threads[next_idx].fpr;
+        self.vfpu = self.threads[next_idx].vfpu;
+        self.vfpu_prefix = self.threads[next_idx].vfpu_prefix;
+        self.vfpu_cc = self.threads[next_idx].vfpu_cc;
+        self.fcr31_cc = self.threads[next_idx].fcr31_cc;
+        self.fcr31 = self.threads[next_idx].fcr31;
         self.lo = self.threads[next_idx].lo;
         self.hi = self.threads[next_idx].hi;
         self.pc = self.threads[next_idx].pc;
         self.current_thread_idx = Some(next_idx);
+        true
     }
 }
