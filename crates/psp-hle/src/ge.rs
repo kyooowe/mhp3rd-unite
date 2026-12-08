@@ -6,6 +6,13 @@ use crate::memory::{PspMemory, VRAM_BASE};
 mod keyboard_prompts;
 pub use keyboard_prompts::KeyboardPrompts;
 
+#[path = "vulkan_raster.rs"]
+mod vulkan_raster;
+
+// A guard against malformed lists that never reach END. Valid scene lists can
+// exceed 25,000 commands before drawing their effects and dialogue.
+const MAX_LIST_COMMANDS: usize = 200_000;
+
 struct ScaledSurface {
     pixels: Vec<u32>,
     page_versions: Vec<u64>,
@@ -48,6 +55,7 @@ struct TextureCacheKey {
 }
 
 struct UpscaledTexture {
+    id: u64,
     key: TextureCacheKey,
     palette: [u32; 256],
     texture_bytes: Vec<u8>,
@@ -64,6 +72,7 @@ struct UpscaledTexture {
 struct Draw3DState {
     use_tex: bool,
     upscaled_idx: Option<usize>,
+    color_write: bool,
     z_en: bool,
     z_func: u32,
     z_write: bool,
@@ -76,10 +85,12 @@ struct Draw3DState {
     blend_sfix: u32,
     blend_dfix: u32,
     tex_func: u32,
+    tex_filter: u32,
     clamp_u: bool,
     clamp_v: bool,
     min_zi: i32,
     max_zi: i32,
+    scissor: [u32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -91,10 +102,12 @@ struct QueuedTriangle {
     max_x: i32,
     sy0: i32,
     sy1: i32,
+    inv_area: f32,
     batch_idx: usize,
 }
 
 pub struct GeState {
+    vulkan: Option<vulkan_raster::VulkanRaster>,
     pub base_addr: u32,
     pub offset_addr: u32,
     pub vaddr: u32,
@@ -145,6 +158,7 @@ pub struct GeState {
     pub tex_width: u32,
     pub tex_height: u32,
     tex_scale: [f32; 2],
+    tex_filter: u32,
     tex_offset: [f32; 2],
     pub tex_clamp_u: bool,
     pub tex_clamp_v: bool,
@@ -185,6 +199,7 @@ pub struct GeState {
     pub callbacks: HashMap<u32, (u32, u32)>,
     pub next_cbid: u32,
     resolution_scale: u32,
+    buffered_rendering: bool,
     scaled_surfaces: HashMap<(u32, u32, u32), ScaledSurface>,
     scaled_depths: HashMap<(u32, u32), Vec<u16>>,
     opaque_sprites: Vec<CachedSprite>,
@@ -276,6 +291,7 @@ impl GeState {
             tex_width: 512,
             tex_height: 512,
             tex_scale: [1.0; 2],
+            tex_filter: 0,
             tex_offset: [0.0; 2],
             tex_clamp_u: true,
             tex_clamp_v: true,
@@ -315,7 +331,9 @@ impl GeState {
             pixels_written: 0,
             callbacks: HashMap::new(),
             next_cbid: 1,
+            vulkan: None,
             resolution_scale: 1,
+            buffered_rendering: false,
             scaled_surfaces: HashMap::new(),
             scaled_depths: HashMap::new(),
             opaque_sprites: Vec::new(),
@@ -344,17 +362,37 @@ impl GeState {
     }
 
     pub fn set_resolution_scale(&mut self, scale: u32) {
+        self.set_render_resolution(scale, false);
+    }
+
+    pub fn enable_vulkan(&mut self) -> Result<String, String> {
+        let (renderer, adapter) = vulkan_raster::VulkanRaster::new()?;
+        self.vulkan = Some(renderer);
+        Ok(adapter)
+    }
+
+    pub fn vulkan_enabled(&self) -> bool {
+        self.vulkan.is_some()
+    }
+
+    /// Use the parallel framebuffer renderer at native resolution when needed.
+    pub fn set_render_resolution(&mut self, scale: u32, buffer_native: bool) {
         let scale = scale.clamp(1, 8);
-        if self.resolution_scale != scale {
+        let buffered_rendering = scale > 1 || buffer_native;
+        if self.resolution_scale != scale || self.buffered_rendering != buffered_rendering {
             self.queued_tris.clear();
             self.queued_batches.clear();
             self.queued_target = None;
             self.resolution_scale = scale;
+            self.buffered_rendering = buffered_rendering;
             self.opaque_sprites.clear();
             self.scaled_surfaces.clear();
             self.scaled_depths.clear();
             self.list_tex_cache.clear();
             self.synced_surfaces.clear();
+            if let Some(gpu) = self.vulkan.as_mut() {
+                gpu.clear_targets();
+            }
         }
     }
 
@@ -363,7 +401,7 @@ impl GeState {
     }
 
     fn sync_scaled_surface(&mut self, mem: &PspMemory, fb: u32, stride: u32, fmt: u32) {
-        if self.resolution_scale == 1 {
+        if !self.buffered_rendering {
             return;
         }
         let key = (fb & 0x1fff_ffff, stride, fmt);
@@ -375,6 +413,9 @@ impl GeState {
         if !self.scaled_surfaces.contains_key(&key) && self.scaled_surfaces.len() >= 4 {
             self.scaled_surfaces.clear();
             self.synced_surfaces.clear();
+            if let Some(gpu) = self.vulkan.as_mut() {
+                gpu.clear_color_targets();
+            }
         }
         let scale = self.resolution_scale as usize;
         let bytes_per_pixel = if fmt == 3 { 4usize } else { 2usize };
@@ -394,6 +435,9 @@ impl GeState {
             }
         }
         if any_dirty {
+            if let Some(gpu) = self.vulkan.as_mut() {
+                gpu.readback_color(key, &mut surface.pixels, false);
+            }
             let mut dirty = vec![false; page_count];
             for (i, version) in surface.page_versions.iter_mut().enumerate() {
                 let current = mem.page_generation(page_start.wrapping_add((i * 4096) as u32));
@@ -422,7 +466,7 @@ impl GeState {
     }
 
     pub fn scaled_framebuffer(&mut self, mem: &PspMemory, fb: u32, stride: u32, fmt: u32) -> Option<&[u32]> {
-        if self.resolution_scale == 1 {
+        if !self.buffered_rendering {
             return None;
         }
         self.flush_queued_3d();
@@ -430,6 +474,9 @@ impl GeState {
         let key = (fb & 0x1fff_ffff, stride, fmt);
         self.synced_surfaces.remove(&key);
         self.sync_scaled_surface(mem, fb, stride, fmt);
+        if let (Some(gpu), Some(surface)) = (self.vulkan.as_mut(), self.scaled_surfaces.get_mut(&key)) {
+            gpu.readback_color(key, &mut surface.pixels, true);
+        }
         self.scaled_surfaces.get(&key).map(|surface| surface.pixels.as_slice())
     }
 
@@ -445,8 +492,7 @@ impl GeState {
         self.list_count += 1;
         let mut call_stack: Vec<(u32, u32)> = Vec::new();
         let mut cmds = 0usize;
-
-        while cmds < 20_000 {
+        while cmds < MAX_LIST_COMMANDS {
             if stall != 0 && pc == stall {
                 break;
             }
@@ -456,7 +502,6 @@ impl GeState {
 
             let op = (word >> 24) as u8;
             let arg = word & 0x00FF_FFFF;
-
             match op {
                 0x00 => {} // NOP
                 0x01 => self.vaddr = (self.base_addr | arg).wrapping_add(self.offset_addr) & 0x0fff_ffff,
@@ -478,7 +523,8 @@ impl GeState {
                         self.offset_addr = offset;
                     }
                 }
-                0x0C | 0x0F => break,
+                0x0C => break, // END
+                0x0F => {} // FINISH precedes END; the HLE wrapper calls the finish callback.
                 0x10 => self.base_addr = (arg & 0x000F_0000) << 8,
                 0x12 => self.vtype = arg,
                 0x13 => self.offset_addr = arg << 8,
@@ -621,6 +667,7 @@ impl GeState {
                     self.clut_start = ((arg >> 16) & 0x1F) << 4;
                     self.list_tex_cache.clear();
                 }
+                0xC6 => self.tex_filter = arg,
                 0xCB | 0xCC => self.list_tex_cache.clear(),
                 0xC9 => self.tex_func = arg,
                 0xD2 => self.pixel_format = arg & 0x3,
@@ -665,22 +712,28 @@ impl GeState {
             return;
         }
         if !self.skip_render {
-            if self.resolution_scale > 1 {
+            if self.buffered_rendering {
                 let key = (self.fb_ptr & 0x1fff_ffff, self.fb_width, self.pixel_format);
                 let target = (key, (self.zbuf_ptr & 0x1fff_ffff, self.zbuf_width));
                 if !self.queued_tris.is_empty() && self.queued_target != Some(target) {
                     self.flush_queued_3d();
                 }
-                let bytes = if key.2 == 3 { 4u64 } else { 2u64 };
-                let start = key.0 as u64;
-                let end = start + key.1 as u64 * 272 * bytes;
-                self.scaled_surfaces.retain(|other, _| {
-                    let other_bytes = if other.2 == 3 { 4u64 } else { 2u64 };
-                    let other_start = other.0 as u64;
-                    let other_end = other_start + other.1 as u64 * 272 * other_bytes;
-                    *other == key || end <= other_start || other_end <= start
-                });
-                self.synced_surfaces.retain(|other| self.scaled_surfaces.contains_key(other));
+                if !self.synced_surfaces.contains(&key) {
+                    let bytes = if key.2 == 3 { 4u64 } else { 2u64 };
+                    let start = key.0 as u64;
+                    let end = start + key.1 as u64 * 272 * bytes;
+                    self.scaled_surfaces.retain(|other, _| {
+                        let other_bytes = if other.2 == 3 { 4u64 } else { 2u64 };
+                        let other_start = other.0 as u64;
+                        let other_end = other_start + other.1 as u64 * 272 * other_bytes;
+                        *other == key || end <= other_start || other_end <= start
+                    });
+                    self.synced_surfaces.retain(|other| self.scaled_surfaces.contains_key(other));
+                    if let Some(gpu) = self.vulkan.as_mut() {
+                        let remaining = &self.scaled_surfaces;
+                        gpu.retain_color_targets(|other| remaining.contains_key(other));
+                    }
+                }
             }
             self.sync_scaled_surface(mem, self.fb_ptr, self.fb_width, self.pixel_format);
         }
@@ -736,26 +789,233 @@ impl GeState {
         } else {
             self.iaddr = self.iaddr.wrapping_add((count * idx_fmt as usize) as u32);
         }
+        let textured = self.tex_enable && tex_size > 0 && self.tex_addr != 0;
+        if textured && through && prim_type == 6 && count >= 2 {
+            if let Some(cues) = &mut self.confirmation_cues {
+                let mut idx = 0usize;
+                while idx + 1 < count {
+                    let v0 = vertex_address(mem, idx);
+                    let v1 = vertex_address(mem, idx + 1);
+                    let (x0, y0, _) =
+                        read_pos_3d(mem, v0.wrapping_add(pos_off as u32), pos_fmt, true);
+                    let (x1, y1, _) =
+                        read_pos_3d(mem, v1.wrapping_add(pos_off as u32), pos_fmt, true);
+                    if x1 - x0 == 6.0 && y1 - y0 == 13.0 {
+                        let (u0, v_0) = read_uv(mem, v0.wrapping_add(tex_off as u32), tex_fmt);
+                        let (u1, v_1) = read_uv(mem, v1.wrapping_add(tex_off as u32), tex_fmt);
+                        if u1 - u0 == 14.0 && v_1 - v_0 == 17.0 {
+                            let color = if col_size > 0 {
+                                read_color(mem, v1.wrapping_add(col_off as u32), col_fmt)
+                            } else {
+                                0xFFFF_FFFF
+                            };
+                            cues.observe(x0, y0, u0, v_0, color);
+                        }
+                    }
+                    idx += 2;
+                }
+            }
+        }
         if self.skip_render {
             return;
         }
 
         if through && prim_type == 6 && count >= 2 {
-            self.flush_queued_3d();
             let scale = self.resolution_scale as i32;
             let surface_key = (self.fb_ptr & 0x1fff_ffff, self.fb_width, self.pixel_format);
-            let mut scaled_surface = if self.resolution_scale > 1 {
-                Some(
-                    self.scaled_surfaces
-                        .remove(&surface_key)
-                        .expect("scaled surface was prepared"),
-                )
+            let z_key = (self.zbuf_ptr & 0x1fff_ffff, self.zbuf_width);
+            let textured = self.tex_enable && tex_size > 0 && self.tex_addr != 0;
+            let keyboard_atlas = textured && !self.clear_mode && self.uses_keyboard_atlas(mem);
+            if self.buffered_rendering && self.vulkan.is_some() && !font_trace_enabled() {
+                if self.clear_mode {
+                    let sx1 = self.scissor_x1.clamp(0, 479);
+                    let sy1 = self.scissor_y1.clamp(0, 271);
+                    let sx2 = (self.scissor_x2 + 1).clamp(0, 480);
+                    let sy2 = (self.scissor_y2 + 1).clamp(0, 272);
+                    let write_color = (self.clear_flags & 1) != 0;
+                    let write_depth = (self.clear_flags & 4) != 0;
+                    let mut idx = 0usize;
+                    while idx + 1 < count {
+                        let v0 = vertex_address(mem, idx);
+                        let v1 = vertex_address(mem, idx + 1);
+                        let (x0, y0, _) = read_pos_3d(mem, v0.wrapping_add(pos_off as u32), pos_fmt, true);
+                        let (x1, y1, z1) = read_pos_3d(mem, v1.wrapping_add(pos_off as u32), pos_fmt, true);
+                        let color = if col_size > 0 {
+                            read_color(mem, v1.wrapping_add(col_off as u32), col_fmt)
+                        } else {
+                            0xFFFF_FFFF
+                        };
+                        let min_x = (x0.min(x1) as i32).clamp(0, 480);
+                        let max_x = (x0.max(x1) as i32).clamp(0, 480);
+                        let min_y = (y0.min(y1) as i32).clamp(0, 272);
+                        let max_y = (y0.max(y1) as i32).clamp(0, 272);
+                        let cx0 = min_x.max(sx1);
+                        let cx1 = max_x.min(sx2);
+                        let cy0 = min_y.max(sy1);
+                        let cy1 = max_y.min(sy2);
+                        if cx0 < cx1 && cy0 < cy1 {
+                            let clear_z = z1.round().clamp(0.0, 65535.0) as u16;
+                            if write_color {
+                                self.pixels_written += ((cx1 - cx0) * (cy1 - cy0)) as u64;
+                            }
+                            if write_color || write_depth {
+                                if self.queued_tris.is_empty() && cx0 == 0 && cy0 == 0 && cx1 == 480 && cy1 == 272 {
+                                    let gpu = self.vulkan.as_mut().unwrap();
+                                    if write_color {
+                                        gpu.set_color_clear(surface_key, self.resolution_scale as usize, color);
+                                    }
+                                    if write_depth {
+                                        gpu.set_depth_clear(z_key, self.resolution_scale as usize, clear_z);
+                                    }
+                                } else {
+                                    self.queued_target = Some((surface_key, z_key));
+                                    let state = Draw3DState {
+                                        use_tex: false,
+                                        upscaled_idx: None,
+                                        color_write: write_color,
+                                        z_en: true,
+                                        z_func: 1,
+                                        z_write: write_depth,
+                                        a_test: false,
+                                        a_test_func: 1,
+                                        a_test_ref: 0,
+                                        a_test_mask: 0xff,
+                                        a_blend: false,
+                                        blend_mode: 0,
+                                        blend_sfix: 0,
+                                        blend_dfix: 0,
+                                        tex_func: 0,
+                                        tex_filter: 0,
+                                        clamp_u: false,
+                                        clamp_v: false,
+                                        min_zi: 0,
+                                        max_zi: 65535,
+                                        scissor: [cx0 as u32, cy0 as u32, (cx1 - cx0) as u32, (cy1 - cy0) as u32],
+                                    };
+                                    self.push_queued_quad(
+                                        state,
+                                        [cx0 as f32, cy0 as f32, cx1 as f32, cy1 as f32],
+                                        [0.0; 4],
+                                        clear_z as f32,
+                                        color,
+                                    );
+                                }
+                            }
+                        }
+                        idx += 2;
+                    }
+                    return;
+                }
+                let upscaled_idx = if textured {
+                    self.prepare_texture(mem, self.resolution_scale)
+                } else {
+                    None
+                };
+                let state = Draw3DState {
+                    use_tex: textured,
+                    upscaled_idx,
+                    color_write: true,
+                    z_en: false,
+                    z_func: 1,
+                    z_write: false,
+                    a_test: self.alpha_test_enable,
+                    a_test_func: self.alpha_test_func,
+                    a_test_ref: self.alpha_test_ref,
+                    a_test_mask: self.alpha_test_mask,
+                    a_blend: self.alpha_blend_enable,
+                    blend_mode: self.blend_mode,
+                    blend_sfix: self.blend_sfix,
+                    blend_dfix: self.blend_dfix,
+                    tex_func: self.tex_func,
+                    tex_filter: 0,
+                    clamp_u: self.tex_clamp_u,
+                    clamp_v: self.tex_clamp_v,
+                    min_zi: self.min_z as i32,
+                    max_zi: self.max_z as i32,
+                    scissor: self.scissor_rect(),
+                };
+                if (!textured || upscaled_idx.is_some())
+                    && vulkan_raster::VulkanRaster::supports_state(&state)
+                {
+                    let sx1 = self.scissor_x1.clamp(0, 479);
+                    let sy1 = self.scissor_y1.clamp(0, 271);
+                    let sx2 = (self.scissor_x2 + 1).clamp(0, 480);
+                    let sy2 = (self.scissor_y2 + 1).clamp(0, 272);
+                    self.queued_target = Some((surface_key, z_key));
+                    let mut idx = 0usize;
+                    while idx + 1 < count {
+                        let v0 = vertex_address(mem, idx);
+                        let v1 = vertex_address(mem, idx + 1);
+                        let (x0, y0, _) = read_pos_3d(mem, v0.wrapping_add(pos_off as u32), pos_fmt, true);
+                        let (x1, y1, _) = read_pos_3d(mem, v1.wrapping_add(pos_off as u32), pos_fmt, true);
+                        let (u0, v_0) = if tex_size > 0 {
+                            read_uv(mem, v0.wrapping_add(tex_off as u32), tex_fmt)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let (u1, v_1) = if tex_size > 0 {
+                            read_uv(mem, v1.wrapping_add(tex_off as u32), tex_fmt)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let color = if col_size > 0 {
+                            read_color(mem, v1.wrapping_add(col_off as u32), col_fmt)
+                        } else {
+                            0xFFFF_FFFF
+                        };
+                        let [y0, y1] = if keyboard_atlas {
+                            keyboard_prompts::align_prompt_sprite(x0, [y0, y1], [u0, v_0, u1, v_1], scale == 1)
+                        } else {
+                            [y0, y1]
+                        };
+                        let (min_x, max_x, lu0, lu1) = if x0 <= x1 {
+                            ((x0 as i32).clamp(0, 480), (x1 as i32).clamp(0, 480), u0, u1)
+                        } else {
+                            ((x1 as i32).clamp(0, 480), (x0 as i32).clamp(0, 480), u1, u0)
+                        };
+                        let (min_y, max_y, lv0, lv1) = if y0 <= y1 {
+                            ((y0 as i32).clamp(0, 272), (y1 as i32).clamp(0, 272), v_0, v_1)
+                        } else {
+                            ((y1 as i32).clamp(0, 272), (y0 as i32).clamp(0, 272), v_1, v_0)
+                        };
+                        let cx0 = min_x.max(sx1);
+                        let cx1 = max_x.min(sx2);
+                        let cy0 = min_y.max(sy1);
+                        let cy1 = max_y.min(sy2);
+                        if cx0 < cx1 && cy0 < cy1 {
+                            self.pixels_written += ((cx1 - cx0) * (cy1 - cy0)) as u64;
+                            self.push_queued_quad(
+                                state,
+                                [min_x as f32, min_y as f32, max_x as f32, max_y as f32],
+                                [lu0, lv0, lu1, lv1],
+                                0.0,
+                                color,
+                            );
+                        }
+                        idx += 2;
+                    }
+                    return;
+                }
+            }
+            self.flush_queued_3d();
+            let mut scaled_surface = if self.buffered_rendering {
+                let mut surface = self
+                    .scaled_surfaces
+                    .remove(&surface_key)
+                    .expect("scaled surface was prepared");
+                if let Some(gpu) = self.vulkan.as_mut() {
+                    gpu.readback_color(surface_key, &mut surface.pixels, false);
+                }
+                if self.clear_mode && (self.clear_flags & 4) != 0 && self.vulkan.is_some() {
+                    let len = (480 * self.resolution_scale as usize) * (272 * self.resolution_scale as usize);
+                    let depth = self.scaled_depths.entry(z_key).or_insert_with(|| vec![0xFFFF; len]);
+                    self.vulkan.as_mut().unwrap().readback_depth(z_key, depth, false);
+                }
+                Some(surface)
             } else {
                 None
             };
-            let textured = self.tex_enable && tex_size > 0 && self.tex_addr != 0;
-            let keyboard_atlas = textured && !self.clear_mode && self.uses_keyboard_atlas(mem);
-            let prompt_texture = if self.resolution_scale == 1 && keyboard_atlas {
+            let prompt_texture = if !self.buffered_rendering && keyboard_atlas {
                 self.prepare_texture(mem, 1)
             } else {
                 None
@@ -797,13 +1057,6 @@ impl GeState {
                 } else {
                     0xFFFF_FFFF
                 };
-                if textured && x1 - x0 == 6.0 && y1 - y0 == 13.0
-                    && u1 - u0 == 14.0 && v_1 - v_0 == 17.0
-                {
-                    if let Some(cues) = &mut self.confirmation_cues {
-                        cues.observe(x0, y0, u0, v_0, color);
-                    }
-                }
 
                 if font_trace_enabled()
                     && (x1 - x0).abs() <= 40.0 && (y1 - y0).abs() <= 40.0
@@ -846,7 +1099,7 @@ impl GeState {
                 if self.clear_mode && cx0 < cx1 && cy0 < cy1 {
                     let clear_z = z1.round().clamp(0.0, 65535.0) as u16;
                     if (self.clear_flags & 1) != 0 {
-                        if self.resolution_scale == 1 {
+                        if !self.buffered_rendering {
                             let packed = pack_fb_pixel(self.pixel_format, color);
                             let bytes = packed.to_le_bytes();
                             let bpp = if self.pixel_format >= 3 { 4 } else { 2 };
@@ -871,7 +1124,7 @@ impl GeState {
                         }
                     }
                     if (self.clear_flags & 4) != 0 {
-                        if self.resolution_scale == 1 && self.zbuf_ptr != 0 {
+                        if !self.buffered_rendering && self.zbuf_ptr != 0 {
                             let z_bytes = clear_z.to_le_bytes();
                             for y in cy0..cy1 {
                                 let addr = z_addr(self.zbuf_ptr, self.zbuf_width, cx0 as u32, y as u32);
@@ -882,7 +1135,7 @@ impl GeState {
                                 }
                             }
                         }
-                        if self.resolution_scale > 1 {
+                        if self.buffered_rendering {
                             let scale = self.resolution_scale as usize;
                             let width = 480 * scale;
                             let depth = self.scaled_depth_mut();
@@ -907,7 +1160,7 @@ impl GeState {
                 let opaque_blend = self.alpha_blend_enable && self.blend_mode == 0x32 && color >> 24 == 255;
                 let solid_fill = !textured && (!self.alpha_blend_enable || opaque_blend)
                     && alpha_test_pass(color, self.alpha_test_enable, self.alpha_test_func, self.alpha_test_ref, self.alpha_test_mask);
-                if self.resolution_scale == 1 {
+                if !self.buffered_rendering {
                 if solid_fill && cx0 < cx1 && cy0 < cy1 {
                     let fill_color = if opaque_blend { color | 0xff00_0000 } else { color };
                     let r = fill_color & 255;
@@ -940,7 +1193,7 @@ impl GeState {
                         let px_col = if textured {
                             let tx = (x - min_x) as f32 / w;
                             let tu = (lu0 + (lu1 - lu0) * tx).max(0.0) as u32;
-                            let texel = self.sample_prepared_or_native(mem, prompt_texture, tu, tv);
+                            let texel = self.sample_prepared_or_native(mem, prompt_texture, tu as i32, tv as i32);
                             apply_tex_func(texel, color, self.tex_func)
                         } else {
                             color
@@ -1147,13 +1400,13 @@ impl GeState {
                                                 let texel = if let Some(u_idx) = upscaled_idx {
                                                     sample_upscaled_coords(
                                                         &self.upscaled_textures[u_idx],
-                                                        tu,
-                                                        tv,
+                                                        tu as i32,
+                                                        tv as i32,
                                                         self.tex_clamp_u,
                                                         self.tex_clamp_v,
                                                     )
                                                 } else {
-                                                    self.sample_texel_uv(mem, tu, tv)
+                                                    self.sample_texel_uv(mem, tu as i32, tv as i32)
                                                 };
                                                 let value = apply_tex_func(texel, color, self.tex_func);
                                                 previous_texel = Some((tu, value));
@@ -1245,6 +1498,7 @@ impl GeState {
             let mut verts = std::mem::take(&mut self.scratch_verts);
             verts.clear();
             verts.reserve(count);
+            let needs_lighting = !through && self.lighting_enable;
             for i in 0..count {
                 let va = vertex_address(mem, i);
                 let (mut px, mut py, mut pz) =
@@ -1257,7 +1511,7 @@ impl GeState {
                 if !through {
                     let scale = match pos_fmt { 1 => 1.0 / 128.0, 2 => 1.0 / 32768.0, _ => 1.0 };
                     px *= scale; py *= scale; pz *= scale;
-                    if nrm_size > 0 {
+                    if needs_lighting && nrm_size > 0 {
                         (nx, ny, nz) = read_normal(mem, va.wrapping_add(nrm_off as u32), nrm_fmt);
                     }
                     if self.reverse_normal {
@@ -1276,13 +1530,13 @@ impl GeState {
                             let m = &self.bone_mtx[bone];
                             for axis in 0..3 {
                                 skinned[axis] += weight * (m[axis] * px + m[4 + axis] * py + m[8 + axis] * pz + m[12 + axis]);
-                                if nrm_size > 0 {
+                                if needs_lighting && nrm_size > 0 {
                                     skinned_nrm[axis] += weight * (m[axis] * nx + m[4 + axis] * ny + m[8 + axis] * nz);
                                 }
                             }
                         }
                         [px, py, pz] = skinned;
-                        if nrm_size > 0 {
+                        if needs_lighting && nrm_size > 0 {
                             [nx, ny, nz] = skinned_nrm;
                         }
                     }
@@ -1291,15 +1545,15 @@ impl GeState {
                         self.world_mtx[1] * px + self.world_mtx[5] * py + self.world_mtx[9] * pz + self.world_mtx[13],
                         self.world_mtx[2] * px + self.world_mtx[6] * py + self.world_mtx[10] * pz + self.world_mtx[14],
                     ];
-                    let wnx = self.world_mtx[0] * nx + self.world_mtx[4] * ny + self.world_mtx[8] * nz;
-                    let wny = self.world_mtx[1] * nx + self.world_mtx[5] * ny + self.world_mtx[9] * nz;
-                    let wnz = self.world_mtx[2] * nx + self.world_mtx[6] * ny + self.world_mtx[10] * nz;
-                    let len = (wnx * wnx + wny * wny + wnz * wnz).sqrt();
-                    world_nrm = if len > 1e-6 {
-                        [wnx / len, wny / len, wnz / len]
-                    } else {
-                        [0.0, 0.0, 1.0]
-                    };
+                    if needs_lighting {
+                        let wnx = self.world_mtx[0] * nx + self.world_mtx[4] * ny + self.world_mtx[8] * nz;
+                        let wny = self.world_mtx[1] * nx + self.world_mtx[5] * ny + self.world_mtx[9] * nz;
+                        let wnz = self.world_mtx[2] * nx + self.world_mtx[6] * ny + self.world_mtx[10] * nz;
+                        let len = (wnx * wnx + wny * wny + wnz * wnz).sqrt();
+                        if len > 1e-6 {
+                            world_nrm = [wnx / len, wny / len, wnz / len];
+                        }
+                    }
                 }
                 let (sx, sy, sz, inv_w) = if through {
                     (px, py, pz.clamp(self.min_z as f32, self.max_z as f32), 1.0)
@@ -1321,7 +1575,7 @@ impl GeState {
                 } else {
                     None
                 };
-                let col = if !through && self.lighting_enable {
+                let col = if needs_lighting {
                     self.compute_lit_color(vcol, world_pos, world_nrm)
                 } else {
                     vcol.unwrap_or((self.material_alpha << 24) | (self.material_ambient & 0x00FF_FFFF))
@@ -1335,12 +1589,22 @@ impl GeState {
                 _ => 0,
             };
 
+            let triangles = (0..tri_count).map(|t| {
+                let (i0, i1, i2) = match prim_type {
+                    3 => (t * 3, t * 3 + 1, t * 3 + 2),
+                    4 if t % 2 == 0 => (t, t + 1, t + 2),
+                    4 => (t + 1, t, t + 2),
+                    _ => (0, t + 1, t + 2),
+                };
+                [verts[i0], verts[i1], verts[i2]]
+            }).filter(|vertices| vertices.iter().all(|vertex| vertex.inv_w > 0.0));
             let use_tex = self.tex_enable && tex_size > 0 && self.tex_addr != 0;
-            if self.resolution_scale > 1 {
+            if self.buffered_rendering {
                 let upscaled_idx = if use_tex {
-                    // An edge-aware filter can magnify transparent atlas neighbors into
-                    // visible holes when a small patch is stretched across a UI panel.
-                    let texture_scale = if through && stretches_texture(&verts) {
+                    // Keep world materials at native size, including materials
+                    // the guest uploads anew each frame. Stretched UI patches
+                    // also need native samples to preserve their alpha coverage.
+                    let texture_scale = if !through || stretches_texture(&verts) {
                         1
                     } else {
                         self.resolution_scale
@@ -1359,16 +1623,11 @@ impl GeState {
                         .scaled_depths
                         .remove(&z_key)
                         .unwrap_or_else(|| vec![0xFFFF; depth_len]);
-                    for t in 0..tri_count {
-                        let (i0, i1, i2) = match prim_type {
-                            3 => (t * 3, t * 3 + 1, t * 3 + 2),
-                            4 => if t % 2 == 0 { (t, t + 1, t + 2) } else { (t + 1, t, t + 2) },
-                            _ => (0, t + 1, t + 2),
-                        };
-                        let (v0, v1, v2) = (verts[i0], verts[i1], verts[i2]);
-                        if v0.inv_w <= 0.0 || v1.inv_w <= 0.0 || v2.inv_w <= 0.0 {
-                            continue;
-                        }
+                    if let Some(gpu) = self.vulkan.as_mut() {
+                        gpu.readback_color(key, &mut surface.pixels, false);
+                        gpu.readback_depth(z_key, &mut depth, false);
+                    }
+                    for [v0, v1, v2] in triangles {
                         self.raster_triangle_with_buffers(
                             mem,
                             v0,
@@ -1388,6 +1647,7 @@ impl GeState {
                     let state = Draw3DState {
                         use_tex,
                         upscaled_idx,
+                        color_write: true,
                         z_en: self.ztest_enable,
                         z_func: self.ztest_func,
                         z_write: !self.zwrite_disable,
@@ -1400,10 +1660,12 @@ impl GeState {
                         blend_sfix: self.blend_sfix,
                         blend_dfix: self.blend_dfix,
                         tex_func: self.tex_func,
+                        tex_filter: self.tex_filter,
                         clamp_u: self.tex_clamp_u,
                         clamp_v: self.tex_clamp_v,
                         min_zi: self.min_z as i32,
                         max_zi: self.max_z as i32,
+                        scissor: self.scissor_rect(),
                     };
                     let batch_idx = if self.queued_batches.last() == Some(&state) {
                         self.queued_batches.len() - 1
@@ -1412,20 +1674,15 @@ impl GeState {
                         self.queued_batches.len() - 1
                     };
                     let scale = self.resolution_scale as i32;
-                    for t in 0..tri_count {
-                        let (i0, i1, i2) = match prim_type {
-                            3 => (t * 3, t * 3 + 1, t * 3 + 2),
-                            4 => if t % 2 == 0 { (t, t + 1, t + 2) } else { (t + 1, t, t + 2) },
-                            _ => (0, t + 1, t + 2),
-                        };
-                        let (v0, v1, v2) = (verts[i0], verts[i1], verts[i2]);
-                        if v0.inv_w <= 0.0 || v1.inv_w <= 0.0 || v2.inv_w <= 0.0 {
-                            continue;
-                        }
-                        let min_x = (v0.sx.min(v1.sx).min(v2.sx).floor() as i32).max(self.scissor_x1).clamp(0, 479);
-                        let max_x = (v0.sx.max(v1.sx).max(v2.sx).ceil() as i32).min(self.scissor_x2).clamp(0, 479);
-                        let min_y = (v0.sy.min(v1.sy).min(v2.sy).floor() as i32).max(self.scissor_y1).clamp(0, 271);
-                        let max_y = (v0.sy.max(v1.sy).max(v2.sy).ceil() as i32).min(self.scissor_y2).clamp(0, 271);
+                    let left = self.scissor_x1.max(0);
+                    let right = self.scissor_x2.min(479);
+                    let top = self.scissor_y1.max(0);
+                    let bottom = self.scissor_y2.min(271);
+                    for [v0, v1, v2] in triangles {
+                        let min_x = (v0.sx.min(v1.sx).min(v2.sx).floor() as i32).max(left);
+                        let max_x = (v0.sx.max(v1.sx).max(v2.sx).ceil() as i32).min(right);
+                        let min_y = (v0.sy.min(v1.sy).min(v2.sy).floor() as i32).max(top);
+                        let max_y = (v0.sy.max(v1.sy).max(v2.sy).ceil() as i32).min(bottom);
                         if min_x > max_x || min_y > max_y {
                             continue;
                         }
@@ -1444,27 +1701,19 @@ impl GeState {
                             max_x,
                             sy0: min_y * scale,
                             sy1: (max_y + 1) * scale - 1,
+                            inv_area: 1.0 / area,
                             batch_idx,
                         });
                     }
                 }
             } else {
-                let prompt_texture = if use_tex && self.uses_keyboard_atlas(mem) {
+                let prepared_texture = if use_tex && (self.tex_filter & 0x101 != 0 || self.uses_keyboard_atlas(mem)) {
                     self.prepare_texture(mem, 1)
                 } else {
                     None
                 };
-                for t in 0..tri_count {
-                    let (i0, i1, i2) = match prim_type {
-                        3 => (t * 3, t * 3 + 1, t * 3 + 2),
-                        4 => if t % 2 == 0 { (t, t + 1, t + 2) } else { (t + 1, t, t + 2) },
-                        _ => (0, t + 1, t + 2),
-                    };
-                    let (v0, v1, v2) = (verts[i0], verts[i1], verts[i2]);
-                    if v0.inv_w <= 0.0 || v1.inv_w <= 0.0 || v2.inv_w <= 0.0 {
-                        continue;
-                    }
-                    self.raster_triangle_with_buffers(mem, v0, v1, v2, use_tex, prompt_texture, None);
+                for [v0, v1, v2] in triangles {
+                    self.raster_triangle_with_buffers(mem, v0, v1, v2, use_tex, prepared_texture, None);
                 }
             }
             self.scratch_verts = verts;
@@ -1476,6 +1725,14 @@ impl GeState {
         let key = (self.zbuf_ptr & 0x1fff_ffff, self.zbuf_width);
         let len = (480 * scale) * (272 * scale);
         self.scaled_depths.entry(key).or_insert_with(|| vec![0xFFFF; len])
+    }
+
+    fn scissor_rect(&self) -> [u32; 4] {
+        let x = self.scissor_x1.clamp(0, 479) as u32;
+        let y = self.scissor_y1.clamp(0, 271) as u32;
+        let right = (self.scissor_x2 + 1).clamp(0, 480) as u32;
+        let bottom = (self.scissor_y2 + 1).clamp(0, 272) as u32;
+        [x, y, right.saturating_sub(x), bottom.saturating_sub(y)]
     }
 
     fn project_world_vertex(&self, wx: f32, wy: f32, wz: f32) -> (f32, f32, f32, f32) {
@@ -1575,7 +1832,7 @@ impl GeState {
         v2: Vertex3D,
         use_tex: bool,
     ) {
-        if self.resolution_scale > 1 {
+        if self.buffered_rendering {
             let upscaled_idx = if use_tex {
                 self.prepare_texture(mem, self.resolution_scale)
             } else {
@@ -1664,6 +1921,7 @@ impl GeState {
             let state = Draw3DState {
                 use_tex,
                 upscaled_idx,
+                color_write: true,
                 z_en: self.ztest_enable,
                 z_func: self.ztest_func,
                 z_write: !self.zwrite_disable,
@@ -1676,10 +1934,12 @@ impl GeState {
                 blend_sfix: self.blend_sfix,
                 blend_dfix: self.blend_dfix,
                 tex_func: self.tex_func,
+                tex_filter: self.tex_filter,
                 clamp_u: self.tex_clamp_u,
                 clamp_v: self.tex_clamp_v,
                 min_zi: self.min_z as i32,
                 max_zi: self.max_z as i32,
+                scissor: self.scissor_rect(),
             };
             let tri = QueuedTriangle {
                 v0,
@@ -1689,11 +1949,14 @@ impl GeState {
                 max_x,
                 sy0: min_y * scale,
                 sy1: (max_y + 1) * scale - 1,
+                inv_area,
                 batch_idx: 0,
             };
             let tex_fb = GeTexFallback {
                 mem,
                 tex_addr: self.tex_addr,
+                tex_width: self.tex_width,
+                tex_height: self.tex_height,
                 tex_buf_width: self.tex_buf_width,
                 tex_format: self.tex_format,
                 tex_swizzle: self.tex_swizzle,
@@ -1715,6 +1978,7 @@ impl GeState {
                 depth,
             );
         } else {
+            let linear = use_tex && use_linear_texture_filter(self.tex_filter, [v0, v1, v2], inv_area);
             let dw_dx = [
                 (v2.sy - v1.sy) * inv_area,
                 (v0.sy - v2.sy) * inv_area,
@@ -1770,9 +2034,12 @@ impl GeState {
                                     } else {
                                         (w0 * v0.u + w1 * v1.u + w2 * v2.u, w0 * v0.v + w1 * v1.v + w2 * v2.v)
                                     };
-                                    let texel = self.sample_prepared_or_native(
-                                        mem, upscaled_idx, fu.max(0.0) as u32, fv.max(0.0) as u32,
-                                    );
+                                    let sample = |u, v| self.sample_prepared_or_native(mem, upscaled_idx, u, v);
+                                    let texel = if linear {
+                                        sample_bilinear((fu * 65536.0).floor() as i32, (fv * 65536.0).floor() as i32, sample)
+                                    } else {
+                                        sample(fu.floor() as i32, fv.floor() as i32)
+                                    };
                                     apply_tex_func(texel, vert_col, self.tex_func)
                                 } else {
                                     vert_col
@@ -1834,19 +2101,9 @@ impl GeState {
     }
 
     #[inline(always)]
-    fn sample_texel_uv(&self, mem: &PspMemory, raw_u: u32, raw_v: u32) -> u32 {
-        let max_u = self.tex_width.max(1);
-        let max_v = self.tex_height.max(1);
-        let u = if self.tex_clamp_u {
-            raw_u.min(max_u - 1)
-        } else {
-            raw_u & (max_u - 1)
-        };
-        let v = if self.tex_clamp_v {
-            raw_v.min(max_v - 1)
-        } else {
-            raw_v & (max_v - 1)
-        };
+    fn sample_texel_uv(&self, mem: &PspMemory, raw_u: i32, raw_v: i32) -> u32 {
+        let u = texture_coordinate(raw_u, self.tex_width.max(1), self.tex_clamp_u);
+        let v = texture_coordinate(raw_v, self.tex_height.max(1), self.tex_clamp_v);
         sample_texel(
             mem,
             &self.clut,
@@ -1863,7 +2120,7 @@ impl GeState {
     }
 
     #[inline]
-    fn sample_prepared_or_native(&self, mem: &PspMemory, texture: Option<usize>, u: u32, v: u32) -> u32 {
+    fn sample_prepared_or_native(&self, mem: &PspMemory, texture: Option<usize>, u: i32, v: i32) -> u32 {
         if let Some(index) = texture {
             sample_upscaled_coords(&self.upscaled_textures[index], u, v, self.tex_clamp_u, self.tex_clamp_v)
         } else {
@@ -1924,19 +2181,29 @@ impl GeState {
         let page_end = (start_addr + bytes.len().saturating_sub(1) as u32) & !4095;
         let page_count = ((page_end - page_start) / 4096) as usize + 1;
 
+        let mut refresh_page_versions = false;
         if let Some(pos) = self.upscaled_textures.iter().position(|entry| {
-            entry.key == key
-                && (self.tex_format < 4 || entry.palette == self.clut)
-                && if track_pages && entry.page_start == page_start && entry.page_versions.len() == page_count {
-                    entry.page_versions.iter().enumerate().all(|(i, &v)| {
-                        v == mem.page_generation(page_start + (i as u32) * 4096)
-                    })
-                } else {
-                    entry.texture_bytes == bytes
-                }
+            if entry.key != key || self.tex_format >= 4 && entry.palette != self.clut {
+                return false;
+            }
+            let pages_match = track_pages && entry.page_start == page_start
+                && entry.page_versions.len() == page_count
+                && entry.page_versions.iter().enumerate().all(|(i, &version)| {
+                    version == mem.page_generation(page_start + i as u32 * 4096)
+                });
+            refresh_page_versions = track_pages && !pages_match;
+            pages_match || entry.texture_bytes == bytes
         }) {
             self.upscale_lru_tick += 1;
-            self.upscaled_textures[pos].last_used = self.upscale_lru_tick;
+            let entry = &mut self.upscaled_textures[pos];
+            entry.last_used = self.upscale_lru_tick;
+            if refresh_page_versions {
+                entry.page_start = page_start;
+                entry.page_versions.resize(page_count, 0);
+                for (i, version) in entry.page_versions.iter_mut().enumerate() {
+                    *version = mem.page_generation(page_start + i as u32 * 4096);
+                }
+            }
             if self.in_execute_list {
                 self.list_tex_cache.insert(key, Some(pos));
             }
@@ -2070,6 +2337,7 @@ impl GeState {
         self.upscale_lru_tick += 1;
         let tick = self.upscale_lru_tick;
         self.upscaled_textures.push(UpscaledTexture {
+            id: tick,
             key: key.clone(),
             palette: self.clut,
             texture_bytes: if track_pages { Vec::new() } else { bytes.to_vec() },
@@ -2112,26 +2380,69 @@ impl GeState {
             .remove(&z_key)
             .unwrap_or_else(|| vec![0xFFFF; depth_len]);
 
+        if let Some(gpu) = self.vulkan.as_mut() {
+            if gpu.draw(
+                scale,
+                fb_key,
+                z_key,
+                &self.queued_tris,
+                &self.queued_batches,
+                &self.upscaled_textures,
+                &surface.pixels,
+                &depth,
+            ) {
+                self.scaled_depths.insert(z_key, depth);
+                self.scaled_surfaces.insert(fb_key, surface);
+                self.queued_tris.clear();
+                self.queued_batches.clear();
+                return;
+            }
+            gpu.readback_color(fb_key, &mut surface.pixels, false);
+            gpu.readback_depth(z_key, &mut depth, false);
+        }
         let est_px: u64 = self
             .queued_tris
             .iter()
             .map(|t| (t.sy1 - t.sy0 + 1) as u64 * ((t.max_x - t.min_x + 1) as u64 * scale as u64))
             .sum::<u64>()
             / 2;
-        let workers = if est_px >= 65_536 {
-            std::thread::available_parallelism()
-                .map(|n| n.get().clamp(1, 8))
-                .unwrap_or(4)
-        } else {
-            1
-        };
+        static RASTER_POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+        let pool = (est_px >= 65_536).then(|| RASTER_POOL.get_or_init(|| {
+            let workers = std::thread::available_parallelism().ok()?.get().min(8);
+            if workers <= 1 {
+                return None;
+            }
+            rayon::ThreadPoolBuilder::new().num_threads(workers).build().ok()
+        }).as_ref()).flatten();
 
         let batches = &self.queued_batches;
         let tris = &self.queued_tris;
         let upscaled_textures = &self.upscaled_textures;
         let scale_i32 = scale as i32;
 
-        if workers <= 1 {
+        if let Some(pool) = pool {
+            use rayon::prelude::*;
+            // Smaller bands let idle workers help when effects cover only part of the screen.
+            let band_rows = total_rows.div_ceil(pool.current_num_threads() * 2);
+            let chunk_len = band_rows * width;
+            pool.install(|| {
+                surface.pixels.par_chunks_mut(chunk_len)
+                    .zip(depth.par_chunks_mut(chunk_len))
+                    .enumerate()
+                    .for_each(|(band, (pixels, depth))| {
+                        let band_y0 = (band * band_rows) as i32;
+                        let band_y1 = band_y0 + (pixels.len() / width) as i32 - 1;
+                        for tri in tris {
+                            if tri.sy1 < band_y0 || tri.sy0 > band_y1 {
+                                continue;
+                            }
+                            let state = &batches[tri.batch_idx];
+                            let tex = state.upscaled_idx.map(|i| &upscaled_textures[i]);
+                            raster_tri_scaled_band(state, tri, scale_i32, band_y0, band_y1, tex, None, pixels, depth);
+                        }
+                    });
+            });
+        } else {
             let band_y0 = 0i32;
             let band_y1 = total_rows as i32 - 1;
             for tri in tris {
@@ -2149,61 +2460,6 @@ impl GeState {
                     &mut depth,
                 );
             }
-        } else {
-            let band_rows = (total_rows + workers - 1) / workers;
-            let chunk_len = band_rows * width;
-            std::thread::scope(|s| {
-                let mut px_chunks = surface.pixels.chunks_mut(chunk_len);
-                let mut dp_chunks = depth.chunks_mut(chunk_len);
-                let first_px = px_chunks.next();
-                let first_dp = dp_chunks.next();
-                for (b_idx, (band_px, band_dp)) in (1usize..).zip(px_chunks.zip(dp_chunks)) {
-                    let band_y0 = (b_idx * band_rows) as i32;
-                    let band_y1 = band_y0 + (band_px.len() / width) as i32 - 1;
-                    s.spawn(move || {
-                        for tri in tris {
-                            if tri.sy1 < band_y0 || tri.sy0 > band_y1 {
-                                continue;
-                            }
-                            let state = &batches[tri.batch_idx];
-                            let up_tex = state.upscaled_idx.map(|i| &upscaled_textures[i]);
-                            raster_tri_scaled_band(
-                                state,
-                                tri,
-                                scale_i32,
-                                band_y0,
-                                band_y1,
-                                up_tex,
-                                None,
-                                band_px,
-                                band_dp,
-                            );
-                        }
-                    });
-                }
-                if let (Some(band_px), Some(band_dp)) = (first_px, first_dp) {
-                    let band_y0 = 0i32;
-                    let band_y1 = (band_px.len() / width) as i32 - 1;
-                    for tri in tris {
-                        if tri.sy1 < band_y0 || tri.sy0 > band_y1 {
-                            continue;
-                        }
-                        let state = &batches[tri.batch_idx];
-                        let up_tex = state.upscaled_idx.map(|i| &upscaled_textures[i]);
-                        raster_tri_scaled_band(
-                            state,
-                            tri,
-                            scale_i32,
-                            band_y0,
-                            band_y1,
-                            up_tex,
-                            None,
-                            band_px,
-                            band_dp,
-                        );
-                    }
-                }
-            });
         }
 
         self.scaled_depths.insert(z_key, depth);
@@ -2211,11 +2467,67 @@ impl GeState {
         self.queued_tris.clear();
         self.queued_batches.clear();
     }
+
+    fn push_queued_quad(
+        &mut self,
+        state: Draw3DState,
+        rect: [f32; 4],
+        uv: [f32; 4],
+        sz: f32,
+        col: u32,
+    ) {
+        let [x0, y0, x1, y1] = rect;
+        let [u0, v0, u1, v1] = uv;
+        let area = (x1 - x0) * (y1 - y0);
+        if area.abs() < 1e-4 {
+            return;
+        }
+        let batch_idx = if self.queued_batches.last() == Some(&state) {
+            self.queued_batches.len() - 1
+        } else {
+            self.queued_batches.push(state);
+            self.queued_batches.len() - 1
+        };
+        let scale = self.resolution_scale as i32;
+        let min_x = x0 as i32;
+        let max_x = x1 as i32;
+        let sy0 = (y0 as i32) * scale;
+        let sy1 = (y1 as i32) * scale - 1;
+        let inv_area = 1.0 / area;
+        let tl = Vertex3D { sx: x0, sy: y0, sz, inv_w: 1.0, u: u0, v: v0, col };
+        let tr = Vertex3D { sx: x1, sy: y0, sz, inv_w: 1.0, u: u1, v: v0, col };
+        let bl = Vertex3D { sx: x0, sy: y1, sz, inv_w: 1.0, u: u0, v: v1, col };
+        let br = Vertex3D { sx: x1, sy: y1, sz, inv_w: 1.0, u: u1, v: v1, col };
+        self.queued_tris.push(QueuedTriangle {
+            v0: tl,
+            v1: tr,
+            v2: bl,
+            min_x,
+            max_x,
+            sy0,
+            sy1,
+            inv_area: -inv_area,
+            batch_idx,
+        });
+        self.queued_tris.push(QueuedTriangle {
+            v0: tr,
+            v1: br,
+            v2: bl,
+            min_x,
+            max_x,
+            sy0,
+            sy1,
+            inv_area: -inv_area,
+            batch_idx,
+        });
+    }
 }
 
 struct GeTexFallback<'a> {
     mem: &'a PspMemory,
     tex_addr: u32,
+    tex_width: u32,
+    tex_height: u32,
     tex_buf_width: u32,
     tex_format: u32,
     tex_swizzle: bool,
@@ -2223,6 +2535,64 @@ struct GeTexFallback<'a> {
     clut_shift: u32,
     clut_mask: u32,
     clut_start: u32,
+}
+
+impl GeTexFallback<'_> {
+    #[inline]
+    fn sample(&self, u: i32, v: i32, clamp_u: bool, clamp_v: bool) -> u32 {
+        sample_texel(
+            self.mem,
+            self.clut,
+            self.clut_shift,
+            self.clut_mask,
+            self.clut_start,
+            self.tex_addr,
+            self.tex_buf_width,
+            self.tex_format,
+            self.tex_swizzle,
+            texture_coordinate(u, self.tex_width, clamp_u),
+            texture_coordinate(v, self.tex_height, clamp_v),
+        )
+    }
+}
+
+fn use_linear_texture_filter(filter: u32, [a, b, c]: [Vertex3D; 3], screen_step: f32) -> bool {
+    let min_linear = filter & 1 != 0;
+    let mag_linear = filter & 0x100 != 0;
+    if min_linear == mag_linear {
+        return min_linear;
+    }
+    let du = |b: f32, c: f32, x: f32, y: f32| ((b * x - c * y) * screen_step).abs();
+    let minifying = du(b.u - a.u, c.u - a.u, c.sy - a.sy, b.sy - a.sy) > 1.0
+        || du(b.v - a.v, c.v - a.v, c.sy - a.sy, b.sy - a.sy) > 1.0
+        || du(b.u - a.u, c.u - a.u, c.sx - a.sx, b.sx - a.sx) > 1.0
+        || du(b.v - a.v, c.v - a.v, c.sx - a.sx, b.sx - a.sx) > 1.0;
+    if minifying {
+        min_linear
+    } else {
+        mag_linear
+    }
+}
+
+#[inline]
+fn sample_bilinear(u: i32, v: i32, sample: impl Fn(i32, i32) -> u32) -> u32 {
+    // Linear filtering blends around texel centers, including at wrap seams.
+    let u = u.saturating_sub(0x8000);
+    let v = v.saturating_sub(0x8000);
+    let x = u >> 16;
+    let y = v >> 16;
+    let fx = ((u >> 8) & 255) as u32;
+    let fy = ((v >> 8) & 255) as u32;
+    let top = lerp_texel(sample(x, y), sample(x + 1, y), fx);
+    let bottom = lerp_texel(sample(x, y + 1), sample(x + 1, y + 1), fx);
+    lerp_texel(top, bottom, fy)
+}
+
+#[inline]
+fn lerp_texel(a: u32, b: u32, t: u32) -> u32 {
+    let packed = |a: u32, b: u32| (((a & 0x00ff_00ff) * (256 - t)
+        + (b & 0x00ff_00ff) * t + 0x0080_0080) >> 8) & 0x00ff_00ff;
+    packed(a, b) | packed(a >> 8, b >> 8) << 8
 }
 
 fn raster_tri_scaled_band(
@@ -2242,11 +2612,7 @@ fn raster_tri_scaled_band(
         return;
     }
     let (v0, v1, v2) = (tri.v0, tri.v1, tri.v2);
-    let area = edge(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
-    if area.abs() < 1e-4 {
-        return;
-    }
-    let inv_area = 1.0 / area;
+    let inv_area = tri.inv_area;
     let uniform_col = v0.col == v1.col && v1.col == v2.col;
     let perspective_uv = (v0.inv_w - v1.inv_w).abs() > 1e-6 || (v1.inv_w - v2.inv_w).abs() > 1e-6;
     let u0w = v0.u * v0.inv_w;
@@ -2346,6 +2712,7 @@ fn raster_tri_scaled_band(
         blend_sfix: state.blend_sfix,
         blend_dfix: state.blend_dfix,
         tex_func: state.tex_func,
+        linear_texture: use_linear_texture_filter(state.tex_filter, [v0, v1, v2], step),
         tex_scale,
         upscaled_tex,
         clamp_u: state.clamp_u,
@@ -2412,6 +2779,7 @@ struct ScaledSpanEnv<'a> {
     blend_sfix: u32,
     blend_dfix: u32,
     tex_func: u32,
+    linear_texture: bool,
     tex_scale: f32,
     upscaled_tex: Option<&'a UpscaledTexture>,
     clamp_u: bool,
@@ -2462,6 +2830,7 @@ fn raster_scaled_rows<
     let max_zi = env.max_zi;
     let dw_dx = env.dw_dx;
     let dw_dy = env.dw_dy;
+    let neg_inv_dx = dw_dx.map(|d| if d.abs() > 1e-7 { -1.0 / d } else { 0.0 });
 
     for y in env.sy0..=env.sy1 {
         let mut k0 = 0i32;
@@ -2470,11 +2839,12 @@ fn raster_scaled_rows<
         for i in 0..3 {
             let d = dw_dx[i];
             let w = w_row[i];
+            // Leave a pixel of slack for rounding. Coverage is checked below.
             if d > 1e-7 {
-                let k = (-w / d).floor() as i32 - 1;
+                let k = ((w * neg_inv_dx[i]) as i32).saturating_sub(2);
                 if k > k0 { k0 = k; }
             } else if d < -1e-7 {
-                let k = (-w / d).ceil() as i32 + 1;
+                let k = ((w * neg_inv_dx[i]) as i32).saturating_add(2);
                 if k < k1 { k1 = k; }
             } else if w < -1e-5 {
                 valid = false;
@@ -2597,34 +2967,42 @@ fn raster_scaled_rows<
                                 (a << 24) | (b << 16) | (g << 8) | r
                             };
                             let src = if USE_TEX {
-                                let texel = if POT_TEX {
-                                    let (tu, tv) = if use_fp_uv {
-                                        ((u_fx.max(0) as u32) >> 16, (v_fx.max(0) as u32) >> 16)
+                                let texel = if env.linear_texture {
+                                    let (u, v) = if use_fp_uv {
+                                        (u_fx, v_fx)
                                     } else {
-                                        ((u_step.max(0.0) * tex_scale) as u32, (v_step.max(0.0) * tex_scale) as u32)
+                                        ((u_step * tex_scale * 65536.0).floor() as i32,
+                                         (v_step * tex_scale * 65536.0).floor() as i32)
                                     };
-                                    let u = if clamp_u { tu.min(w_mask) } else { tu & w_mask };
-                                    let v = if clamp_v { tv.min(h_mask) } else { tv & h_mask };
+                                    if POT_TEX {
+                                        sample_bilinear(u, v, |u, v| {
+                                            let x = if clamp_u { (u.max(0) as u32).min(w_mask) } else { u as u32 & w_mask };
+                                            let y = if clamp_v { (v.max(0) as u32).min(h_mask) } else { v as u32 & h_mask };
+                                            tex_pixels[((y << w_shift) | x) as usize]
+                                        })
+                                    } else if let Some(tex) = env.upscaled_tex {
+                                        sample_bilinear(u, v, |x, y| sample_upscaled_coords(tex, x, y, clamp_u, clamp_v))
+                                    } else if let Some(fb) = env.tex_fallback {
+                                        sample_bilinear(u, v, |x, y| fb.sample(x, y, clamp_u, clamp_v))
+                                    } else {
+                                        0xffff_ffff
+                                    }
+                                } else if POT_TEX {
+                                    let (tu, tv) = if use_fp_uv {
+                                        (u_fx >> 16, v_fx >> 16)
+                                    } else {
+                                        ((u_step * tex_scale).floor() as i32, (v_step * tex_scale).floor() as i32)
+                                    };
+                                    let u = if clamp_u { (tu.max(0) as u32).min(w_mask) } else { tu as u32 & w_mask };
+                                    let v = if clamp_v { (tv.max(0) as u32).min(h_mask) } else { tv as u32 & h_mask };
                                     tex_pixels[((v << w_shift) | u) as usize]
                                 } else {
-                                    let tu = (u_step.max(0.0) * tex_scale) as u32;
-                                    let tv = (v_step.max(0.0) * tex_scale) as u32;
+                                    let tu = (u_step * tex_scale).floor() as i32;
+                                    let tv = (v_step * tex_scale).floor() as i32;
                                     if let Some(tex) = env.upscaled_tex {
                                         sample_upscaled_coords(tex, tu, tv, clamp_u, clamp_v)
                                     } else if let Some(fb) = env.tex_fallback {
-                                        sample_texel(
-                                            fb.mem,
-                                            fb.clut,
-                                            fb.clut_shift,
-                                            fb.clut_mask,
-                                            fb.clut_start,
-                                            fb.tex_addr,
-                                            fb.tex_buf_width,
-                                            fb.tex_format,
-                                            fb.tex_swizzle,
-                                            tu,
-                                            tv,
-                                        )
+                                        fb.sample(tu, tv, clamp_u, clamp_v)
                                     } else {
                                         0xFFFF_FFFF
                                     }
@@ -2697,26 +3075,25 @@ fn div255(x: u32) -> u32 {
 #[inline(always)]
 fn sample_upscaled_coords(
     tex: &UpscaledTexture,
-    raw_u: u32,
-    raw_v: u32,
+    raw_u: i32,
+    raw_v: i32,
     clamp_u: bool,
     clamp_v: bool,
 ) -> u32 {
-    let u = if clamp_u {
-        raw_u.min(tex.width - 1)
-    } else if tex.width.is_power_of_two() {
-        raw_u & (tex.width - 1)
-    } else {
-        raw_u % tex.width
-    };
-    let v = if clamp_v {
-        raw_v.min(tex.height - 1)
-    } else if tex.height.is_power_of_two() {
-        raw_v & (tex.height - 1)
-    } else {
-        raw_v % tex.height
-    };
+    let u = texture_coordinate(raw_u, tex.width, clamp_u);
+    let v = texture_coordinate(raw_v, tex.height, clamp_v);
     tex.pixels[(v * tex.width + u) as usize]
+}
+
+#[inline]
+fn texture_coordinate(raw: i32, size: u32, clamp: bool) -> u32 {
+    if clamp {
+        (raw.max(0) as u32).min(size - 1)
+    } else if size.is_power_of_two() {
+        raw as u32 & (size - 1)
+    } else {
+        raw.rem_euclid(size as i32) as u32
+    }
 }
 
 fn scale2x_rgba(src: &[u32], w: usize, h: usize) -> Vec<u32> {
@@ -3188,26 +3565,43 @@ fn read_color(mem: &PspMemory, addr: u32, col_fmt: u32) -> u32 {
             let b = (((v >> 11) & 0x1F) << 3) as u32;
             0xFF00_0000 | (b << 16) | (g << 8) | r
         }
-        5 => {
-            let v = mem.read_u16(addr);
-            let r = ((v & 0x1F) << 3) as u32;
-            let g = (((v >> 5) & 0x1F) << 3) as u32;
-            let b = (((v >> 10) & 0x1F) << 3) as u32;
-            0xFF00_0000 | (b << 16) | (g << 8) | r
-        }
-        6 => {
-            let v = mem.read_u16(addr);
-            let r = ((v & 0xF) << 4) as u32;
-            let g = (((v >> 4) & 0xF) << 4) as u32;
-            let b = (((v >> 8) & 0xF) as u32) << 4;
-            0xFF00_0000 | (b << 16) | (g << 8) | r
-        }
+        5 => decode_5551(mem.read_u16(addr)),
+        6 => decode_4444(mem.read_u16(addr)),
         _ => 0xFFFF_FFFF,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vertex_color_formats_preserve_alpha() {
+        let mut mem = PspMemory::new();
+        mem.write_u16(RAM_BASE, 0x7FFF);
+        mem.write_u16(RAM_BASE + 2, 0xFFFF);
+        assert_eq!(super::read_color(&mem, RAM_BASE, 5) >> 24, 0x00);
+        assert_eq!(super::read_color(&mem, RAM_BASE + 2, 5) >> 24, 0xFF);
+
+        mem.write_u16(RAM_BASE + 4, 0x019F);
+        mem.write_u16(RAM_BASE + 6, 0x62CF);
+        assert_eq!(super::read_color(&mem, RAM_BASE + 4, 6), 0x0010_90F0);
+        assert_eq!(super::read_color(&mem, RAM_BASE + 6, 6), 0x6620_C0F0);
+    }
+
+    #[test]
+    fn long_display_list_reaches_late_draws_and_stops_at_end() {
+        let mut mem = PspMemory::new();
+        let mut ge = GeState::new();
+        let tail = RAM_BASE + 26_000 * 4;
+        for (i, command) in [0x0406_0002, 0x0f00_0000, 0x0c00_0000, 0x0406_0002]
+            .into_iter()
+            .enumerate()
+        {
+            mem.write_u32(tail + i as u32 * 4, command);
+        }
+        ge.execute_list(&mut mem, RAM_BASE, 0);
+        assert_eq!(ge.prim_count, 1);
+    }
+
     #[test]
     fn relative_display_list_calls_restore_the_callers_origin() {
         let mut mem = PspMemory::new();
@@ -3492,7 +3886,7 @@ mod tests {
             assert_eq!(up.height, 3 * expected_scale);
             // Center texel (1,1) is `b`, surrounded by `a`, so its corner subpixel smooths to `a`.
             assert_eq!(
-                sample_upscaled_coords(up, expected_scale, expected_scale, true, true),
+                sample_upscaled_coords(up, expected_scale as i32, expected_scale as i32, true, true),
                 a
             );
         }
@@ -3504,6 +3898,24 @@ mod tests {
         let idx = ge.prepare_texture(&mem, 4).expect("re-upscaled texture");
         assert_eq!(ge.upscaled_textures.len(), prev_len + 1);
         assert_eq!(sample_upscaled_coords(&ge.upscaled_textures[idx], 4, 4, true, true), b);
+    }
+
+    #[test]
+    fn repeated_textures_wrap_negative_coordinates() {
+        assert_eq!(texture_coordinate(-1, 16, false), 15);
+        assert_eq!(texture_coordinate(-17, 16, false), 15);
+        assert_eq!(texture_coordinate(-1, 24, false), 23);
+        assert_eq!(texture_coordinate(-17, 16, true), 0);
+        assert_eq!(texture_coordinate(17, 16, true), 15);
+    }
+
+    #[test]
+    fn linear_texture_filter_blends_at_a_repeated_seam() {
+        let texels = [0x2000_20ff, 0xa0ff_0000];
+        let sample = |x, _| texels[texture_coordinate(x, 2, false) as usize];
+        assert_eq!(sample_bilinear(0x8000, 0x8000, sample), texels[0]);
+        assert_eq!(sample_bilinear(-0x8000, 0x8000, sample), texels[1]);
+        assert_eq!(sample_bilinear(0, 0x8000, sample), 0x6080_1080);
     }
 
     #[test]
@@ -3541,17 +3953,21 @@ mod tests {
         ge.raster_triangle(&mut mem, far_v(0.0, 0.0), far_v(6.0, 0.0), far_v(0.0, 6.0), false);
         assert_eq!(read_fb_pixel(&mem, ge.fb_ptr, ge.fb_width, 3, 1, 1), 0xff00_ff00);
 
-        // Verify scaled depth path at 2x as well.
-        ge.set_resolution_scale(2);
-        ge.sync_scaled_surface(&mem, ge.fb_ptr, ge.fb_width, ge.pixel_format);
-        ge.clear_mode = true;
-        ge.vaddr = RAM_BASE;
-        ge.draw_prim(&mut mem, 6, 2);
-        ge.clear_mode = false;
-        ge.raster_triangle(&mut mem, near_v(0.0, 0.0), near_v(6.0, 0.0), near_v(0.0, 6.0), false);
-        ge.raster_triangle(&mut mem, far_v(0.0, 0.0), far_v(6.0, 0.0), far_v(0.0, 6.0), false);
-        let scaled = ge.scaled_framebuffer(&mem, ge.fb_ptr, ge.fb_width, 3).unwrap();
-        assert_eq!(scaled[2 * 960 + 2], 0xff00_ff00);
+        // Native-size rendering can also use the parallel framebuffer.
+        for scale in [1, 2] {
+            mem.set_scaled_tracking(true);
+            ge.set_render_resolution(scale, true);
+            ge.sync_scaled_surface(&mem, ge.fb_ptr, ge.fb_width, ge.pixel_format);
+            ge.clear_mode = true;
+            ge.vaddr = RAM_BASE;
+            ge.draw_prim(&mut mem, 6, 2);
+            ge.clear_mode = false;
+            ge.raster_triangle(&mut mem, near_v(0.0, 0.0), near_v(6.0, 0.0), near_v(0.0, 6.0), false);
+            ge.raster_triangle(&mut mem, far_v(0.0, 0.0), far_v(6.0, 0.0), far_v(0.0, 6.0), false);
+            let scaled = ge.scaled_framebuffer(&mem, ge.fb_ptr, ge.fb_width, 3).unwrap();
+            let offset = (scale * (480 * scale + 1)) as usize;
+            assert_eq!(scaled[offset], 0xff00_ff00);
+        }
     }
 
     #[test]
@@ -3586,5 +4002,35 @@ mod tests {
         let back = ge.compute_lit_color(None, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
         assert!((front & 0xFF) > (back & 0xFF));
         assert!(((front >> 16) & 0xFF) < (front & 0xFF));
+    }
+
+    #[test]
+    fn confirmation_cues_are_observed_when_skip_render_is_enabled() {
+        let mut mem = PspMemory::new();
+        let mut ge = GeState::new();
+        ge.confirmation_cues = Some(Default::default());
+        ge.skip_render = true;
+        ge.tex_enable = true;
+        ge.tex_addr = VRAM_BASE;
+        // through | i16 tex (2) | 8888 col (7) | i16 pos (2)
+        ge.vtype = (1 << 23) | 2 | (7 << 2) | (2 << 7);
+        ge.vaddr = RAM_BASE;
+        // Stride with tex(4) + col(4) + pos(6, align 2) = 14 -> align 4 = 16 bytes per vertex.
+        for (i, (u, v, x, y)) in [(32i16, 144i16, 128i16, 111i16), (46, 161, 134, 124)]
+            .into_iter()
+            .enumerate()
+        {
+            let a = RAM_BASE + (i * 16) as u32;
+            mem.write_u16(a, u as u16);
+            mem.write_u16(a + 2, v as u16);
+            mem.write_u32(a + 4, 0xffff_ffff);
+            mem.write_u16(a + 8, x as u16);
+            mem.write_u16(a + 10, y as u16);
+            mem.write_u16(a + 12, 0);
+        }
+        ge.draw_prim(&mut mem, 6, 2);
+        assert_eq!(ge.pixels_written, 0);
+        let cues = ge.confirmation_cues.take().unwrap();
+        assert_eq!(cues.observed_count(), 1);
     }
 }

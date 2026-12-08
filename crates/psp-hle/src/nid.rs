@@ -76,11 +76,14 @@ pub const NID_SCE_KERNEL_CREATE_CALLBACK: u32 = 0xE81C_AF8F;
 pub const NID_SCE_KERNEL_SLEEP_THREAD_CB: u32 = 0x8282_6F70;
 pub const NID_SCE_KERNEL_REGISTER_EXIT_CB: u32 = 0x4AC5_7943;
 pub const NID_SCE_KERNEL_DCACHE_WRITEBACK_ALL: u32 = 0x79D1_C3FA;
+pub const NID_SCE_KERNEL_DCACHE_WRITEBACK_INVALIDATE_ALL: u32 = 0xB435_DEC5;
+pub const NID_SCE_DMAC_MEMCPY: u32 = 0x617F_3FE6;
 pub const NID_SCE_UTILITY_GET_SYS_PARAM_INT: u32 = 0xA5DA_2406;
 pub const NID_SCE_POWER_REGISTER_CB: u32 = 0x04B7_766E;
 pub const NID_SCE_OPENPSID_GET: u32 = 0xC69B_EBCE;
-pub const NID_SCE_INTR_REGISTER_SUB: u32 = 0xFB8E_22EC;
-pub const NID_SCE_INTR_ENABLE_SUB: u32 = 0xCA04_A2B9;
+pub const NID_SCE_INTR_ENABLE_SUB: u32 = 0xFB8E_22EC;
+pub const NID_SCE_INTR_REGISTER_SUB: u32 = 0xCA04_A2B9;
+pub const NID_SCE_INTR_RELEASE_SUB: u32 = 0xD61E_6961;
 pub const NID_SCE_IO_READ_ASYNC: u32 = 0xA0B5_A7C2;
 pub const NID_SCE_IO_WAIT_ASYNC: u32 = 0xE23E_EC33;
 pub const NID_SCE_IO_POLL_ASYNC: u32 = 0x3251_EA56;
@@ -138,6 +141,38 @@ pub const NID_SCE_MPEG_GET_ATRAC_AU: u32 = 0xE1CE_83A7;
 pub const NID_SCE_MPEG_GET_AVC_AU: u32 = 0xFE24_6728;
 pub const NID_SCE_MPEG_DELETE: u32 = 0x606A_4649;
 pub const NID_SCE_MPEG_ATRAC_DECODE: u32 = 0x800C_44DF;
+pub const NID_SCE_MPEG_INIT: u32 = 0x682A_619B;
+pub const NID_SCE_MPEG_FINISH: u32 = 0x8746_24D6;
+pub const NID_SCE_MPEG_QUERY_MEM_SIZE: u32 = 0xC132_E22F;
+pub const NID_SCE_MPEG_CREATE: u32 = 0xD8C5_F121;
+pub const NID_SCE_MPEG_RINGBUFFER_QUERY_MEM_SIZE: u32 = 0xD7A2_9F46;
+pub const NID_SCE_MPEG_RINGBUFFER_CONSTRUCT: u32 = 0x3729_5ED8;
+pub const NID_SCE_MPEG_RINGBUFFER_DESTRUCT: u32 = 0x1340_7F13;
+pub const NID_SCE_MPEG_RINGBUFFER_AVAILABLE_SIZE: u32 = 0xB5F6_DC87;
+pub const NID_SCE_MPEG_RINGBUFFER_PUT: u32 = 0xB240_A59E;
+pub const NID_SCE_MPEG_QUERY_STREAM_OFFSET: u32 = 0x21FF_80E4;
+pub const NID_SCE_MPEG_QUERY_STREAM_SIZE: u32 = 0x611E_9E11;
+pub const NID_SCE_MPEG_REGIST_STREAM: u32 = 0x4256_0F23;
+pub const NID_SCE_MPEG_UNREGIST_STREAM: u32 = 0x591A_4AA2;
+pub const NID_SCE_MPEG_FLUSH_ALL_STREAM: u32 = 0x707B_7629;
+pub const NID_SCE_MPEG_MALLOC_AVC_ES_BUF: u32 = 0xA780_CF7E;
+pub const NID_SCE_MPEG_FREE_AVC_ES_BUF: u32 = 0xCEB8_70B1;
+pub const NID_SCE_MPEG_INIT_AU: u32 = 0x167A_FD9E;
+pub const NID_SCE_MPEG_QUERY_ATRAC_ES_SIZE: u32 = 0xF8DC_B679;
+pub const NID_SCE_MPEG_AVC_QUERY_YCBCR_SIZE: u32 = 0x211A_057C;
+pub const NID_SCE_MPEG_AVC_INIT_YCBCR: u32 = 0x6717_9B1B;
+pub const NID_SCE_MPEG_AVC_DECODE_YCBCR: u32 = 0xF0EB_1125;
+pub const NID_SCE_MPEG_AVC_DECODE_STOP_YCBCR: u32 = 0xF293_0C9C;
+pub const NID_SCE_MPEG_AVC_DECODE_DETAIL: u32 = 0x0F6C_18D7;
+pub const NID_SCE_MPEG_AVC_CONVERT_TO_YUV420: u32 = 0xF5E7_EA31;
+pub const NID_SCE_JPEG_CSC: u32 = 0x67F0_ED84;
+pub const NID_SCE_KERNEL_GET_THREAD_CURRENT_PRIORITY: u32 = 0x94AA_61EE;
+pub const NID_SCE_KERNEL_TERMINATE_DELETE_THREAD: u32 = 0x383F_7BCC;
+pub const NID_SCE_KERNEL_DELETE_EF: u32 = 0xEF9E_4C70;
+pub const NID_SCE_KERNEL_POWER_TICK: u32 = 0x090C_CB3F;
+pub const NID_SCE_POWER_TICK: u32 = 0xA858_80D0;
+pub const NID_SCE_UTILITY_UNLOAD_AV_MODULE: u32 = 0xE49B_FE92;
+pub const NID_SCE_AUDIO_GET_CH_REST_LEN: u32 = 0xB011_922F;
 
 pub fn nid_name(nid: u32) -> &'static str {
     match nid {
@@ -212,11 +247,14 @@ pub fn nid_name(nid: u32) -> &'static str {
         NID_SCE_KERNEL_SLEEP_THREAD_CB => "sceKernelSleepThreadCB",
         NID_SCE_KERNEL_REGISTER_EXIT_CB => "sceKernelRegisterExitCallback",
         NID_SCE_KERNEL_DCACHE_WRITEBACK_ALL => "sceKernelDcacheWritebackAll",
+        NID_SCE_KERNEL_DCACHE_WRITEBACK_INVALIDATE_ALL => "sceKernelDcacheWritebackInvalidateAll",
+        NID_SCE_DMAC_MEMCPY => "sceDmacMemcpy",
         NID_SCE_UTILITY_GET_SYS_PARAM_INT => "sceUtilityGetSystemParamInt",
         NID_SCE_POWER_REGISTER_CB => "scePowerRegisterCallback",
         NID_SCE_OPENPSID_GET => "sceOpenPSIDGetOpenPSID",
         NID_SCE_INTR_REGISTER_SUB => "sceKernelRegisterSubIntrHandler",
         NID_SCE_INTR_ENABLE_SUB => "sceKernelEnableSubIntr",
+        NID_SCE_INTR_RELEASE_SUB => "sceKernelReleaseSubIntrHandler",
         NID_SCE_IO_READ_ASYNC => "sceIoReadAsync",
         NID_SCE_IO_WAIT_ASYNC => "sceIoWaitAsync",
         NID_SCE_IO_POLL_ASYNC => "sceIoPollAsync",
@@ -274,6 +312,38 @@ pub fn nid_name(nid: u32) -> &'static str {
         NID_SCE_MPEG_GET_AVC_AU => "sceMpegGetAvcAu",
         NID_SCE_MPEG_DELETE => "sceMpegDelete",
         NID_SCE_MPEG_ATRAC_DECODE => "sceMpegAtracDecode",
+        NID_SCE_MPEG_INIT => "sceMpegInit",
+        NID_SCE_MPEG_FINISH => "sceMpegFinish",
+        NID_SCE_MPEG_QUERY_MEM_SIZE => "sceMpegQueryMemSize",
+        NID_SCE_MPEG_CREATE => "sceMpegCreate",
+        NID_SCE_MPEG_RINGBUFFER_QUERY_MEM_SIZE => "sceMpegRingbufferQueryMemSize",
+        NID_SCE_MPEG_RINGBUFFER_CONSTRUCT => "sceMpegRingbufferConstruct",
+        NID_SCE_MPEG_RINGBUFFER_DESTRUCT => "sceMpegRingbufferDestruct",
+        NID_SCE_MPEG_RINGBUFFER_AVAILABLE_SIZE => "sceMpegRingbufferAvailableSize",
+        NID_SCE_MPEG_RINGBUFFER_PUT => "sceMpegRingbufferPut",
+        NID_SCE_MPEG_QUERY_STREAM_OFFSET => "sceMpegQueryStreamOffset",
+        NID_SCE_MPEG_QUERY_STREAM_SIZE => "sceMpegQueryStreamSize",
+        NID_SCE_MPEG_REGIST_STREAM => "sceMpegRegistStream",
+        NID_SCE_MPEG_UNREGIST_STREAM => "sceMpegUnRegistStream",
+        NID_SCE_MPEG_FLUSH_ALL_STREAM => "sceMpegFlushAllStream",
+        NID_SCE_MPEG_MALLOC_AVC_ES_BUF => "sceMpegMallocAvcEsBuf",
+        NID_SCE_MPEG_FREE_AVC_ES_BUF => "sceMpegFreeAvcEsBuf",
+        NID_SCE_MPEG_INIT_AU => "sceMpegInitAu",
+        NID_SCE_MPEG_QUERY_ATRAC_ES_SIZE => "sceMpegQueryAtracEsSize",
+        NID_SCE_MPEG_AVC_QUERY_YCBCR_SIZE => "sceMpegAvcQueryYCbCrSize",
+        NID_SCE_MPEG_AVC_INIT_YCBCR => "sceMpegAvcInitYCbCr",
+        NID_SCE_MPEG_AVC_DECODE_YCBCR => "sceMpegAvcDecodeYCbCr",
+        NID_SCE_MPEG_AVC_DECODE_STOP_YCBCR => "sceMpegAvcDecodeStopYCbCr",
+        NID_SCE_MPEG_AVC_DECODE_DETAIL => "sceMpegAvcDecodeDetail",
+        NID_SCE_MPEG_AVC_CONVERT_TO_YUV420 => "sceMpegAvcConvertToYuv420",
+        NID_SCE_JPEG_CSC => "sceJpegCsc",
+        NID_SCE_KERNEL_GET_THREAD_CURRENT_PRIORITY => "sceKernelGetThreadCurrentPriority",
+        NID_SCE_KERNEL_TERMINATE_DELETE_THREAD => "sceKernelTerminateDeleteThread",
+        NID_SCE_KERNEL_DELETE_EF => "sceKernelDeleteEventFlag",
+        NID_SCE_KERNEL_POWER_TICK => "sceKernelPowerTick",
+        NID_SCE_POWER_TICK => "scePowerTick",
+        NID_SCE_UTILITY_UNLOAD_AV_MODULE => "sceUtilityUnloadAvModule",
+        NID_SCE_AUDIO_GET_CH_REST_LEN => "sceAudioGetChannelRestLength",
         _ => "unknown_nid",
     }
 }
@@ -364,6 +434,9 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
                 waiting_mutex: None,
                 waiting_frame: false,
                 waiting_vblank: false,
+                wait_vblanks: 0,
+                sleeping: false,
+                wakeup_count: 0,
             });
             cpu.hle_logs.push(format!(
                 "[HLE] sceKernelCreateThread(entry=0x{entry:08X}) -> thid={thid}"
@@ -444,12 +517,25 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             cpu.gpr[2] = HEAP_END.saturating_sub(cpu.heap_next);
         }
         NID_SCE_DISPLAY_WAIT_VBLANK_START | NID_SCE_DISPLAY_WAIT_VBLANK_START_CB => {
-            if matches!(cpu.current_thread_idx, Some(0) | Some(1)) {
+            // Do not let a polling display thread terminate thread 0's VBlank early
+            // after an instruction-quantum preemption while thread 0 is still mid-frame.
+            let t0_busy = cpu.current_thread_idx == Some(1)
+                && cpu.threads.first().is_some_and(|t0| {
+                    t0.started
+                        && !t0.sleeping
+                        && !t0.waiting_frame
+                        && t0.wait_vblanks == 0
+                        && t0.waiting_sema.is_none()
+                        && t0.waiting_ef.is_none()
+                        && t0.waiting_mutex.is_none()
+                });
+            if matches!(cpu.current_thread_idx, Some(0) | Some(1)) && !t0_busy {
                 cpu.vblank_wait = true;
             }
             if let Some(cur) = cpu.current_thread_idx {
                 if cur < cpu.threads.len() {
                     cpu.threads[cur].waiting_frame = true;
+                    cpu.threads[cur].waiting_vblank = true;
                 }
             }
             cpu.gpr[2] = 0;
@@ -517,14 +603,55 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             cpu.gpr[2] = id;
         }
         NID_SCE_KERNEL_SLEEP_THREAD_CB => {
+            if let Some(cur) = cpu.current_thread_idx {
+                if cur < cpu.threads.len() {
+                    if cpu.threads[cur].wakeup_count > 0 {
+                        cpu.threads[cur].wakeup_count -= 1;
+                    } else {
+                        cpu.threads[cur].sleeping = true;
+                    }
+                }
+            }
             cpu.gpr[2] = 0;
             cpu.yield_thread_from_stub();
         }
         NID_SCE_KERNEL_REGISTER_EXIT_CB
         | NID_SCE_KERNEL_DCACHE_WRITEBACK_ALL
-        | NID_SCE_POWER_REGISTER_CB
-        | NID_SCE_INTR_REGISTER_SUB
-        | NID_SCE_INTR_ENABLE_SUB => {
+        | NID_SCE_KERNEL_DCACHE_WRITEBACK_INVALIDATE_ALL
+        | NID_SCE_POWER_REGISTER_CB => {
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_INTR_REGISTER_SUB => {
+            let intno = cpu.gpr[4];
+            let subno = cpu.gpr[5];
+            let handler = cpu.gpr[6];
+            let arg = cpu.gpr[7];
+            let enabled = cpu.sub_intrs.get(&(intno, subno)).is_some_and(|h| h.enabled);
+            cpu.sub_intrs.insert(
+                (intno, subno),
+                crate::cpu::SubIntrHandler {
+                    handler,
+                    arg,
+                    enabled,
+                },
+            );
+            cpu.hle_logs.push(format!(
+                "[HLE] sceKernelRegisterSubIntrHandler(int={intno}, sub={subno}, fn=0x{handler:08X})"
+            ));
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_INTR_ENABLE_SUB => {
+            let intno = cpu.gpr[4];
+            let subno = cpu.gpr[5];
+            if let Some(h) = cpu.sub_intrs.get_mut(&(intno, subno)) {
+                h.enabled = true;
+            }
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_INTR_RELEASE_SUB => {
+            let intno = cpu.gpr[4];
+            let subno = cpu.gpr[5];
+            cpu.sub_intrs.remove(&(intno, subno));
             cpu.gpr[2] = 0;
         }
         NID_SCE_UTILITY_GET_SYS_PARAM_INT => {
@@ -583,6 +710,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
                 let has_other = cpu.threads.iter().enumerate().any(|(i, t)| {
                     Some(i) != cpu.current_thread_idx
                         && t.started
+                        && !t.sleeping
                         && t.waiting_sema.is_none()
                         && t.waiting_ef.is_none()
                         && t.waiting_mutex.is_none()
@@ -647,6 +775,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
                 let has_other = cpu.threads.iter().enumerate().any(|(i, t)| {
                     Some(i) != cpu.current_thread_idx
                         && t.started
+                        && !t.sleeping
                         && t.waiting_sema.is_none()
                         && t.waiting_ef.is_none()
                         && t.waiting_mutex.is_none()
@@ -807,6 +936,18 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
                 }
             }
         }
+        NID_SCE_DMAC_MEMCPY => {
+            let dst = cpu.gpr[4];
+            let src = cpu.gpr[5];
+            let len = cpu.gpr[6] as usize;
+            cpu.gpr[2] = if len == 0 {
+                0x8000_0104 // SCE_KERNEL_ERROR_INVALID_SIZE
+            } else if mem.copy_guest_bytes(dst, src, len) {
+                0
+            } else {
+                0x8000_0103 // SCE_KERNEL_ERROR_INVALID_POINTER
+            };
+        }
         NID_SCE_IO_READ => {
             let fd = cpu.gpr[4];
             let dst = cpu.gpr[5];
@@ -885,7 +1026,11 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
         NID_SCE_AUDIO_OUTPUT_PANNED_BLOCKING => {
             if let Some(cur) = cpu.current_thread_idx {
                 if cur < cpu.threads.len() {
-                    cpu.threads[cur].waiting_frame = true;
+                    if cpu.is_playing_movie() && !cpu.mpeg.skip_requested() {
+                        cpu.threads[cur].wait_vblanks = cpu.mpeg.next_audio_wait_vblanks();
+                    } else {
+                        cpu.threads[cur].waiting_frame = true;
+                    }
                 }
             }
             cpu.gpr[2] = 0;
@@ -893,24 +1038,265 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
         }
         NID_SCE_AUDIO_CH_RELEASE
         | NID_SCE_AUDIO_SET_CH_DATA_LEN
+        | NID_SCE_AUDIO_GET_CH_REST_LEN
         | NID_SCE_ATRAC_DECODE_DATA
         | NID_SCE_ATRAC_GET_REMAIN_FRAME
         | NID_SCE_ATRAC_RELEASE_ID
-        | NID_SCE_MPEG_ATRAC_DECODE => {
+        | NID_SCE_MPEG_ATRAC_DECODE
+        | NID_SCE_KERNEL_POWER_TICK
+        | NID_SCE_POWER_TICK
+        | NID_SCE_UTILITY_UNLOAD_AV_MODULE => {
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_KERNEL_GET_THREAD_CURRENT_PRIORITY => {
+            cpu.gpr[2] = 32;
+        }
+        NID_SCE_KERNEL_DELETE_EF => {
+            cpu.event_flags.remove(&cpu.gpr[4]);
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_KERNEL_TERMINATE_DELETE_THREAD => {
+            let thid = cpu.gpr[4];
+            if thid == 0 {
+                if let Some(cur) = cpu.current_thread_idx {
+                    cpu.threads[cur].started = false;
+                }
+                cpu.gpr[2] = 0;
+                cpu.yield_thread_from_stub();
+            } else {
+                for t in &mut cpu.threads {
+                    if t.id == thid {
+                        t.started = false;
+                        t.waiting_sema = None;
+                        t.waiting_ef = None;
+                        t.waiting_mutex = None;
+                    }
+                }
+                cpu.gpr[2] = 0;
+            }
+        }
+        NID_SCE_MPEG_INIT => {
+            cpu.mpeg.initialized = true;
+            cpu.mpeg.reset_stream();
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_FINISH => {
+            cpu.mpeg.initialized = false;
+            cpu.mpeg.active = false;
+            cpu.mpeg.reset_stream();
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_QUERY_MEM_SIZE => {
+            cpu.gpr[2] = 0x10000;
+        }
+        NID_SCE_MPEG_RINGBUFFER_QUERY_MEM_SIZE => {
+            let packets = cpu.gpr[4];
+            cpu.gpr[2] = packets.saturating_mul(2048);
+        }
+        NID_SCE_MPEG_RINGBUFFER_CONSTRUCT => {
+            let rb = cpu.gpr[4];
+            let packets = cpu.gpr[5];
+            let data = cpu.gpr[6];
+            let cb = cpu.gpr[8];
+            let cb_param = cpu.gpr[9];
+            cpu.mpeg.ringbuffer_construct(rb, packets, data, cb, cb_param);
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_RINGBUFFER_DESTRUCT => {
+            cpu.mpeg.ringbuffer_packets = 0;
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_RINGBUFFER_AVAILABLE_SIZE => {
+            cpu.gpr[2] = cpu.mpeg.available_packets();
+        }
+        NID_SCE_MPEG_RINGBUFFER_PUT => {
+            let num_packets = cpu.gpr[5];
+            let available = cpu.gpr[6];
+            let want = num_packets
+                .min(available)
+                .min(cpu.mpeg.ringbuffer_packets);
+            let cb = cpu.mpeg.ringbuffer_cb;
+            let data_ptr = cpu.mpeg.ringbuffer_data;
+            let cb_param = cpu.mpeg.ringbuffer_cb_param;
+            let put = if want > 0 && cb != 0 && data_ptr != 0 {
+                let actual = crate::interp::call_guest_fn3_ret(
+                    cpu, mem, cb, data_ptr, want, cb_param,
+                );
+                let byte_len = (actual as usize).saturating_mul(2048);
+                if byte_len > 0 {
+                    if let Some(bytes) = mem.read_slice(data_ptr, byte_len).map(|s| s.to_vec()) {
+                        cpu.mpeg.push_ringbuffer_bytes(&bytes);
+                    }
+                }
+                actual
+            } else {
+                0
+            };
+            cpu.gpr[2] = put;
+        }
+        NID_SCE_MPEG_CREATE => {
+            cpu.mpeg.mpeg_addr = cpu.gpr[4];
+            cpu.mpeg.active = true;
+            cpu.mpeg.reset_stream();
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_QUERY_STREAM_OFFSET => {
+            let buf = cpu.gpr[5];
+            let out_ptr = cpu.gpr[6];
+            if buf != 0 && out_ptr != 0 && mem.is_valid_range(buf, 16) {
+                let offset = u32::from_be_bytes([
+                    mem.read_u8(buf + 8),
+                    mem.read_u8(buf + 9),
+                    mem.read_u8(buf + 10),
+                    mem.read_u8(buf + 11),
+                ]);
+                mem.write_u32(out_ptr, offset);
+            }
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_QUERY_STREAM_SIZE => {
+            let buf = cpu.gpr[4];
+            let out_ptr = cpu.gpr[5];
+            if buf != 0 && out_ptr != 0 && mem.is_valid_range(buf, 16) {
+                let size = u32::from_be_bytes([
+                    mem.read_u8(buf + 12),
+                    mem.read_u8(buf + 13),
+                    mem.read_u8(buf + 14),
+                    mem.read_u8(buf + 15),
+                ]);
+                mem.write_u32(out_ptr, size);
+                cpu.mpeg.set_stream_size(size);
+            }
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_REGIST_STREAM => {
+            let id = cpu.mpeg.next_stream_id;
+            cpu.mpeg.next_stream_id += 1;
+            cpu.gpr[2] = id;
+        }
+        NID_SCE_MPEG_UNREGIST_STREAM | NID_SCE_MPEG_FREE_AVC_ES_BUF => {
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_FLUSH_ALL_STREAM => {
+            cpu.mpeg.reset_stream();
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_MALLOC_AVC_ES_BUF => {
+            let buf = cpu.mpeg.next_es_buf;
+            cpu.mpeg.next_es_buf = cpu.mpeg.next_es_buf.wrapping_add(0x1000);
+            cpu.gpr[2] = buf;
+        }
+        NID_SCE_MPEG_INIT_AU => {
+            let es_buf = cpu.gpr[5];
+            let au_ptr = cpu.gpr[6];
+            if au_ptr != 0 {
+                mem.write_u32(au_ptr, 0xFFFF_FFFF);
+                mem.write_u32(au_ptr + 4, 0xFFFF_FFFF);
+                mem.write_u32(au_ptr + 8, 0xFFFF_FFFF);
+                mem.write_u32(au_ptr + 12, 0xFFFF_FFFF);
+                mem.write_u32(au_ptr + 16, es_buf);
+                mem.write_u32(au_ptr + 20, 0);
+            }
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_QUERY_ATRAC_ES_SIZE => {
+            let es_ptr = cpu.gpr[5];
+            let out_ptr = cpu.gpr[6];
+            if es_ptr != 0 {
+                mem.write_u32(es_ptr, 2112);
+            }
+            if out_ptr != 0 {
+                mem.write_u32(out_ptr, 8192);
+            }
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_AVC_QUERY_YCBCR_SIZE => {
+            let width = cpu.gpr[6];
+            let height = cpu.gpr[7];
+            let size_ptr = cpu.gpr[8];
+            if size_ptr != 0 {
+                let w = if width == 0 { 480 } else { width };
+                let h = if height == 0 { 272 } else { height };
+                mem.write_u32(size_ptr, (w * h * 3) / 2 + 128);
+            }
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_AVC_INIT_YCBCR => {
+            let width = cpu.gpr[6];
+            let height = cpu.gpr[7];
+            if width > 0 && height > 0 {
+                cpu.mpeg.width = width;
+                cpu.mpeg.height = height;
+            }
             cpu.gpr[2] = 0;
         }
         NID_SCE_MPEG_GET_ATRAC_AU => {
-            cpu.gpr[2] = 0x8061_8001; // SCE_MPEG_ERROR_NO_DATA
+            let au_ptr = cpu.gpr[6];
+            if cpu.mpeg.pop_atrac_au(mem, au_ptr) {
+                cpu.gpr[2] = 0;
+            } else {
+                cpu.gpr[2] = crate::mpeg::SCE_MPEG_ERROR_NO_DATA;
+            }
         }
         NID_SCE_MPEG_GET_AVC_AU => {
-            cpu.character_save_flow.finish_intro_movie(
-                mem, cpu.gpr[31], cpu.gpr[4], &mut cpu.event_flags,
-            );
-            // Portable 3rd HD waits indefinitely for opening movie frames on
-            // this runtime. Let its own skip handler stop and clean up playback.
             if matches!(cpu.opening_movie_skip, OpeningMovieSkip::Armed) {
-                // Give the guest's movie loop time to start polling the controller.
+                // Give the guest's opening movie loop time to start polling the controller.
                 cpu.opening_movie_skip = OpeningMovieSkip::Waiting(6);
+            }
+            let au_ptr = cpu.gpr[6];
+            if cpu.mpeg.pop_avc_au(mem, au_ptr) {
+                cpu.gpr[2] = 0;
+            } else {
+                cpu.gpr[2] = crate::mpeg::SCE_MPEG_ERROR_NO_DATA;
+            }
+        }
+        NID_SCE_MPEG_AVC_DECODE_YCBCR => {
+            let init_ptr = cpu.gpr[7];
+            let ready = cpu.mpeg.skip_requested() || cpu.mpeg.take_decoded_frame().is_some();
+            if init_ptr != 0 {
+                mem.write_u32(init_ptr, u32::from(ready));
+            }
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_AVC_DECODE_STOP_YCBCR => {
+            let status_ptr = cpu.gpr[6];
+            let ready = cpu.mpeg.drain_decoded_frame().is_some();
+            if status_ptr != 0 {
+                mem.write_u32(status_ptr, u32::from(ready));
+            }
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_AVC_DECODE_DETAIL => {
+            let detail_ptr = cpu.gpr[5];
+            if detail_ptr != 0 {
+                mem.write_u32(detail_ptr, 0);
+                mem.write_u32(detail_ptr + 4, 1);
+                mem.write_u32(detail_ptr + 8, cpu.mpeg.width);
+                mem.write_u32(detail_ptr + 12, cpu.mpeg.height);
+                mem.write_u32(detail_ptr + 16, 0);
+                mem.write_u32(detail_ptr + 20, 0);
+                mem.write_u32(detail_ptr + 24, 0);
+                mem.write_u32(detail_ptr + 28, 0);
+                mem.write_u32(detail_ptr + 32, 0);
+            }
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_MPEG_AVC_CONVERT_TO_YUV420 => {
+            let yuv_dst = cpu.gpr[5];
+            if !cpu.mpeg.skip_requested() {
+                cpu.mpeg.write_last_yuv420(mem, yuv_dst);
+            }
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_JPEG_CSC => {
+            let rgba_dst = cpu.gpr[4];
+            let yuv_src = cpu.gpr[5];
+            let width_height = cpu.gpr[6];
+            let stride = cpu.gpr[7];
+            let w = (width_height >> 16) & 0xFFFF;
+            let h = width_height & 0xFFFF;
+            if !cpu.mpeg.skip_requested() {
+                crate::mpeg::csc_yuv420_to_rgba(mem, rgba_dst, yuv_src, w, h, stride);
             }
             cpu.gpr[2] = 0;
         }
@@ -921,6 +1307,8 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             ) {
                 cpu.opening_movie_skip = OpeningMovieSkip::Disabled;
             }
+            cpu.mpeg.active = false;
+            cpu.mpeg.reset_stream();
             cpu.gpr[2] = 0;
         }
         NID_SCE_UTILITY_SAVEDATA_INIT => {
@@ -1236,12 +1624,27 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             cpu.next_block_id += 1;
             cpu.gpr[2] = id;
         }
+        NID_SCE_KERNEL_WAKEUP_THREAD => {
+            let thid = cpu.gpr[4];
+            let mut found = false;
+            for t in &mut cpu.threads {
+                if t.id == thid && t.started {
+                    found = true;
+                    if t.sleeping {
+                        t.sleeping = false;
+                    } else {
+                        t.wakeup_count = t.wakeup_count.saturating_add(1);
+                    }
+                    break;
+                }
+            }
+            cpu.gpr[2] = if found { 0 } else { 0x8002_0198 };
+        }
         NID_SCE_KERNEL_CHANGE_CURRENT_THREAD_ATTR
         | NID_SCE_KERNEL_SET_COMPILED_SDK_VER
         | NID_SCE_KERNEL_SET_COMPILER_VER
         | NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD
         | NID_SCE_KERNEL_RESUME_DISPATCH_THREAD
-        | NID_SCE_KERNEL_WAKEUP_THREAD
         | NID_SCE_KERNEL_ICACHE_INVALIDATE_RANGE
         | NID_SCE_KERNEL_ICACHE_INVALIDATE_ALL
         | NID_SCE_KERNEL_SET_VTIMER_HANDLER_WIDE
@@ -1388,4 +1791,66 @@ fn read_cstr(mem: &PspMemory, mut addr: u32) -> String {
         addr = addr.wrapping_add(1);
     }
     String::from_utf8_lossy(&bytes).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::PspThread;
+
+    fn make_started_thread(id: u32, entry: u32) -> PspThread {
+        PspThread {
+            id,
+            entry,
+            gpr: [0; 32],
+            fpr: [0.0; 32],
+            vfpu: [0.0; 128],
+            vfpu_prefix: [0xe4, 0xe4, 0],
+            vfpu_cc: 0,
+            fcr31_cc: false,
+            fcr31: 0,
+            lo: 0,
+            hi: 0,
+            pc: entry,
+            started: true,
+            waiting_sema: None,
+            waiting_ef: None,
+            waiting_mutex: None,
+            waiting_frame: false,
+            waiting_vblank: false,
+            wait_vblanks: 0,
+            sleeping: false,
+            wakeup_count: 0,
+        }
+    }
+
+    #[test]
+    fn secondary_vblank_wait_does_not_abort_runnable_main_thread_early() {
+        let mut cpu = CpuState::new();
+        let mut mem = PspMemory::new();
+        cpu.threads = vec![
+            make_started_thread(1, 0x0880_0100),
+            make_started_thread(2, 0x0880_0200),
+        ];
+        // Preemption switched to thread 1 while thread 0 is still mid-frame.
+        cpu.current_thread_idx = Some(1);
+        cpu.gpr[31] = 0x0880_0208;
+
+        dispatch(NID_SCE_DISPLAY_WAIT_VBLANK_START_CB, &mut cpu, &mut mem);
+        assert!(!cpu.vblank_wait, "thread 1 must not cut thread 0 short");
+        assert_eq!(cpu.current_thread_idx, Some(0));
+        assert!(cpu.threads[1].waiting_frame);
+        assert!(cpu.threads[1].waiting_vblank);
+
+        // Once thread 0 finishes and sleeps, all runnable threads are waiting and VBlank triggers.
+        cpu.gpr[31] = 0x0880_0108;
+        dispatch(NID_SCE_KERNEL_SLEEP_THREAD_CB, &mut cpu, &mut mem);
+        assert!(cpu.vblank_wait);
+        assert!(cpu.threads[0].sleeping);
+
+        // Thread 0 stays asleep across VBlank #1 until sceKernelWakeupThread(1) is called.
+        cpu.gpr[4] = 1;
+        dispatch(NID_SCE_KERNEL_WAKEUP_THREAD, &mut cpu, &mut mem);
+        assert!(!cpu.threads[0].sleeping);
+    }
 }

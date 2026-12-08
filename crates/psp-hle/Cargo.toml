@@ -10,6 +10,17 @@ allegrex = { path = "../allegrex" }
 thiserror.workspace = true
 
 ab_glyph = "0.2"
+rayon = "1"
+bytemuck = "1"
+pollster = "0.4"
+wgpu = { version = "24", default-features = false, features = ["wgsl"] }
 
 [dev-dependencies]
 psp-decrypt = { path = "../psp-decrypt" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }

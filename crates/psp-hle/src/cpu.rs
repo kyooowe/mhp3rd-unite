@@ -23,6 +23,13 @@ pub(crate) enum OpeningMovieSkip {
     Pressing(u8),
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SubIntrHandler {
+    pub handler: u32,
+    pub arg: u32,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct PspThread {
     pub id: u32,
@@ -43,6 +50,9 @@ pub struct PspThread {
     pub waiting_mutex: Option<(u32, u32)>,
     pub waiting_frame: bool,
     pub waiting_vblank: bool,
+    pub wait_vblanks: u8,
+    pub sleeping: bool,
+    pub wakeup_count: i32,
 }
 
 pub struct PspMutex {
@@ -96,10 +106,12 @@ pub struct CpuState {
     pub event_flags: HashMap<u32, u32>,
     pub mutexes: HashMap<u32, PspMutex>,
     pub callbacks: HashMap<u32, (u32, u32)>,
+    pub sub_intrs: HashMap<(u32, u32), SubIntrHandler>,
     pub savedata_status: u32,
     pub savedata_directory: Option<PathBuf>,
     pub(crate) character_save_flow: crate::character_save::CharacterSaveFlow,
     pub osk: crate::utility::OskState,
+    pub mpeg: crate::mpeg::MpegState,
     pub iso: Option<IsoReader>,
     pub open_files: HashMap<u32, OpenFile>,
     pub next_fd: u32,
@@ -153,10 +165,12 @@ impl Default for CpuState {
             event_flags: HashMap::new(),
             mutexes: HashMap::new(),
             callbacks: HashMap::new(),
+            sub_intrs: HashMap::new(),
             savedata_status: 0,
             savedata_directory: None,
             character_save_flow: Default::default(),
             osk: crate::utility::OskState::default(),
+            mpeg: crate::mpeg::MpegState::default(),
             iso: None,
             open_files: HashMap::new(),
             next_fd: 10,
@@ -186,6 +200,10 @@ impl CpuState {
 
     pub fn can_speed_up_character_save(&self) -> bool {
         self.character_save_flow.can_speed_up()
+    }
+
+    pub fn is_playing_movie(&self) -> bool {
+        self.mpeg.is_playing()
     }
 
     pub fn load_elf(&mut self, elf: &PspElf, mem: &mut PspMemory) {
@@ -272,10 +290,12 @@ impl CpuState {
         };
         let is_runnable = |t: &PspThread| {
             t.started
+                && !t.sleeping
                 && t.waiting_sema.is_none()
                 && t.waiting_ef.is_none()
                 && t.waiting_mutex.is_none()
                 && !t.waiting_frame
+                && t.wait_vblanks == 0
         };
         let n = self.threads.len();
         let mut next = None;
@@ -311,6 +331,9 @@ impl CpuState {
             }
         }
         let Some(next_idx) = next else {
+            if self.threads.iter().any(|t| t.started && t.wait_vblanks > 0) {
+                self.vblank_wait = true;
+            }
             return false;
         };
         if next_idx == cur {

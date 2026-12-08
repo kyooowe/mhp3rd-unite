@@ -63,6 +63,52 @@ struct RuntimeShared {
     text_response: Mutex<Option<(u64, Option<Vec<String>>)>>,
 }
 
+impl RuntimeShared {
+    fn new(running: bool, resolution_scale: u32, frame_interval_us: u64) -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            running: AtomicBool::new(running),
+            pending_tap_buttons: AtomicU32::new(0),
+            ctrl_buttons: AtomicU32::new(0),
+            ctrl_lx: AtomicU8::new(128),
+            ctrl_ly: AtomicU8::new(128),
+            keyboard_prompts: Mutex::new(None),
+            resolution_scale: AtomicU32::new(resolution_scale),
+            frame_interval_us: AtomicU64::new(frame_interval_us),
+            frame_seq: AtomicU64::new(0),
+            fb: Mutex::new(SharedFramebuffer {
+                size: [480, 272],
+                pixels: vec![egui::Color32::from_rgb(10, 12, 16); 480 * 272],
+                seq: 0,
+            }),
+            repaint_ctx: Mutex::new(None),
+            text_request: Mutex::new(None),
+            text_response: Mutex::new(None),
+        }
+    }
+}
+
+#[derive(Default)]
+struct KeyboardTaps {
+    recent: [u32; 2],
+}
+
+impl KeyboardTaps {
+    fn buttons_for_frame(&mut self, shared: &RuntimeShared, text_entry_active: bool) -> u32 {
+        let taps = shared.pending_tap_buttons.swap(0, Ordering::AcqRel);
+        if text_entry_active {
+            *self = Self::default();
+            return 0;
+        }
+
+        // Some guest menus sample the controller less often than the worker runs a frame.
+        // Keep a quick key tap down for three emulated frames, then release it.
+        let buttons = taps | self.recent[0] | self.recent[1];
+        self.recent = [taps, self.recent[0]];
+        buttons | shared.ctrl_buttons.load(Ordering::Relaxed)
+    }
+}
+
 struct RuntimeSession {
     shared: Arc<RuntimeShared>,
     worker: Option<JoinHandle<()>>,
@@ -77,11 +123,125 @@ struct RuntimeSession {
     text_values: Vec<String>,
 }
 
+#[derive(Default)]
+struct RenderResolution {
+    requested: u32,
+    active: u32,
+    slow_frames: u8,
+    fast_frames: u8,
+    frames_without_3d: u8,
+    budget: Duration,
+    average_work: Duration,
+}
+
+impl RenderResolution {
+    fn scale(&mut self, requested: u32) -> u32 {
+        if requested != self.requested {
+            *self = Self {
+                requested,
+                active: requested,
+                ..Self::default()
+            };
+        }
+        self.active
+    }
+
+    fn observe(&mut self, work: Duration, budget: Duration, draws_3d: bool) {
+        if budget > self.budget && !self.budget.is_zero() {
+            // A lower FPS setting gives the next resolution more room.
+            self.active = (self.active + 1).min(self.requested);
+        }
+        if budget != self.budget || self.average_work.is_zero() {
+            self.budget = budget;
+            self.average_work = work;
+            self.slow_frames = 0;
+            self.fast_frames = 0;
+        } else {
+            // The guest can alternate a full render with a CPU-only VBlank.
+            self.average_work = (self.average_work * 7 + work) / 8;
+        }
+        if draws_3d {
+            self.frames_without_3d = 0;
+        } else {
+            self.frames_without_3d = self.frames_without_3d.saturating_add(1);
+            // The guest may spread its 3D display lists over several worker
+            // iterations. Ignore the short gaps between those draws.
+            if self.frames_without_3d < 30 {
+                return;
+            }
+        }
+        if draws_3d && self.average_work > budget && self.active > 1 {
+            self.fast_frames = 0;
+            self.slow_frames += 1;
+            if self.slow_frames >= 6 {
+                self.active = self.active.div_ceil(2);
+                self.slow_frames = 0;
+                self.average_work = Duration::ZERO;
+            }
+            return;
+        }
+        self.slow_frames = self.slow_frames.saturating_sub(1);
+        if self.active >= self.requested {
+            return;
+        }
+        let next = self.active + 1;
+        let cheap_enough = !draws_3d
+            || self.average_work * (next * next) < budget * (self.active * self.active) * 3 / 4;
+        self.fast_frames = if cheap_enough { self.fast_frames + 1 } else { 0 };
+        if self.fast_frames >= 120 {
+            self.active = if draws_3d { next } else { self.requested };
+            self.fast_frames = 0;
+        }
+    }
+}
+
 impl Drop for RuntimeSession {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_timer {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(uPeriod: u32) -> u32;
+        fn timeEndPeriod(uPeriod: u32) -> u32;
+    }
+
+    pub struct TimerPeriodGuard(bool);
+
+    impl TimerPeriodGuard {
+        pub fn enable_1ms() -> Self {
+            // SAFETY: timeBeginPeriod(1) is balanced by timeEndPeriod(1) on Drop.
+            let ok = unsafe { timeBeginPeriod(1) == 0 };
+            Self(ok)
+        }
+    }
+
+    impl Drop for TimerPeriodGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    timeEndPeriod(1);
+                }
+            }
+        }
+    }
+}
+
+fn sleep_until_precise(deadline: Instant) {
+    let spin_margin = Duration::from_micros(2_000);
+    let now = Instant::now();
+    if let Some(remaining) = deadline.checked_duration_since(now) {
+        if remaining > spin_margin {
+            std::thread::sleep(remaining - spin_margin);
+        }
+        while Instant::now() < deadline {
+            std::hint::spin_loop();
         }
     }
 }
@@ -94,7 +254,10 @@ fn spawn_emulation_worker(
     std::thread::Builder::new()
         .name("psp-hle-emu".into())
         .spawn(move || {
+            #[cfg(target_os = "windows")]
+            let _timer_guard = win_timer::TimerPeriodGuard::enable_1ms();
             let mut scratch_pixels: Vec<egui::Color32> = Vec::new();
+            let mut previous_movie_picture = Vec::new();
             let mut last_vblank_at = Instant::now();
             let mut last_publish_at = Instant::now();
             let mut last_list_count = u64::MAX;
@@ -106,17 +269,18 @@ fn spawn_emulation_worker(
             let mut menu_render_cooldown = 0u8;
             let mut save_render_cooldown = 0u8;
             let mut rendered_title_menu_row = 0;
+            let mut keyboard_taps = KeyboardTaps::default();
+            let mut resolution = RenderResolution::default();
 
             while !shared.stop.load(Ordering::Relaxed) && cpu.running {
                 if let Some(prompts) = shared.keyboard_prompts.lock().ok().and_then(|mut slot| slot.take()) {
                     cpu.ge.set_keyboard_prompts(prompts);
                     menu_render_cooldown = 0;
                 }
+                let buttons = keyboard_taps.buttons_for_frame(&shared, cpu.osk.request.is_some());
                 if let Some((id, response)) = shared.text_response.lock().ok().and_then(|mut r| r.take()) {
                     cpu.osk.complete(&mut mem, id, response);
                 }
-                let taps = shared.pending_tap_buttons.swap(0, Ordering::AcqRel);
-                let buttons = shared.ctrl_buttons.load(Ordering::Relaxed) | taps;
                 cpu.ctrl_buttons = buttons;
                 cpu.ctrl_lx = shared.ctrl_lx.load(Ordering::Relaxed);
                 cpu.ctrl_ly = shared.ctrl_ly.load(Ordering::Relaxed);
@@ -129,27 +293,66 @@ fn spawn_emulation_worker(
                     on_title_menu = false;
                 }
 
-                let scale = shared.resolution_scale.load(Ordering::Relaxed).clamp(1, 8);
-                mem.set_scaled_tracking(scale > 1);
-                cpu.ge.set_resolution_scale(scale);
+                let in_movie = cpu.is_playing_movie();
+                let selected_interval_us = shared.frame_interval_us.load(Ordering::Relaxed);
+                let requested_scale = shared.resolution_scale.load(Ordering::Relaxed).clamp(1, 8);
+                let scene_scale = if cpu.ge.vulkan_enabled() {
+                    requested_scale
+                } else {
+                    resolution.scale(requested_scale)
+                };
+                let scale = if in_movie {
+                    // The viewport already scales the movie on the GPU.
+                    1
+                } else {
+                    scene_scale
+                };
+                let buffer_native = !in_movie && scene_scale == 1
+                    && (requested_scale > 1 || cpu.ge.vulkan_enabled());
+                mem.set_scaled_tracking(scale > 1 || buffer_native);
+                cpu.ge.set_render_resolution(scale, buffer_native);
                 let skip_static_menu = on_title_menu
+                    && buttons == 0
                     && menu_render_cooldown > 0
                     && mem.read_u32(TITLE_MENU_ROW_ADDR) == rendered_title_menu_row;
-                let speed_up_save = buttons == 0 && cpu.can_speed_up_character_save();
+                let speed_up_save = !in_movie && buttons == 0 && cpu.can_speed_up_character_save();
                 let skip_save_frame = speed_up_save && save_render_cooldown > 0;
                 cpu.ge.skip_render =
-                    menu_fast_forward_frames > 0 || skip_static_menu || skip_save_frame;
+                    (in_movie && cpu.mpeg.skip_requested())
+                        || (!in_movie && (menu_fast_forward_frames > 0 || skip_static_menu || skip_save_frame));
                 save_render_cooldown = if skip_save_frame {
                     save_render_cooldown - 1
                 } else if speed_up_save {
-                    // Render every third VBlank so both phases of a 30 FPS scene get sampled.
-                    2
+                    // Render 1 initial frame on entering a Memory Stick progress screen,
+                    // then fast-forward headless frames (GE still scans confirmation cues).
+                    29
                 } else {
                     0
                 };
 
                 let pixels_before = cpu.ge.pixels_written;
+                let draws_before = cpu.ge.non_through_prim_count;
+                let work_started = Instant::now();
                 psp_hle::interp::run_frame(&mut cpu, &mut mem, 1_500_000);
+                if skip_save_frame {
+                    for _ in 0..15 {
+                        if save_render_cooldown == 0
+                            || shared.stop.load(Ordering::Relaxed)
+                            || !cpu.running
+                            || cpu.is_playing_movie()
+                            || !cpu.can_speed_up_character_save()
+                            || shared.ctrl_buttons.load(Ordering::Relaxed) != 0
+                            || shared.pending_tap_buttons.load(Ordering::Acquire) != 0
+                            || cpu.osk.request.is_some()
+                        {
+                            break;
+                        }
+                        cpu.ge.skip_render = true;
+                        psp_hle::interp::run_frame(&mut cpu, &mut mem, 1_500_000);
+                        cpu.hle_logs.clear();
+                        save_render_cooldown -= 1;
+                    }
+                }
                 if let Ok(mut request) = shared.text_request.lock() {
                     *request = cpu.osk.request.clone();
                 }
@@ -191,25 +394,35 @@ fn spawn_emulation_worker(
                     || list_changed
                     || fb_dirty
                     || (!mem.tracks_guest_writes() && cpu.vblank_wait);
-                let publish_due = menu_fast_forward_frames == 0
-                    && !skip_static_menu
-                    && !skip_save_frame
-                    && (last_list_count == u64::MAX
-                        || (content_changed
-                            && now.duration_since(last_publish_at) >= Duration::from_millis(8)));
+                let in_movie_now = cpu.is_playing_movie();
+                let skipping_movie = in_movie_now && cpu.mpeg.skip_requested();
+                if !in_movie_now {
+                    previous_movie_picture.clear();
+                }
+                let publish_due = if in_movie_now {
+                    cpu.vblank_wait && !skipping_movie
+                } else {
+                    menu_fast_forward_frames == 0 && !skip_static_menu && !skip_save_frame
+                        && (last_list_count == u64::MAX
+                            || (content_changed
+                                && now.duration_since(last_publish_at)
+                                    >= Duration::from_micros(selected_interval_us.min(8_000))))
+                };
                 if publish_due {
                     let size = [480 * scale_usize, 272 * scale_usize];
                     let total = size[0] * size[1];
-                    scratch_pixels.resize(total, egui::Color32::BLACK);
                     if let Some(surface) = cpu.ge.scaled_framebuffer(&mem, fb, stride, fmt) {
-                        for (dst, &word) in scratch_pixels.iter_mut().zip(surface.iter()) {
-                            *dst = egui::Color32::from_rgb(
+                        scratch_pixels.clear();
+                        scratch_pixels.reserve(surface.len().saturating_sub(scratch_pixels.capacity()));
+                        scratch_pixels.extend(surface.iter().map(|&word| {
+                            egui::Color32::from_rgb(
                                 word as u8,
                                 (word >> 8) as u8,
                                 (word >> 16) as u8,
-                            );
-                        }
+                            )
+                        }));
                     } else {
+                        scratch_pixels.resize(total, egui::Color32::BLACK);
                         for y in 0..272 {
                             let row_off = y as usize * 480;
                             for x in 0..480 {
@@ -221,6 +434,9 @@ fn spawn_emulation_worker(
                                 );
                             }
                         }
+                    }
+                    if in_movie_now {
+                        blend_movie_picture(&mut previous_movie_picture, &mut scratch_pixels);
                     }
                     if mem.tracks_guest_writes() {
                         let bpp = if fmt == 3 { 4u32 } else { 2u32 };
@@ -256,25 +472,68 @@ fn spawn_emulation_worker(
                     last_publish_at = now;
                 }
 
-                if cpu.vblank_wait {
-                    let interval_us = if on_title_menu && menu_fast_forward_frames == 0 {
-                        shared.frame_interval_us.load(Ordering::Relaxed).max(16_667)
+                if !in_movie && !in_movie_now && !cpu.ge.skip_render && !cpu.ge.vulkan_enabled() {
+                    let budget_us = if selected_interval_us == 0 {
+                        16_667
                     } else {
-                        shared.frame_interval_us.load(Ordering::Relaxed)
+                        selected_interval_us
                     };
-                    if interval_us > 0 && menu_fast_forward_frames == 0 && !speed_up_save {
+                    resolution.observe(
+                        work_started.elapsed(),
+                        Duration::from_micros(budget_us),
+                        cpu.ge.non_through_prim_count != draws_before,
+                    );
+                }
+
+                if cpu.vblank_wait {
+                    let interval_us = if in_movie_now {
+                        16_667
+                    } else if on_title_menu && menu_fast_forward_frames == 0 {
+                        selected_interval_us.max(16_667)
+                    } else {
+                        selected_interval_us
+                    };
+                    if interval_us > 0 && !skipping_movie
+                        && (in_movie_now || (menu_fast_forward_frames == 0 && !speed_up_save))
+                    {
                         let iv = Duration::from_micros(interval_us);
-                        let elapsed = last_vblank_at.elapsed();
-                        if elapsed < iv {
-                            std::thread::sleep(iv - elapsed);
-                        }
+                        sleep_until_precise(last_vblank_at + iv);
+                        let now = Instant::now();
+                        last_vblank_at = if now.duration_since(last_vblank_at) >= iv * 2 {
+                            now
+                        } else {
+                            last_vblank_at + iv
+                        };
+                    } else {
+                        last_vblank_at = Instant::now();
                     }
-                    last_vblank_at = Instant::now();
                 }
             }
             shared.running.store(false, Ordering::Relaxed);
         })
         .expect("spawn emulation worker thread")
+}
+
+fn blend_movie_picture(previous: &mut Vec<egui::Color32>, picture: &mut [egui::Color32]) {
+    if previous.len() != picture.len() {
+        previous.clear();
+        previous.extend_from_slice(picture);
+        return;
+    }
+    if previous.as_slice() == picture {
+        return;
+    }
+    // A new source picture gets one midpoint refresh, then its original colors.
+    let midpoint = |a: u8, b: u8| ((u16::from(a) + u16::from(b) + 1) / 2) as u8;
+    for (old, new) in previous.iter_mut().zip(picture) {
+        let original = *new;
+        *new = egui::Color32::from_rgb(
+            midpoint(old.r(), original.r()),
+            midpoint(old.g(), original.g()),
+            midpoint(old.b(), original.b()),
+        );
+        *old = original;
+    }
 }
 
 struct LauncherApp {
@@ -613,6 +872,12 @@ impl LauncherApp {
                         cpu.configure_disc(&disc_id);
                         cpu.savedata_directory = Some(saves::savedata_dir());
                         cpu.ge.set_keyboard_prompts(self.resolved_bindings.keyboard_prompts());
+                        if self.config.vulkan {
+                            match cpu.ge.enable_vulkan() {
+                                Ok(adapter) => self.log("INFO", &format!("Vulkan 3D renderer using {adapter}")),
+                                Err(error) => self.log("WARN", &format!("Using CPU rendering: {error}")),
+                            }
+                        }
                         if let Some(ref iso_path) = self.config.iso_path {
                             if let Ok(iso) = IsoReader::open(iso_path) {
                                 cpu.iso = Some(iso);
@@ -629,32 +894,9 @@ impl LauncherApp {
                         let scale = self.config.resolution_scale.clamp(1, 8);
                         mem.set_scaled_tracking(scale > 1);
                         cpu.ge.set_resolution_scale(scale);
-                        let frame_interval_us = match self.config.fps_target {
-                            config::FpsTarget::Fps30 => 33_333,
-                            config::FpsTarget::Fps60 => 16_667,
-                            config::FpsTarget::Fps120 => 8_333,
-                            config::FpsTarget::Uncapped => 0,
-                        };
-                        let shared = Arc::new(RuntimeShared {
-                            stop: AtomicBool::new(false),
-                            running: AtomicBool::new(cpu.running),
-                            pending_tap_buttons: AtomicU32::new(0),
-                            ctrl_buttons: AtomicU32::new(0),
-                            ctrl_lx: AtomicU8::new(128),
-                            ctrl_ly: AtomicU8::new(128),
-                            keyboard_prompts: Mutex::new(None),
-                            resolution_scale: AtomicU32::new(scale),
-                            frame_interval_us: AtomicU64::new(frame_interval_us),
-                            frame_seq: AtomicU64::new(0),
-                            fb: Mutex::new(SharedFramebuffer {
-                                size: [480, 272],
-                                pixels: vec![egui::Color32::from_rgb(10, 12, 16); 480 * 272],
-                                seq: 0,
-                            }),
-                            repaint_ctx: Mutex::new(None),
-                            text_request: Mutex::new(None),
-                            text_response: Mutex::new(None),
-                        });
+                        let frame_interval_us = self.config.fps_target.frame_interval_us();
+                        let shared =
+                            Arc::new(RuntimeShared::new(cpu.running, scale, frame_interval_us));
                         let worker = spawn_emulation_worker(cpu, mem, Arc::clone(&shared));
                         self.runtime = Some(RuntimeSession {
                             shared,
@@ -817,12 +1059,7 @@ impl LauncherApp {
 
         let scale = self.config.resolution_scale.clamp(1, 8);
         rt.shared.resolution_scale.store(scale, Ordering::Relaxed);
-        let frame_interval_us = match self.config.fps_target {
-            config::FpsTarget::Fps30 => 33_333,
-            config::FpsTarget::Fps60 => 16_667,
-            config::FpsTarget::Fps120 => 8_333,
-            config::FpsTarget::Uncapped => 0,
-        };
+        let frame_interval_us = self.config.fps_target.frame_interval_us();
         rt.shared.frame_interval_us.store(frame_interval_us, Ordering::Relaxed);
         let frame_interval = (frame_interval_us > 0).then(|| Duration::from_micros(frame_interval_us));
         let mut close_requested = false;
@@ -840,8 +1077,10 @@ impl LauncherApp {
         let (initial_width, initial_height) = custom_resolution
             .map(|[width, height]| (width as f32 / pixels_per_point, height as f32 / pixels_per_point))
             .unwrap_or((initial_width, initial_height));
+        let [render_width, render_height] = rt.shared.fb.lock()
+            .map_or([480 * scale as usize, 272 * scale as usize], |fb| fb.size);
         let builder = egui::ViewportBuilder::default()
-            .with_title(format!("MHP3rd Unite — Built-in Runtime ({}×{})", 480 * scale, 272 * scale))
+            .with_title(format!("MHP3rd Unite — Built-in Runtime ({render_width}×{render_height})"))
             .with_inner_size([initial_width, initial_height])
             .with_resizable(true);
 
@@ -1211,12 +1450,7 @@ impl LauncherApp {
                             ui.separator();
                             ui.add_space(6.0);
 
-                            let fps_str = match self.config.fps_target {
-                                FpsTarget::Fps30 => "30 FPS",
-                                FpsTarget::Fps60 => "60 FPS",
-                                FpsTarget::Fps120 => "120 FPS",
-                                FpsTarget::Uncapped => "Uncapped",
-                            };
+                            let fps_str = self.config.fps_target.label();
                             let ar_str = match self.config.aspect_ratio {
                                 AspectRatio::Native16x9 => "16:9",
                                 AspectRatio::Ultrawide21x9 => "21:9",
@@ -1310,7 +1544,11 @@ impl LauncherApp {
                     .spacing([24.0, 10.0])
                     .min_col_width(220.0)
                     .show(ui, |ui| {
-                        ui.label("Internal Resolution");
+                        ui.label("3D Renderer");
+                        changed |= ui.checkbox(&mut self.config.vulkan, "Vulkan (next game launch)").changed();
+                        ui.end_row();
+
+                        ui.label("Maximum Internal Resolution");
                         ui.horizontal(|ui| {
                             changed |= ui
                                 .add(
@@ -1372,20 +1610,26 @@ impl LauncherApp {
                         });
                         ui.end_row();
 
-                        ui.label("Frame Rate Limit");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .selectable_value(&mut self.config.fps_target, FpsTarget::Fps30, "30 FPS")
-                                .changed();
-                            changed |= ui
-                                .selectable_value(&mut self.config.fps_target, FpsTarget::Fps60, "60 FPS")
-                                .changed();
-                            changed |= ui
-                                .selectable_value(&mut self.config.fps_target, FpsTarget::Fps120, "120 FPS")
-                                .changed();
-                            changed |= ui
-                                .selectable_value(&mut self.config.fps_target, FpsTarget::Uncapped, "Uncapped")
-                                .changed();
+                        ui.label("Frame Rate Limit").on_hover_text(
+                            "Targets the built-in runtime's update rate. Internal resolution may drop to meet it. The game can render fewer distinct pictures.",
+                        );
+                        ui.vertical(|ui| {
+                            for row in [
+                                [FpsTarget::Fps30, FpsTarget::Fps60, FpsTarget::Uncapped].as_slice(),
+                                &[FpsTarget::Fps120, FpsTarget::Fps144, FpsTarget::Fps165, FpsTarget::Fps180],
+                            ] {
+                                ui.horizontal(|ui| {
+                                    for &target in row {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut self.config.fps_target,
+                                                target,
+                                                target.label(),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                            }
                         });
                         ui.end_row();
 
@@ -2141,14 +2385,15 @@ fn detect_title_menu(pixels: &[egui::Color32], width: usize, scale: usize) -> bo
     }
     [68usize, 106, 142, 178].into_iter().all(|py| {
         let row_offset = (py * scale) * width;
-        (80usize..200)
+        let label_pixels = (80usize..200)
             .filter(|&px| {
                 pixels
                     .get(row_offset + px * scale)
                     .is_some_and(|c| c.r() < 140 && c.g() < 120 && c.b() < 100)
             })
-            .count()
-            >= 5
+            .count();
+        // Menu labels are dark text on parchment. A modal can cover the whole row.
+        (5..=60).contains(&label_pixels)
     })
 }
 
@@ -2354,7 +2599,152 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BoundKey, KeyBindings, ResolvedKeyBindings};
+    use super::{
+        poll_input_to_cpu, BoundKey, KeyBindings, KeyboardTaps, ResolvedKeyBindings, RuntimeShared,
+    };
+    use eframe::egui;
+
+    #[test]
+    fn resolution_scales_down_for_slow_3d_and_recovers_in_menus() {
+        use std::time::Duration;
+
+        let mut resolution = super::RenderResolution::default();
+        let budget = Duration::from_millis(16);
+        let slow = Duration::from_millis(30);
+        assert_eq!(resolution.scale(4), 4);
+        for _ in 0..5 {
+            resolution.observe(slow, budget, true);
+        }
+        assert_eq!(resolution.scale(4), 4);
+        resolution.observe(slow, budget, true);
+        assert_eq!(resolution.scale(4), 2);
+        for _ in 0..149 {
+            resolution.observe(budget, budget, false);
+        }
+        assert_eq!(resolution.scale(4), 4);
+    }
+
+    #[test]
+    fn resolution_uses_the_selected_frame_rate_budget() {
+        use std::time::Duration;
+
+        assert_eq!(super::LauncherConfig::default().fps_target, super::FpsTarget::Fps60);
+
+        for (target, work_ms, expected) in [
+            (super::FpsTarget::Fps30, 22, 2),
+            (super::FpsTarget::Fps60, 22, 1),
+            (super::FpsTarget::Fps60, 12, 2),
+            (super::FpsTarget::Fps120, 12, 1),
+            (super::FpsTarget::Fps144, 12, 1),
+            (super::FpsTarget::Fps165, 12, 1),
+            (super::FpsTarget::Fps180, 12, 1),
+        ] {
+            let mut resolution = super::RenderResolution::default();
+            resolution.scale(2);
+            let budget = Duration::from_micros(target.frame_interval_us());
+            for _ in 0..12 {
+                resolution.observe(Duration::from_millis(work_ms), budget, true);
+            }
+            assert_eq!(resolution.scale(2), expected, "{target:?}");
+        }
+    }
+
+    #[test]
+    fn lowering_the_fps_target_retries_a_higher_resolution() {
+        use std::time::Duration;
+
+        let mut resolution = super::RenderResolution::default();
+        resolution.scale(2);
+        for _ in 0..6 {
+            resolution.observe(Duration::from_millis(22), Duration::from_millis(16), true);
+        }
+        assert_eq!(resolution.scale(2), 1);
+        resolution.observe(Duration::from_millis(10), Duration::from_millis(33), true);
+        assert_eq!(resolution.scale(2), 2);
+    }
+
+    #[test]
+    fn movie_refresh_inserts_one_midpoint_per_source_picture() {
+        let mut previous = Vec::new();
+        let mut picture = [egui::Color32::BLACK];
+        super::blend_movie_picture(&mut previous, &mut picture);
+        assert_eq!(picture, [egui::Color32::BLACK]);
+
+        let next = egui::Color32::from_rgb(30, 100, 254);
+        picture[0] = next;
+        super::blend_movie_picture(&mut previous, &mut picture);
+        assert_eq!(picture, [egui::Color32::from_rgb(15, 50, 127)]);
+        picture[0] = next;
+        super::blend_movie_picture(&mut previous, &mut picture);
+        assert_eq!(picture, [next]);
+    }
+
+    #[test]
+    fn modal_overlay_is_not_classified_as_the_title_menu() {
+        let parchment = egui::Color32::from_rgb(208, 188, 160);
+        let dark = egui::Color32::from_rgb(48, 48, 40);
+        let gold = egui::Color32::from_rgb(120, 84, 32);
+        let mut pixels = vec![parchment; 480 * 272];
+        pixels[12 * 480 + 12] = gold;
+        pixels[12 * 480 + 468] = gold;
+        for y in [68, 106, 142, 178] {
+            pixels[y * 480 + 80..y * 480 + 100].fill(dark);
+        }
+        assert!(super::detect_title_menu(&pixels, 480, 1));
+
+        for y in 58..217 {
+            pixels[y * 480 + 15..y * 480 + 465].fill(dark);
+        }
+        assert!(!super::detect_title_menu(&pixels, 480, 1));
+    }
+
+    #[test]
+    fn quick_arrow_taps_reach_the_game_for_three_frames() {
+        let ctx = egui::Context::default();
+        let shared = RuntimeShared::new(true, 4, 0);
+        let bindings = ResolvedKeyBindings::from_config(&KeyBindings::default());
+        let mut taps = KeyboardTaps::default();
+
+        for (key, button) in [
+            (egui::Key::ArrowLeft, 0x80),
+            (egui::Key::ArrowRight, 0x20),
+            (egui::Key::ArrowUp, 0x10),
+            (egui::Key::ArrowDown, 0x40),
+        ] {
+            let events = [true, false].map(|pressed| egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: events.into(),
+                    ..Default::default()
+                },
+                |ctx| assert_eq!(poll_input_to_cpu(ctx, &bindings, false, None, &shared), 0),
+            );
+
+            for _ in 0..3 {
+                assert_eq!(taps.buttons_for_frame(&shared, false), button);
+            }
+            assert_eq!(taps.buttons_for_frame(&shared, false), 0);
+        }
+    }
+
+    #[test]
+    fn opening_name_entry_discards_buffered_gameplay_keys() {
+        use std::sync::atomic::Ordering;
+
+        let shared = RuntimeShared::new(true, 4, 0);
+        let mut taps = KeyboardTaps::default();
+        shared.pending_tap_buttons.store(0x2000, Ordering::Relaxed);
+        assert_eq!(taps.buttons_for_frame(&shared, false), 0x2000);
+        shared.pending_tap_buttons.store(0x80, Ordering::Relaxed);
+        assert_eq!(taps.buttons_for_frame(&shared, true), 0);
+        assert_eq!(taps.buttons_for_frame(&shared, false), 0);
+    }
 
     #[test]
     fn keyboard_prompts_use_the_same_remapped_keys_as_input() {
@@ -2373,8 +2763,6 @@ mod tests {
         assert_eq!(prompts.dpad, ["↑", "←", "PgDn", "→"]);
         assert_eq!(resolved.triangle, Some(BoundKey::Key(egui::Key::K)));
     }
-    use eframe::egui;
-
     #[test]
     fn resolved_key_bindings_match_modifiers_and_keys() {
         let mut input = egui::InputState::default();

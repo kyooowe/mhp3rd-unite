@@ -3,6 +3,7 @@ pub mod cpu;
 pub mod ge;
 pub mod interp;
 pub mod memory;
+pub mod mpeg;
 pub mod nid;
 mod savedata;
 mod vfpu;

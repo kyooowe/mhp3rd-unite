@@ -284,6 +284,24 @@ impl PspMemory {
         }
     }
 
+    pub(crate) fn copy_guest_bytes(&mut self, dst: u32, src: u32, len: usize) -> bool {
+        if !self.is_valid_range(dst, len) || !self.is_valid_range(src, len) {
+            return false;
+        }
+        let ram_offset = |addr: u32| {
+            (addr & 0x1fff_ffff).checked_sub(RAM_BASE).map(|offset| offset as usize)
+                .filter(|&offset| offset < self.ram.len())
+        };
+        if let (Some(to), Some(from)) = (ram_offset(dst), ram_offset(src)) {
+            self.ram.copy_within(from..from + len, to);
+            self.mark_guest_range(dst, len);
+        } else {
+            let bytes = self.read_slice(src, len).expect("validated source").to_vec();
+            self.write_bytes(dst, &bytes);
+        }
+        true
+    }
+
     pub fn fill_bytes(&mut self, vaddr: u32, val: u8, len: usize) {
         if len == 0 {
             return;
@@ -365,3 +383,13 @@ mod tests {
         assert_eq!(mem.read_u8(start + 1), 9);
     }
 }
+    #[test]
+    fn dma_copy_updates_aliased_overlapping_ram_and_marks_the_destination() {
+        let mut mem = PspMemory::new();
+        mem.set_scaled_tracking(true);
+        mem.write_bytes(RAM_BASE + 4093, &[1, 2, 3, 4]);
+        let before = mem.page_generation(RAM_BASE + 4096);
+        assert!(mem.copy_guest_bytes((RAM_BASE + 4095) | 0x4000_0000, RAM_BASE + 4093, 4));
+        assert_eq!(mem.read_slice(RAM_BASE + 4095, 4), Some(&[1, 2, 3, 4][..]));
+        assert!(mem.page_generation(RAM_BASE + 4096) > before);
+    }

@@ -1,0 +1,1005 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+use wgpu as gpu;
+
+use super::{use_linear_texture_filter, Draw3DState, QueuedTriangle, UpscaledTexture};
+
+const COLOR: gpu::TextureFormat = gpu::TextureFormat::Rgba8Unorm;
+const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth16Unorm;
+const VERTEX_ATTRIBUTES: [gpu::VertexAttribute; 5] = gpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Unorm8x4, 3 => Uint32, 4 => Uint32];
+
+pub(super) type FbKey = (u32, u32, u32);
+pub(super) type ZKey = (u32, u32);
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct PipelineKey {
+    color_write: bool,
+    depth_func: u32,
+    depth_write: bool,
+    blend: Option<gpu::BlendComponent>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Draw {
+    pipeline: PipelineKey,
+    texture: u64,
+    sampler: usize,
+    scissor: [u32; 4],
+}
+
+struct Image {
+    bindings: [gpu::BindGroup; 8],
+}
+
+struct ColorTarget {
+    texture: gpu::Texture,
+    view: gpu::TextureView,
+    size: gpu::Extent3d,
+    gpu_valid: bool,
+    pending_clear: Option<u32>,
+}
+
+struct DepthTarget {
+    texture: gpu::Texture,
+    view: gpu::TextureView,
+    size: gpu::Extent3d,
+    gpu_valid: bool,
+    pending_clear: Option<u16>,
+}
+
+struct ReadbackBuffer {
+    buffer: gpu::Buffer,
+    size_bytes: u64,
+}
+
+pub(super) struct VulkanRaster {
+    device: gpu::Device,
+    queue: gpu::Queue,
+    shader: gpu::ShaderModule,
+    layout: gpu::PipelineLayout,
+    image_layout: gpu::BindGroupLayout,
+    samplers: [gpu::Sampler; 8],
+    pipelines: HashMap<PipelineKey, gpu::RenderPipeline>,
+    images: HashMap<u64, Image>,
+    vertices: Vec<u32>,
+    vertex_buffer: gpu::Buffer,
+    draws: Vec<(Draw, u32)>,
+    color_targets: HashMap<FbKey, ColorTarget>,
+    depth_targets: HashMap<ZKey, DepthTarget>,
+    readback: Option<ReadbackBuffer>,
+    failed: Arc<AtomicBool>,
+}
+
+impl VulkanRaster {
+    pub(super) fn new() -> Result<(Self, String), String> {
+        let instance = gpu::Instance::new(&gpu::InstanceDescriptor {
+            backends: gpu::Backends::VULKAN,
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&gpu::RequestAdapterOptions {
+            power_preference: gpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok_or("No Vulkan adapter found")?;
+        let info = adapter.get_info();
+        if info.device_type == gpu::DeviceType::Cpu {
+            return Err("No hardware Vulkan adapter found".into());
+        }
+        let target_usage = gpu::TextureUsages::RENDER_ATTACHMENT
+            | gpu::TextureUsages::COPY_SRC
+            | gpu::TextureUsages::COPY_DST;
+        if !adapter
+            .get_texture_format_features(DEPTH)
+            .allowed_usages
+            .contains(target_usage)
+        {
+            return Err("Vulkan adapter lacks transferable 16-bit depth attachments".into());
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &gpu::DeviceDescriptor {
+                label: Some("PSP Vulkan renderer"),
+                ..Default::default()
+            },
+            None,
+        ))
+        .map_err(|error| error.to_string())?;
+        device.push_error_scope(gpu::ErrorFilter::Validation);
+        let shader = device.create_shader_module(gpu::ShaderModuleDescriptor {
+            label: Some("PSP triangle shaders"),
+            source: gpu::ShaderSource::Wgsl(include_str!("vulkan_raster.wgsl").into()),
+        });
+        let image_layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                gpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: gpu::ShaderStages::FRAGMENT,
+                    ty: gpu::BindingType::Texture {
+                        sample_type: gpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: gpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                gpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: gpu::ShaderStages::FRAGMENT,
+                    ty: gpu::BindingType::Sampler(gpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[&image_layout],
+            push_constant_ranges: &[],
+        });
+        let samplers = std::array::from_fn(|i| {
+            let address = |bit| {
+                if i & bit != 0 {
+                    gpu::AddressMode::ClampToEdge
+                } else {
+                    gpu::AddressMode::Repeat
+                }
+            };
+            let filter = if i & 4 != 0 {
+                gpu::FilterMode::Linear
+            } else {
+                gpu::FilterMode::Nearest
+            };
+            device.create_sampler(&gpu::SamplerDescriptor {
+                address_mode_u: address(1),
+                address_mode_v: address(2),
+                mag_filter: filter,
+                min_filter: filter,
+                ..Default::default()
+            })
+        });
+        let vertex_buffer = make_vertex_buffer(&device, 64 * 1024);
+        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+            return Err(error.to_string());
+        }
+        let failed = Arc::new(AtomicBool::new(false));
+        let flag = failed.clone();
+        device.on_uncaptured_error(Box::new(move |error| {
+            eprintln!("Vulkan rendering failed: {error}");
+            flag.store(true, Ordering::Relaxed);
+        }));
+        let mut raster = Self {
+            device,
+            queue,
+            shader,
+            layout,
+            image_layout,
+            samplers,
+            vertex_buffer,
+            failed,
+            pipelines: HashMap::new(),
+            images: HashMap::new(),
+            vertices: Vec::new(),
+            draws: Vec::new(),
+            color_targets: HashMap::new(),
+            depth_targets: HashMap::new(),
+            readback: None,
+        };
+        raster.upload_image(0, 1, 1, &[u32::MAX]);
+        Ok((raster, info.name))
+    }
+
+    pub(super) fn supports_state(state: &Draw3DState) -> bool {
+        pipeline_key(state).is_some()
+    }
+
+    pub(super) fn clear_targets(&mut self) {
+        self.color_targets.clear();
+        self.depth_targets.clear();
+    }
+
+    pub(super) fn clear_color_targets(&mut self) {
+        self.color_targets.clear();
+    }
+
+    pub(super) fn retain_color_targets<F: FnMut(&FbKey) -> bool>(&mut self, mut keep: F) {
+        self.color_targets.retain(|key, _| keep(key));
+    }
+
+    pub(super) fn set_color_clear(&mut self, fb_key: FbKey, scale: usize, color: u32) {
+        let size = extent(480 * scale as u32, 272 * scale as u32);
+        let target = ensure_color_target(&self.device, &mut self.color_targets, fb_key, size);
+        target.gpu_valid = true;
+        target.pending_clear = Some(color);
+    }
+
+    pub(super) fn set_depth_clear(&mut self, z_key: ZKey, scale: usize, depth: u16) {
+        let size = extent(480 * scale as u32, 272 * scale as u32);
+        let target = ensure_depth_target(&self.device, &mut self.depth_targets, z_key, size);
+        target.gpu_valid = true;
+        target.pending_clear = Some(depth);
+    }
+
+    pub(super) fn readback_color(
+        &mut self,
+        fb_key: FbKey,
+        pixels: &mut [u32],
+        keep_gpu_valid: bool,
+    ) -> bool {
+        let Some(target) = self.color_targets.get_mut(&fb_key) else {
+            return true;
+        };
+        if !target.gpu_valid {
+            return true;
+        }
+        if let Some(color) = target.pending_clear {
+            pixels.fill(color);
+            if !keep_gpu_valid {
+                target.gpu_valid = false;
+                target.pending_clear = None;
+            }
+            return true;
+        }
+        let size = target.size;
+        let pitch = padded_pitch(size.width * 4);
+        let byte_len = u64::from(pitch) * u64::from(size.height);
+        ensure_readback(&self.device, &mut self.readback, byte_len);
+        let readback = self.readback.as_ref().unwrap();
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            copy_texture(&target.texture, gpu::TextureAspect::All),
+            gpu::TexelCopyBufferInfo {
+                buffer: &readback.buffer,
+                layout: layout(pitch, 0),
+            },
+            size,
+        );
+        let ok = self.submit_and_read(encoder, byte_len, |mapped| {
+            copy_rows(
+                mapped,
+                pitch,
+                bytemuck::cast_slice_mut(pixels),
+                size.width * 4,
+            );
+        });
+        if !keep_gpu_valid || !ok {
+            if let Some(target) = self.color_targets.get_mut(&fb_key) {
+                target.gpu_valid = false;
+                target.pending_clear = None;
+            }
+        }
+        ok
+    }
+
+    pub(super) fn readback_depth(
+        &mut self,
+        z_key: ZKey,
+        depth: &mut [u16],
+        keep_gpu_valid: bool,
+    ) -> bool {
+        let Some(target) = self.depth_targets.get_mut(&z_key) else {
+            return true;
+        };
+        if !target.gpu_valid {
+            return true;
+        }
+        if let Some(z) = target.pending_clear {
+            depth.fill(z);
+            if !keep_gpu_valid {
+                target.gpu_valid = false;
+                target.pending_clear = None;
+            }
+            return true;
+        }
+        let size = target.size;
+        let pitch = padded_pitch(size.width * 2);
+        let byte_len = u64::from(pitch) * u64::from(size.height);
+        ensure_readback(&self.device, &mut self.readback, byte_len);
+        let readback = self.readback.as_ref().unwrap();
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            copy_texture(&target.texture, gpu::TextureAspect::DepthOnly),
+            gpu::TexelCopyBufferInfo {
+                buffer: &readback.buffer,
+                layout: layout(pitch, 0),
+            },
+            size,
+        );
+        let ok = self.submit_and_read(encoder, byte_len, |mapped| {
+            copy_rows(
+                mapped,
+                pitch,
+                bytemuck::cast_slice_mut(depth),
+                size.width * 2,
+            );
+        });
+        if !keep_gpu_valid || !ok {
+            if let Some(target) = self.depth_targets.get_mut(&z_key) {
+                target.gpu_valid = false;
+                target.pending_clear = None;
+            }
+        }
+        ok
+    }
+
+    fn submit_and_read<F: FnOnce(&[u8])>(
+        &self,
+        encoder: gpu::CommandEncoder,
+        byte_len: u64,
+        copy: F,
+    ) -> bool {
+        if self.failed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let readback = &self.readback.as_ref().unwrap().buffer;
+        let submission = self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        readback
+            .slice(..byte_len)
+            .map_async(gpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        let _ = self
+            .device
+            .poll(gpu::Maintain::WaitForSubmissionIndex(submission));
+        if !matches!(rx.recv(), Ok(Ok(()))) {
+            self.failed.store(true, Ordering::Relaxed);
+            return false;
+        }
+        {
+            let mapped = readback.slice(..byte_len).get_mapped_range();
+            if !self.failed.load(Ordering::Relaxed) {
+                copy(&mapped);
+            }
+        }
+        readback.unmap();
+        !self.failed.load(Ordering::Relaxed)
+    }
+
+    fn upload_image(&mut self, id: u64, width: u32, height: u32, pixels: &[u32]) {
+        let size = extent(width, height);
+        let image = make_texture(
+            &self.device,
+            size,
+            COLOR,
+            gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_DST,
+        );
+        self.queue.write_texture(
+            copy_texture(&image, gpu::TextureAspect::All),
+            bytemuck::cast_slice(pixels),
+            layout(width * 4, 0),
+            size,
+        );
+        let view = image.create_view(&Default::default());
+        let bindings = std::array::from_fn(|i| {
+            self.device.create_bind_group(&gpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.image_layout,
+                entries: &[
+                    gpu::BindGroupEntry {
+                        binding: 0,
+                        resource: gpu::BindingResource::TextureView(&view),
+                    },
+                    gpu::BindGroupEntry {
+                        binding: 1,
+                        resource: gpu::BindingResource::Sampler(&self.samplers[i]),
+                    },
+                ],
+            })
+        });
+        self.images.insert(id, Image { bindings });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw(
+        &mut self,
+        scale: usize,
+        fb_key: FbKey,
+        z_key: ZKey,
+        triangles: &[QueuedTriangle],
+        states: &[Draw3DState],
+        textures: &[UpscaledTexture],
+        pixels: &[u32],
+        depth: &[u16],
+    ) -> bool {
+        if self.failed.load(Ordering::Relaxed) {
+            return false;
+        }
+        // Check the entire batch before submitting. The caller can replay it on the CPU.
+        let Some(pipelines) = states.iter().map(pipeline_key).collect::<Option<Vec<_>>>() else {
+            return false;
+        };
+        let size = extent(480 * scale as u32, 272 * scale as u32);
+        if size.width.max(size.height) > self.device.limits().max_texture_dimension_2d {
+            return false;
+        }
+        self.vertices.clear();
+        self.draws.clear();
+        let live: HashSet<_> = textures.iter().map(|t| t.id).collect();
+        self.images.retain(|id, _| *id == 0 || live.contains(id));
+
+        for tri in triangles {
+            let state = &states[tri.batch_idx];
+            let texture = state.upscaled_idx.map(|i| &textures[i]);
+            if let Some(tex) = texture {
+                if !self.images.contains_key(&tex.id) {
+                    self.upload_image(tex.id, tex.width, tex.height, &tex.pixels);
+                }
+            }
+            let linear = use_linear_texture_filter(
+                state.tex_filter,
+                [tri.v0, tri.v1, tri.v2],
+                tri.inv_area / scale as f32,
+            );
+            let draw = Draw {
+                pipeline: pipelines[tri.batch_idx],
+                texture: texture.map_or(0, |tex| tex.id),
+                sampler: usize::from(state.clamp_u)
+                    | usize::from(state.clamp_v) << 1
+                    | usize::from(linear) << 2,
+                scissor: state.scissor,
+            };
+            let flags = u32::from(state.use_tex)
+                | (u32::from(state.tex_func & 7 == 3) << 1)
+                | (u32::from(state.tex_func & 0x100 != 0) << 2);
+            let alpha = if state.a_test {
+                state.a_test_func | state.a_test_ref << 8 | state.a_test_mask << 16
+            } else {
+                1
+            };
+            let (u_scale, v_scale) = texture.map_or((1.0, 1.0), |t| {
+                (
+                    t.scale as f32 / t.width as f32,
+                    t.scale as f32 / t.height as f32,
+                )
+            });
+            for vertex in [tri.v0, tri.v1, tri.v2] {
+                let w = vertex.inv_w.recip();
+                self.vertices.extend([
+                    ((vertex.sx / 240.0 - 1.0) * w).to_bits(),
+                    ((1.0 - vertex.sy / 136.0) * w).to_bits(),
+                    (vertex.sz * (1.0 / 65535.0) * w).to_bits(),
+                    w.to_bits(),
+                    (vertex.u * u_scale).to_bits(),
+                    (vertex.v * v_scale).to_bits(),
+                    vertex.col,
+                    flags,
+                    alpha,
+                ]);
+            }
+            let end = (self.vertices.len() / 9) as u32;
+            if let Some((_, last_end)) = self.draws.last_mut().filter(|(last, _)| *last == draw) {
+                *last_end = end;
+            } else {
+                self.draws.push((draw, end));
+            }
+        }
+        for key in pipelines {
+            self.pipelines
+                .entry(key)
+                .or_insert_with(|| make_pipeline(&self.device, &self.layout, &self.shader, key));
+        }
+
+        let vertex_data: &[u8] = bytemuck::cast_slice(&self.vertices);
+        if vertex_data.len() as u64 > self.vertex_buffer.size() {
+            self.vertex_buffer =
+                make_vertex_buffer(&self.device, vertex_data.len().next_power_of_two() as u64);
+        }
+        self.queue.write_buffer(&self.vertex_buffer, 0, vertex_data);
+
+        let color_target = ensure_color_target(&self.device, &mut self.color_targets, fb_key, size);
+        let color_load = if let Some(color) = color_target.pending_clear.take() {
+            gpu::LoadOp::Clear(rgba_color(color))
+        } else if color_target.gpu_valid {
+            gpu::LoadOp::Load
+        } else {
+            match uniform_value(pixels) {
+                Some(color) => gpu::LoadOp::Clear(rgba_color(color)),
+                None => {
+                    self.queue.write_texture(
+                        copy_texture(&color_target.texture, gpu::TextureAspect::All),
+                        bytemuck::cast_slice(pixels),
+                        layout(size.width * 4, 0),
+                        size,
+                    );
+                    gpu::LoadOp::Load
+                }
+            }
+        };
+
+        let depth_target = ensure_depth_target(&self.device, &mut self.depth_targets, z_key, size);
+        let depth_load = if let Some(z) = depth_target.pending_clear.take() {
+            gpu::LoadOp::Clear(f32::from(z) / 65535.0)
+        } else if depth_target.gpu_valid {
+            gpu::LoadOp::Load
+        } else {
+            match uniform_value(depth) {
+                Some(z) => gpu::LoadOp::Clear(f32::from(z) / 65535.0),
+                None => {
+                    self.queue.write_texture(
+                        copy_texture(&depth_target.texture, gpu::TextureAspect::DepthOnly),
+                        bytemuck::cast_slice(depth),
+                        layout(size.width * 2, 0),
+                        size,
+                    );
+                    gpu::LoadOp::Load
+                }
+            }
+        };
+
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                    view: &color_target.view,
+                    resolve_target: None,
+                    ops: gpu::Operations {
+                        load: color_load,
+                        store: gpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
+                    view: &depth_target.view,
+                    depth_ops: Some(gpu::Operations {
+                        load: depth_load,
+                        store: gpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            let mut first = 0;
+            for &(draw, end) in &self.draws {
+                pass.set_pipeline(&self.pipelines[&draw.pipeline]);
+                pass.set_bind_group(0, &self.images[&draw.texture].bindings[draw.sampler], &[]);
+                let [x, y, w, h] = draw.scissor;
+                pass.set_scissor_rect(
+                    x * scale as u32,
+                    y * scale as u32,
+                    w * scale as u32,
+                    h * scale as u32,
+                );
+                pass.draw(first..end, 0..1);
+                first = end;
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        color_target.gpu_valid = true;
+        depth_target.gpu_valid = true;
+        !self.failed.load(Ordering::Relaxed)
+    }
+}
+
+fn ensure_color_target<'a>(
+    device: &gpu::Device,
+    targets: &'a mut HashMap<FbKey, ColorTarget>,
+    key: FbKey,
+    size: gpu::Extent3d,
+) -> &'a mut ColorTarget {
+    if targets.get(&key).is_some_and(|t| t.size != size) {
+        targets.remove(&key);
+    }
+    if !targets.contains_key(&key) && targets.len() >= 8 {
+        targets.clear();
+    }
+    targets.entry(key).or_insert_with(|| {
+        let usage = gpu::TextureUsages::RENDER_ATTACHMENT
+            | gpu::TextureUsages::COPY_DST
+            | gpu::TextureUsages::COPY_SRC;
+        let texture = make_texture(device, size, COLOR, usage);
+        let view = texture.create_view(&Default::default());
+        ColorTarget {
+            texture,
+            view,
+            size,
+            gpu_valid: false,
+            pending_clear: None,
+        }
+    })
+}
+
+fn ensure_depth_target<'a>(
+    device: &gpu::Device,
+    targets: &'a mut HashMap<ZKey, DepthTarget>,
+    key: ZKey,
+    size: gpu::Extent3d,
+) -> &'a mut DepthTarget {
+    if targets.get(&key).is_some_and(|t| t.size != size) {
+        targets.remove(&key);
+    }
+    if !targets.contains_key(&key) && targets.len() >= 8 {
+        targets.clear();
+    }
+    targets.entry(key).or_insert_with(|| {
+        let usage = gpu::TextureUsages::RENDER_ATTACHMENT
+            | gpu::TextureUsages::COPY_DST
+            | gpu::TextureUsages::COPY_SRC;
+        let texture = make_texture(device, size, DEPTH, usage);
+        let view = texture.create_view(&Default::default());
+        DepthTarget {
+            texture,
+            view,
+            size,
+            gpu_valid: false,
+            pending_clear: None,
+        }
+    })
+}
+
+fn ensure_readback(device: &gpu::Device, slot: &mut Option<ReadbackBuffer>, size_bytes: u64) {
+    if slot.as_ref().is_none_or(|b| b.size_bytes < size_bytes) {
+        let alloc = size_bytes.max(480 * 272 * 4);
+        let buffer = device.create_buffer(&gpu::BufferDescriptor {
+            label: None,
+            size: alloc,
+            usage: gpu::BufferUsages::MAP_READ | gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        *slot = Some(ReadbackBuffer {
+            buffer,
+            size_bytes: alloc,
+        });
+    }
+}
+
+fn padded_pitch(pitch: u32) -> u32 {
+    pitch.next_multiple_of(gpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+fn rgba_color(color: u32) -> gpu::Color {
+    let channel = |shift: u32| f64::from((color >> shift) & 255) / 255.0;
+    gpu::Color {
+        r: channel(0),
+        g: channel(8),
+        b: channel(16),
+        a: channel(24),
+    }
+}
+
+fn pipeline_key(state: &Draw3DState) -> Option<PipelineKey> {
+    use gpu::BlendFactor as F;
+    use gpu::BlendOperation as O;
+    let blend = if state.a_blend {
+        let factor = |value, fixed, other, inverse| match value {
+            0 => Some(other),
+            1 => Some(inverse),
+            2 => Some(F::SrcAlpha),
+            3 => Some(F::OneMinusSrcAlpha),
+            4 => Some(F::DstAlpha),
+            5 => Some(F::OneMinusDstAlpha),
+            10 if fixed == 0 => Some(F::Zero),
+            10 if fixed == 0x00ff_ffff => Some(F::One),
+            _ => None,
+        };
+        Some(gpu::BlendComponent {
+            src_factor: factor(
+                state.blend_mode & 15,
+                state.blend_sfix,
+                F::Dst,
+                F::OneMinusDst,
+            )?,
+            dst_factor: factor(
+                (state.blend_mode >> 4) & 15,
+                state.blend_dfix,
+                F::Src,
+                F::OneMinusSrc,
+            )?,
+            operation: match (state.blend_mode >> 8) & 7 {
+                1 => O::Subtract,
+                2 => O::ReverseSubtract,
+                _ => O::Add,
+            },
+        })
+    } else {
+        None
+    };
+    Some(PipelineKey {
+        color_write: state.color_write,
+        depth_func: if state.z_en { state.z_func } else { 1 },
+        depth_write: state.z_en && state.z_write,
+        blend,
+    })
+}
+
+fn make_pipeline(
+    device: &gpu::Device,
+    layout: &gpu::PipelineLayout,
+    shader: &gpu::ShaderModule,
+    key: PipelineKey,
+) -> gpu::RenderPipeline {
+    use gpu::CompareFunction as C;
+    device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(layout),
+        vertex: gpu::VertexState {
+            module: shader,
+            entry_point: Some("vertex_main"),
+            compilation_options: Default::default(),
+            buffers: &[gpu::VertexBufferLayout {
+                array_stride: 36,
+                step_mode: gpu::VertexStepMode::Vertex,
+                attributes: &VERTEX_ATTRIBUTES,
+            }],
+        },
+        fragment: Some(gpu::FragmentState {
+            module: shader,
+            entry_point: Some("fragment_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(gpu::ColorTargetState {
+                format: COLOR,
+                write_mask: if key.color_write {
+                    gpu::ColorWrites::ALL
+                } else {
+                    gpu::ColorWrites::empty()
+                },
+                blend: key.blend.map(|color| gpu::BlendState {
+                    color,
+                    alpha: gpu::BlendComponent::OVER,
+                }),
+            })],
+        }),
+        depth_stencil: Some(gpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: key.depth_write,
+            depth_compare: [
+                C::Never,
+                C::Always,
+                C::Equal,
+                C::NotEqual,
+                C::Less,
+                C::LessEqual,
+                C::Greater,
+                C::GreaterEqual,
+            ][key.depth_func as usize],
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        primitive: Default::default(),
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn make_vertex_buffer(device: &gpu::Device, size: u64) -> gpu::Buffer {
+    device.create_buffer(&gpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: gpu::BufferUsages::VERTEX | gpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn extent(width: u32, height: u32) -> gpu::Extent3d {
+    gpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    }
+}
+
+fn make_texture(
+    device: &gpu::Device,
+    size: gpu::Extent3d,
+    format: gpu::TextureFormat,
+    usage: gpu::TextureUsages,
+) -> gpu::Texture {
+    device.create_texture(&gpu::TextureDescriptor {
+        label: None,
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: gpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+fn copy_texture(
+    texture: &gpu::Texture,
+    aspect: gpu::TextureAspect,
+) -> gpu::TexelCopyTextureInfo<'_> {
+    gpu::TexelCopyTextureInfo {
+        texture,
+        mip_level: 0,
+        origin: gpu::Origin3d::ZERO,
+        aspect,
+    }
+}
+
+fn layout(pitch: u32, offset: u64) -> gpu::TexelCopyBufferLayout {
+    gpu::TexelCopyBufferLayout {
+        offset,
+        bytes_per_row: Some(pitch),
+        rows_per_image: None,
+    }
+}
+
+fn copy_rows(src: &[u8], src_pitch: u32, dst: &mut [u8], dst_pitch: u32) {
+    if src_pitch == dst_pitch {
+        dst.copy_from_slice(src);
+    } else {
+        for (src, dst) in src
+            .chunks_exact(src_pitch as usize)
+            .zip(dst.chunks_exact_mut(dst_pitch as usize))
+        {
+            dst.copy_from_slice(&src[..dst.len()]);
+        }
+    }
+}
+
+fn uniform_value<T: Copy + Eq>(values: &[T]) -> Option<T> {
+    let (&first, rest) = values.split_first()?;
+    rest.iter().all(|&value| value == first).then_some(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ge::Vertex3D;
+
+    #[test]
+    #[ignore = "requires a hardware Vulkan adapter"]
+    fn vulkan_preserves_depth_and_untouched_pixels() {
+        let (mut gpu, _) = VulkanRaster::new().expect("hardware Vulkan adapter");
+        let mut pixels = vec![0xff00_00ff; 480 * 272];
+        let mut depth = vec![u16::MAX; pixels.len()];
+        // Force the upload path and check that data outside the draw survives the readback.
+        pixels[0] = 0xffab_cdef;
+        depth[0] = 42;
+        let state = Draw3DState {
+            use_tex: false,
+            upscaled_idx: None,
+            color_write: true,
+            z_en: true,
+            z_func: 5,
+            z_write: true,
+            a_test: false,
+            a_test_func: 1,
+            a_test_ref: 0,
+            a_test_mask: 0xff,
+            a_blend: false,
+            blend_mode: 0,
+            blend_sfix: 0,
+            blend_dfix: 0,
+            tex_func: 0,
+            tex_filter: 0,
+            clamp_u: false,
+            clamp_v: false,
+            min_zi: 0,
+            max_zi: 65535,
+            scissor: [0, 0, 480, 272],
+        };
+        let triangle = |sz, col| {
+            let vertex = |sx, sy| Vertex3D {
+                sx,
+                sy,
+                sz,
+                inv_w: 1.0,
+                u: 0.0,
+                v: 0.0,
+                col,
+            };
+            QueuedTriangle {
+                v0: vertex(10.0, 10.0),
+                v1: vertex(90.0, 10.0),
+                v2: vertex(10.0, 90.0),
+                min_x: 10,
+                max_x: 90,
+                sy0: 10,
+                sy1: 90,
+                inv_area: -1.0 / 6400.0,
+                batch_idx: 0,
+            }
+        };
+        let fb_key = (0x0400_0000, 512, 3);
+        let z_key = (0x0408_8000, 512);
+        let near = triangle(100.0, 0xff00_ff00);
+        let far = triangle(200.0, 0xffff_0000);
+        assert!(gpu.draw(
+            1,
+            fb_key,
+            z_key,
+            &[near, far],
+            &[state],
+            &[],
+            &pixels,
+            &depth
+        ));
+        assert!(gpu.readback_color(fb_key, &mut pixels, false));
+        assert!(gpu.readback_depth(z_key, &mut depth, false));
+        assert_eq!(pixels[20 * 480 + 20], 0xff00_ff00);
+        assert_eq!(depth[20 * 480 + 20], 100);
+        assert_eq!(pixels[0], 0xffab_cdef);
+        assert_eq!(depth[0], 42);
+    }
+
+    #[test]
+    #[ignore = "requires a hardware Vulkan adapter"]
+    fn vulkan_keeps_target_resident_across_draws() {
+        let (mut gpu, _) = VulkanRaster::new().expect("hardware Vulkan adapter");
+        let mut pixels = vec![0u32; 480 * 272];
+        let depth = vec![u16::MAX; pixels.len()];
+        let state = Draw3DState {
+            use_tex: false,
+            upscaled_idx: None,
+            color_write: true,
+            z_en: true,
+            z_func: 5,
+            z_write: true,
+            a_test: false,
+            a_test_func: 1,
+            a_test_ref: 0,
+            a_test_mask: 0xff,
+            a_blend: false,
+            blend_mode: 0,
+            blend_sfix: 0,
+            blend_dfix: 0,
+            tex_func: 0,
+            tex_filter: 0,
+            clamp_u: false,
+            clamp_v: false,
+            min_zi: 0,
+            max_zi: 65535,
+            scissor: [0, 0, 480, 272],
+        };
+        let triangle = |x0: f32, sz, col| {
+            let vertex = |sx, sy| Vertex3D {
+                sx,
+                sy,
+                sz,
+                inv_w: 1.0,
+                u: 0.0,
+                v: 0.0,
+                col,
+            };
+            QueuedTriangle {
+                v0: vertex(x0, 10.0),
+                v1: vertex(x0 + 80.0, 10.0),
+                v2: vertex(x0, 90.0),
+                min_x: x0 as i32,
+                max_x: (x0 + 80.0) as i32,
+                sy0: 10,
+                sy1: 90,
+                inv_area: -1.0 / 6400.0,
+                batch_idx: 0,
+            }
+        };
+        let fb_key = (0x0400_0000, 512, 3);
+        let z_key = (0x0408_8000, 512);
+        gpu.set_color_clear(fb_key, 1, 0xff11_2233);
+        gpu.set_depth_clear(z_key, 1, u16::MAX);
+        // Pass 1: draw near green triangle.
+        assert!(gpu.draw(
+            1,
+            fb_key,
+            z_key,
+            &[triangle(10.0, 100.0, 0xff00_ff00)],
+            &[state],
+            &[],
+            &pixels,
+            &depth
+        ));
+        // Pass 2 (no readback between passes): draw far red triangle overlapping it, plus offset blue triangle.
+        assert!(gpu.draw(
+            1,
+            fb_key,
+            z_key,
+            &[
+                triangle(10.0, 200.0, 0xffff_0000),
+                triangle(200.0, 200.0, 0xffff_0000),
+            ],
+            &[state],
+            &[],
+            &pixels,
+            &depth
+        ));
+        assert!(gpu.readback_color(fb_key, &mut pixels, true));
+        assert_eq!(pixels[0], 0xff11_2233);
+        assert_eq!(pixels[20 * 480 + 20], 0xff00_ff00);
+        assert_eq!(pixels[20 * 480 + 210], 0xffff_0000);
+    }
+}

@@ -54,8 +54,8 @@ impl KeyboardPrompts {
         for (rect, key) in [
             ([130, 33, 18, 10], &self.left_trigger),
             ([154, 33, 18, 10], &self.right_trigger),
-            ([16, 168, 16, 12], &self.left_trigger),
-            ([16, 184, 16, 12], &self.right_trigger),
+            ([18, 168, 14, 14], &self.left_trigger),
+            ([18, 184, 14, 14], &self.right_trigger),
             ([128, 44, 27, 12], &self.start),
             ([155, 44, 24, 12], &self.select),
         ] {
@@ -66,7 +66,15 @@ impl KeyboardPrompts {
             ([144, 16, 15, 15], &self.dpad),
         ] {
             let [up, left, down, right] = keys;
-            let lower = format!("{left} {down} {right}");
+            let sep = if [left, down, right]
+                .into_iter()
+                .all(|label| label.chars().count() == 1)
+            {
+                ""
+            } else {
+                " "
+            };
+            let lower = format!("{left}{sep}{down}{sep}{right}");
             paint(rect, &[up, &lower]);
         }
     }

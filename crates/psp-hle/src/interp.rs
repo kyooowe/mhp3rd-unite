@@ -6,7 +6,9 @@ use crate::memory::{PspMemory, RAM_BASE, RAM_SIZE};
 /// Executes up to `max_steps` instructions, stopping early on VBlank or halt.
 pub fn run_frame(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> usize {
     cpu.vblank_wait = false;
+    cpu.mpeg.observe_skip_button(cpu.ctrl_buttons & 0x6008 != 0);
     let pixels_before = cpu.ge.pixels_written;
+    let lists_before = cpu.ge.list_count;
     cpu.opening_movie_skip = match cpu.opening_movie_skip {
         OpeningMovieSkip::Waiting(1) => OpeningMovieSkip::Pressing(3),
         OpeningMovieSkip::Waiting(frames) => OpeningMovieSkip::Waiting(frames - 1),
@@ -17,6 +19,7 @@ pub fn run_frame(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> u
     for t in &mut cpu.threads {
         t.waiting_frame = false;
         t.waiting_vblank = false;
+        t.wait_vblanks = t.wait_vblanks.saturating_sub(1);
     }
     let mut steps = 0usize;
     while cpu.running && !cpu.vblank_wait && steps < max_steps {
@@ -38,8 +41,17 @@ pub fn run_frame(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> u
             std::mem::take(cues),
             cpu.ctrl_buttons,
             cpu.savedata_directory.as_deref(),
-            cpu.ge.pixels_written != pixels_before,
+            cpu.ge.pixels_written != pixels_before || cpu.ge.list_count != lists_before,
         );
+    }
+    let vblank_handlers: Vec<(u32, u32, u32)> = cpu
+        .sub_intrs
+        .iter()
+        .filter(|(&(intno, _), h)| intno == 30 && h.enabled && h.handler != 0)
+        .map(|(&(_, subno), h)| (subno, h.handler, h.arg))
+        .collect();
+    for (subno, handler, arg) in vblank_handlers {
+        call_guest_fn(cpu, mem, handler, subno, arg);
     }
     steps
 }
@@ -58,6 +70,18 @@ pub fn call_guest_fn3(
     a1: u32,
     a2: u32,
 ) {
+    let _ = call_guest_fn3_ret(cpu, mem, fn_addr, a0, a1, a2);
+}
+
+/// Executes a guest function `fn_addr(a0, a1, a2)` synchronously and returns its `$v0`.
+pub fn call_guest_fn3_ret(
+    cpu: &mut CpuState,
+    mem: &mut PspMemory,
+    fn_addr: u32,
+    a0: u32,
+    a1: u32,
+    a2: u32,
+) -> u32 {
     let saved_pc = cpu.pc;
     let saved_gpr = cpu.gpr;
     let saved_fpr = cpu.fpr;
@@ -77,13 +101,14 @@ pub fn call_guest_fn3(
     cpu.gpr[6] = a2;
     cpu.running = true;
 
-    for _ in 0..2_000 {
+    for _ in 0..200_000 {
         if !cpu.running || cpu.pc == RETURN_SENTINEL {
             break;
         }
         step(cpu, mem);
     }
 
+    let ret = cpu.gpr[2];
     let completed = cpu.running && cpu.pc == RETURN_SENTINEL;
     if !completed {
         cpu.hle_logs.push(format!("[CPU] Callback 0x{fn_addr:08X} failed to return (PC=0x{:08X})", cpu.pc));
@@ -99,6 +124,7 @@ pub fn call_guest_fn3(
     cpu.vblank_wait = saved_wait;
     cpu.switched_thread = saved_switched;
     cpu.running = saved_running && completed;
+    ret
 }
 
 #[inline]

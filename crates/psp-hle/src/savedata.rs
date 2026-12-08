@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::memory::PspMemory;
 
-const LOAD_NO_DATA: u32 = 0x8011_0307;
+pub(crate) const LOAD_NO_DATA: u32 = 0x8011_0307;
 const LOAD_ACCESS_ERROR: u32 = 0x8011_0305;
 const LOAD_BAD_PARAMS: u32 = 0x8011_0308;
 const SAVE_ACCESS_ERROR: u32 = 0x8011_0385;
@@ -288,6 +288,10 @@ mod tests {
         fs::write(root.join("ULJM05800").join("MHP3RD.BIN"), b"imported").unwrap();
         mem.write_bytes(buffer, b"next");
         assert_eq!(run(&mut mem, params, Some(&root), true), SAVE_ACCESS_ERROR);
+        assert_eq!(
+            fs::read(root.join("ULJM05800").join("MHP3RD.BIN.runtime")).unwrap(),
+            b"save"
+        );
         assert_eq!(run(&mut mem, params, Some(&root), false), 0);
         mem.write_u32(params + 0x30, 8);
         assert_eq!(run(&mut mem, params, Some(&root), false), 0);

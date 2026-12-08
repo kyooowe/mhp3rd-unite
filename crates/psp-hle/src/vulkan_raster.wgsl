@@ -1,0 +1,55 @@
+struct VertexInput {
+    @location(0) position: vec4<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) flags: u32,
+    @location(4) alpha_test: u32,
+}
+
+struct FragmentInput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(linear) color: vec4<f32>,
+    @location(2) @interpolate(flat) flags: u32,
+    @location(3) @interpolate(flat) alpha_test: u32,
+}
+
+@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var image_sampler: sampler;
+
+@vertex
+fn vertex_main(v: VertexInput) -> FragmentInput {
+    return FragmentInput(v.position, v.uv, v.color, v.flags, v.alpha_test);
+}
+
+fn alpha_pass(alpha: u32, reference: u32, condition: u32) -> bool {
+    switch condition {
+        case 0u: { return false; }
+        case 1u: { return true; }
+        case 2u: { return alpha == reference; }
+        case 3u: { return alpha != reference; }
+        case 4u: { return alpha < reference; }
+        case 5u: { return alpha <= reference; }
+        case 6u: { return alpha > reference; }
+        default: { return alpha >= reference; }
+    }
+}
+
+@fragment
+fn fragment_main(input: FragmentInput) -> @location(0) vec4<f32> {
+    var color = input.color;
+    if (input.flags & 1u) != 0u {
+        let texel = textureSampleLevel(image, image_sampler, input.uv, 0.0);
+        if (input.flags & 2u) != 0u {
+            color = texel;
+        } else {
+            color *= vec4(texel.rgb, select(1.0, texel.a, (input.flags & 4u) != 0u));
+        }
+    }
+    let mask = (input.alpha_test >> 16u) & 255u;
+    let reference = (input.alpha_test >> 8u) & mask;
+    if !alpha_pass(u32(round(clamp(color.a, 0.0, 1.0) * 255.0)) & mask, reference, input.alpha_test & 7u) {
+        discard;
+    }
+    return color;
+}

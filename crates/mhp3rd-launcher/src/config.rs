@@ -23,7 +23,36 @@ pub enum FpsTarget {
     Fps30,
     Fps60,
     Fps120,
+    Fps144,
+    Fps165,
+    Fps180,
     Uncapped,
+}
+
+impl FpsTarget {
+    pub fn frame_interval_us(self) -> u64 {
+        match self {
+            Self::Fps30 => 33_333,
+            Self::Fps60 => 16_667,
+            Self::Fps120 => 8_333,
+            Self::Fps144 => 6_944,
+            Self::Fps165 => 6_061,
+            Self::Fps180 => 5_556,
+            Self::Uncapped => 0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fps30 => "30 FPS",
+            Self::Fps60 => "60 FPS (Best Experience)",
+            Self::Fps120 => "120 FPS",
+            Self::Fps144 => "144 FPS",
+            Self::Fps165 => "165 FPS",
+            Self::Fps180 => "180 FPS",
+            Self::Uncapped => "Uncapped",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +125,7 @@ pub struct LauncherConfig {
     pub fullscreen: bool,
     pub window_mode: Option<WindowMode>,
     pub vsync: bool,
+    pub vulkan: bool,
     pub fps_target: FpsTarget,
     pub aspect_ratio: AspectRatio,
     pub right_stick_camera: bool,
@@ -120,7 +150,8 @@ impl Default for LauncherConfig {
             fullscreen: false,
             window_mode: None,
             vsync: true,
-            fps_target: FpsTarget::Uncapped,
+            vulkan: true,
+            fps_target: FpsTarget::Fps60,
             aspect_ratio: AspectRatio::Native16x9,
             right_stick_camera: true,
             target_camera_lock: true,
@@ -143,7 +174,6 @@ impl LauncherConfig {
             WindowMode::Windowed
         })
     }
-
 
     pub fn config_path() -> PathBuf {
         PathBuf::from("mhp3rd-unite.toml")
