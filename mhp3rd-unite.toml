@@ -1,5 +1,6 @@
 iso_path = 'C:\Users\johnm\Downloads\Monster Hunter\iso\Monster Hunter Portable 3rd HD ver.iso'
 resolution_scale = 4
+adaptive_resolution = false
 msaa_samples = 4
 anisotropic_filtering = 8
 fullscreen = false
@@ -14,7 +15,7 @@ master_volume = 1.0
 bgm_volume = 0.8500000238418579
 sfx_volume = 1.0
 enabled_mods = []
-total_playtime_secs = 8749
+total_playtime_secs = 10491
 
 [controls]
 invert_camera_y = false

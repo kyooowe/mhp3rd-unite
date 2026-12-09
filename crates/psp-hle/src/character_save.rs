@@ -519,6 +519,7 @@ pub(crate) struct CharacterSaveFlow {
     choice_moved: bool,
     automatic_write: bool,
     progress_screen: bool,
+    notice_screen: bool,
 }
 
 impl CharacterSaveFlow {
@@ -569,6 +570,10 @@ impl CharacterSaveFlow {
         self.progress_screen
     }
 
+    pub(crate) fn is_memory_stick_screen(&self) -> bool {
+        self.progress_screen || self.notice_screen
+    }
+
     pub(crate) fn advance(
         &mut self,
         mut cues: ConfirmationCues,
@@ -580,15 +585,16 @@ impl CharacterSaveFlow {
         if rendered {
             self.progress_screen =
                 cues.shows(Prompt::CheckingMemoryStick) || cues.shows(Prompt::WritingSave);
+            self.notice_screen = cues.shows(Prompt::MemoryStickNotice);
+            if !self.notice_screen {
+                self.notice_cooldown = 0;
+            }
         }
         self.save_prompt_age = self.save_prompt_age.saturating_sub(1);
         self.notice_cooldown = self.notice_cooldown.saturating_sub(1);
         if cues.shows(Prompt::SaveCharacter) {
             self.save_prompt_age = 120;
             self.automatic_write = false;
-        }
-        if !cues.shows(Prompt::MemoryStickNotice) {
-            self.notice_cooldown = 0;
         }
         if self.pulse_frames > 0 {
             self.pulse_frames -= 1;
@@ -611,6 +617,16 @@ impl CharacterSaveFlow {
                 }
                 Stage::StartGame if cues.shows(Prompt::StartGame) => self.stage = Stage::Idle,
                 _ => {}
+            }
+            return;
+        }
+        if cues.shows(Prompt::MemoryStickNotice) {
+            if self.notice_cooldown == 0 {
+                self.press(CONFIRM);
+                self.notice_cooldown = 20;
+                if matches!(self.stage, Stage::ContinueNotice) {
+                    self.stage = Stage::Idle;
+                }
             }
             return;
         }
@@ -637,13 +653,6 @@ impl CharacterSaveFlow {
             }
             Stage::StartGame if cues.shows(Prompt::StartGame) => {
                 self.confirm_yes(&cues, 0, Stage::ContinueNotice);
-            }
-            Stage::ContinueNotice | Stage::Idle | Stage::ConfirmSelectedEmptySlot
-                if cues.shows(Prompt::MemoryStickNotice) && self.notice_cooldown == 0 =>
-            {
-                self.press(CONFIRM);
-                self.notice_cooldown = 20;
-                self.stage = Stage::Idle;
             }
             _ => {}
         }
@@ -811,6 +820,7 @@ mod tests {
         );
         flow.advance(checking, 0, None, true);
         assert!(flow.can_speed_up());
+        assert!(flow.is_memory_stick_screen());
         assert_eq!(flow.buttons(), 0);
 
         // Continue's shifted-y notice ("Character selected." pushes body lines down by 8px)
@@ -834,7 +844,12 @@ mod tests {
         observe_line(&mut notice, 170, 183, "Press \u{25CB} to continue", 0xffff_ffff);
         flow.advance(notice, 0, None, true);
         assert!(!flow.can_speed_up());
+        assert!(flow.is_memory_stick_screen());
         assert_eq!(flow.buttons(), CONFIRM);
+        flow.advance(ConfirmationCues::default(), 0, None, false);
+        assert!(flow.is_memory_stick_screen());
+        flow.advance(cue(Prompt::ChooseSlot), 0, None, true);
+        assert!(!flow.is_memory_stick_screen());
     }
 
     #[test]
@@ -848,6 +863,7 @@ mod tests {
         flow.advance(splash, 0, None, true);
         assert_eq!(flow.buttons(), 0);
         assert!(!flow.can_speed_up());
+        assert!(!flow.is_memory_stick_screen());
 
         // "Saving..." Memory Stick progress screen speeds up in Stage::Idle (in-game / Continue).
         let mut saving = ConfirmationCues::default();

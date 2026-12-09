@@ -6,14 +6,41 @@ use std::sync::{
 
 use wgpu as gpu;
 
-use super::{use_linear_texture_filter, Draw3DState, QueuedTriangle, UpscaledTexture};
+use super::{use_linear_texture_filter, Draw3DState, MotionKey, QueuedTriangle, UpscaledTexture};
+
+#[path = "geometry_interpolation.rs"]
+mod geometry_interpolation;
+pub use geometry_interpolation::{GeometryFrame, GeometryPresenter};
+
+#[path = "vulkan_presentation.rs"]
+mod presentation;
+use presentation::PresentationBlitter;
+pub use presentation::VulkanFrame;
+
+static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serialize wgpu/Vulkan submissions between the emulation worker and the UI presenter.
+pub(super) fn lock_gpu() -> std::sync::MutexGuard<'static, ()> {
+    GPU_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 const COLOR: gpu::TextureFormat = gpu::TextureFormat::Rgba8Unorm;
 const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth16Unorm;
 const VERTEX_ATTRIBUTES: [gpu::VertexAttribute; 5] = gpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Unorm8x4, 3 => Uint32, 4 => Uint32];
+const MOTION_ATTRIBUTES: [gpu::VertexAttribute; 3] =
+    gpu::vertex_attr_array![5 => Float32x4, 6 => Float32x2, 7 => Float32x4];
 
 pub(super) type FbKey = (u32, u32, u32);
 pub(super) type ZKey = (u32, u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VulkanFrameStatus {
+    Unavailable,
+    Clearing,
+    Ready(u64),
+}
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct PipelineKey {
@@ -32,7 +59,8 @@ struct Draw {
 }
 
 struct Image {
-    bindings: [gpu::BindGroup; 8],
+    view: gpu::TextureView,
+    bindings: [Option<gpu::BindGroup>; 8],
 }
 
 struct ColorTarget {
@@ -41,6 +69,7 @@ struct ColorTarget {
     size: gpu::Extent3d,
     gpu_valid: bool,
     pending_clear: Option<u32>,
+    revision: u64,
 }
 
 struct DepthTarget {
@@ -65,6 +94,8 @@ pub(super) struct VulkanRaster {
     samplers: [gpu::Sampler; 8],
     pipelines: HashMap<PipelineKey, gpu::RenderPipeline>,
     images: HashMap<u64, Image>,
+    live_ids: HashSet<u64>,
+    tex_by_id: HashMap<u64, usize>,
     vertices: Vec<u32>,
     vertex_buffer: gpu::Buffer,
     draws: Vec<(Draw, u32)>,
@@ -72,10 +103,22 @@ pub(super) struct VulkanRaster {
     depth_targets: HashMap<ZKey, DepthTarget>,
     readback: Option<ReadbackBuffer>,
     failed: Arc<AtomicBool>,
+    capture: bool,
+    recorded: HashMap<FbKey, GeometryFrame>,
+    presentation: Option<PresentationBlitter>,
+    color_revision: u64,
 }
 
-impl VulkanRaster {
-    pub(super) fn new() -> Result<(Self, String), String> {
+/// Vulkan objects that can be shared with a host window on the same adapter.
+pub struct VulkanDevice {
+    pub instance: gpu::Instance,
+    pub adapter: gpu::Adapter,
+    pub device: gpu::Device,
+    pub queue: gpu::Queue,
+}
+
+impl VulkanDevice {
+    pub fn new() -> Result<Self, String> {
         let instance = gpu::Instance::new(&gpu::InstanceDescriptor {
             backends: gpu::Backends::VULKAN,
             ..Default::default()
@@ -107,6 +150,23 @@ impl VulkanRaster {
             None,
         ))
         .map_err(|error| error.to_string())?;
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+        })
+    }
+}
+
+impl VulkanRaster {
+    pub(super) fn new() -> Result<(Self, String), String> {
+        let shared = VulkanDevice::new()?;
+        let name = shared.adapter.get_info().name;
+        Ok((Self::on_device(shared.device, shared.queue)?, name))
+    }
+
+    pub(super) fn on_device(device: gpu::Device, queue: gpu::Queue) -> Result<Self, String> {
         device.push_error_scope(gpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("PSP triangle shaders"),
@@ -180,14 +240,20 @@ impl VulkanRaster {
             failed,
             pipelines: HashMap::new(),
             images: HashMap::new(),
+            live_ids: HashSet::new(),
+            tex_by_id: HashMap::new(),
             vertices: Vec::new(),
             draws: Vec::new(),
             color_targets: HashMap::new(),
             depth_targets: HashMap::new(),
             readback: None,
+            capture: false,
+            recorded: HashMap::new(),
+            presentation: None,
+            color_revision: 0,
         };
         raster.upload_image(0, 1, 1, &[u32::MAX]);
-        Ok((raster, info.name))
+        Ok(raster)
     }
 
     pub(super) fn supports_state(state: &Draw3DState) -> bool {
@@ -197,24 +263,88 @@ impl VulkanRaster {
     pub(super) fn clear_targets(&mut self) {
         self.color_targets.clear();
         self.depth_targets.clear();
+        self.recorded.clear();
     }
 
     pub(super) fn clear_color_targets(&mut self) {
         self.color_targets.clear();
+        self.recorded.clear();
     }
 
     pub(super) fn retain_color_targets<F: FnMut(&FbKey) -> bool>(&mut self, mut keep: F) {
         self.color_targets.retain(|key, _| keep(key));
+        self.recorded
+            .retain(|key, _| self.color_targets.contains_key(key));
+    }
+
+    pub(super) fn geometry_presenter(&self) -> GeometryPresenter {
+        GeometryPresenter::new(self)
+    }
+
+    pub(super) fn capture_geometry(&mut self, enabled: bool) {
+        self.capture = enabled;
+        if !enabled {
+            self.recorded.clear();
+        }
+    }
+
+    pub(super) fn capturing(&self) -> bool {
+        self.capture
+    }
+
+    pub(super) fn take_geometry_frame(&mut self, key: FbKey) -> Option<GeometryFrame> {
+        self.recorded
+            .remove(&key)
+            .filter(GeometryFrame::supports_interpolation)
+    }
+
+    pub(super) fn has_loading_frame(&self, key: FbKey) -> bool {
+        self.recorded
+            .get(&key)
+            .is_some_and(GeometryFrame::is_loading_frame)
+    }
+
+    pub(super) fn present_color(&mut self, key: FbKey) -> Option<Arc<VulkanFrame>> {
+        let _gpu = lock_gpu();
+        let target = self.color_targets.get(&key)?;
+        if !target.gpu_valid
+            || target.pending_clear.is_some()
+            || self.failed.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let presentation = self
+            .presentation
+            .get_or_insert_with(|| PresentationBlitter::new(&self.device));
+        let frame =
+            presentation.encode(&self.device, &mut encoder, &target.view, target.size, None);
+        self.queue.submit([encoder.finish()]);
+        Some(frame)
+    }
+
+    pub(super) fn frame_status(&self, key: FbKey) -> VulkanFrameStatus {
+        match self.color_targets.get(&key) {
+            Some(target) if target.pending_clear.is_some() => VulkanFrameStatus::Clearing,
+            Some(target) if target.gpu_valid && target.revision != 0 => {
+                VulkanFrameStatus::Ready(target.revision)
+            }
+            _ => VulkanFrameStatus::Unavailable,
+        }
     }
 
     pub(super) fn set_color_clear(&mut self, fb_key: FbKey, scale: usize, color: u32) {
+        let _gpu = lock_gpu();
+        self.recorded.remove(&fb_key);
         let size = extent(480 * scale as u32, 272 * scale as u32);
         let target = ensure_color_target(&self.device, &mut self.color_targets, fb_key, size);
         target.gpu_valid = true;
         target.pending_clear = Some(color);
+        target.revision = 0;
     }
 
     pub(super) fn set_depth_clear(&mut self, z_key: ZKey, scale: usize, depth: u16) {
+        let _gpu = lock_gpu();
         let size = extent(480 * scale as u32, 272 * scale as u32);
         let target = ensure_depth_target(&self.device, &mut self.depth_targets, z_key, size);
         target.gpu_valid = true;
@@ -227,6 +357,10 @@ impl VulkanRaster {
         pixels: &mut [u32],
         keep_gpu_valid: bool,
     ) -> bool {
+        let _gpu = lock_gpu();
+        if !keep_gpu_valid {
+            self.recorded.remove(&fb_key);
+        }
         let Some(target) = self.color_targets.get_mut(&fb_key) else {
             return true;
         };
@@ -278,6 +412,7 @@ impl VulkanRaster {
         depth: &mut [u16],
         keep_gpu_valid: bool,
     ) -> bool {
+        let _gpu = lock_gpu();
         let Some(target) = self.depth_targets.get_mut(&z_key) else {
             return true;
         };
@@ -329,32 +464,15 @@ impl VulkanRaster {
         byte_len: u64,
         copy: F,
     ) -> bool {
-        if self.failed.load(Ordering::Relaxed) {
-            return false;
-        }
-        let readback = &self.readback.as_ref().unwrap().buffer;
-        let submission = self.queue.submit([encoder.finish()]);
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        readback
-            .slice(..byte_len)
-            .map_async(gpu::MapMode::Read, move |result| {
-                let _ = tx.send(result);
-            });
-        let _ = self
-            .device
-            .poll(gpu::Maintain::WaitForSubmissionIndex(submission));
-        if !matches!(rx.recv(), Ok(Ok(()))) {
-            self.failed.store(true, Ordering::Relaxed);
-            return false;
-        }
-        {
-            let mapped = readback.slice(..byte_len).get_mapped_range();
-            if !self.failed.load(Ordering::Relaxed) {
-                copy(&mapped);
-            }
-        }
-        readback.unmap();
-        !self.failed.load(Ordering::Relaxed)
+        submit_and_read(
+            &self.device,
+            &self.queue,
+            &self.failed,
+            &self.readback.as_ref().unwrap().buffer,
+            encoder,
+            byte_len,
+            copy,
+        )
     }
 
     fn upload_image(&mut self, id: u64, width: u32, height: u32, pixels: &[u32]) {
@@ -372,23 +490,39 @@ impl VulkanRaster {
             size,
         );
         let view = image.create_view(&Default::default());
-        let bindings = std::array::from_fn(|i| {
-            self.device.create_bind_group(&gpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.image_layout,
-                entries: &[
-                    gpu::BindGroupEntry {
-                        binding: 0,
-                        resource: gpu::BindingResource::TextureView(&view),
+        self.images.insert(
+            id,
+            Image {
+                view,
+                bindings: std::array::from_fn(|_| None),
+            },
+        );
+    }
+
+    fn ensure_image_binding(&mut self, id: u64, sampler: usize) {
+        let layout = &self.image_layout;
+        let sampler_obj = &self.samplers[sampler];
+        let device = &self.device;
+        if let Some(image) = self.images.get_mut(&id) {
+            if image.bindings[sampler].is_none() {
+                image.bindings[sampler] = Some(device.create_bind_group(
+                    &gpu::BindGroupDescriptor {
+                        label: None,
+                        layout,
+                        entries: &[
+                            gpu::BindGroupEntry {
+                                binding: 0,
+                                resource: gpu::BindingResource::TextureView(&image.view),
+                            },
+                            gpu::BindGroupEntry {
+                                binding: 1,
+                                resource: gpu::BindingResource::Sampler(sampler_obj),
+                            },
+                        ],
                     },
-                    gpu::BindGroupEntry {
-                        binding: 1,
-                        resource: gpu::BindingResource::Sampler(&self.samplers[i]),
-                    },
-                ],
-            })
-        });
-        self.images.insert(id, Image { bindings });
+                ));
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -406,7 +540,7 @@ impl VulkanRaster {
         if self.failed.load(Ordering::Relaxed) {
             return false;
         }
-        // Check the entire batch before submitting. The caller can replay it on the CPU.
+        // Check the entire batch before locking/submitting. The caller can replay it on the CPU.
         let Some(pipelines) = states.iter().map(pipeline_key).collect::<Option<Vec<_>>>() else {
             return false;
         };
@@ -416,17 +550,10 @@ impl VulkanRaster {
         }
         self.vertices.clear();
         self.draws.clear();
-        let live: HashSet<_> = textures.iter().map(|t| t.id).collect();
-        self.images.retain(|id, _| *id == 0 || live.contains(id));
 
         for tri in triangles {
             let state = &states[tri.batch_idx];
             let texture = state.upscaled_idx.map(|i| &textures[i]);
-            if let Some(tex) = texture {
-                if !self.images.contains_key(&tex.id) {
-                    self.upload_image(tex.id, tex.width, tex.height, &tex.pixels);
-                }
-            }
             let linear = use_linear_texture_filter(
                 state.tex_filter,
                 [tri.v0, tri.v1, tri.v2],
@@ -475,10 +602,41 @@ impl VulkanRaster {
                 self.draws.push((draw, end));
             }
         }
+
+        let _gpu = lock_gpu();
+        if self.failed.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.images.len() > textures.len() + 64 {
+            self.live_ids.clear();
+            self.live_ids.extend(textures.iter().map(|t| t.id));
+            let live = &self.live_ids;
+            self.images.retain(|id, _| *id == 0 || live.contains(id));
+        }
+        let missing_any_tex = self.draws.iter().any(|(d, _)| !self.images.contains_key(&d.texture));
+        if missing_any_tex {
+            self.tex_by_id.clear();
+            for (idx, tex) in textures.iter().enumerate() {
+                self.tex_by_id.insert(tex.id, idx);
+            }
+            for i in 0..self.draws.len() {
+                let tex_id = self.draws[i].0.texture;
+                if !self.images.contains_key(&tex_id) {
+                    if let Some(&idx) = self.tex_by_id.get(&tex_id) {
+                        let tex = &textures[idx];
+                        self.upload_image(tex.id, tex.width, tex.height, &tex.pixels);
+                    }
+                }
+            }
+        }
+        for i in 0..self.draws.len() {
+            let d = self.draws[i].0;
+            self.ensure_image_binding(d.texture, d.sampler);
+        }
         for key in pipelines {
-            self.pipelines
-                .entry(key)
-                .or_insert_with(|| make_pipeline(&self.device, &self.layout, &self.shader, key));
+            self.pipelines.entry(key).or_insert_with(|| {
+                make_pipeline(&self.device, &self.layout, &self.shader, key, false)
+            });
         }
 
         let vertex_data: &[u8] = bytemuck::cast_slice(&self.vertices);
@@ -553,7 +711,13 @@ impl VulkanRaster {
             let mut first = 0;
             for &(draw, end) in &self.draws {
                 pass.set_pipeline(&self.pipelines[&draw.pipeline]);
-                pass.set_bind_group(0, &self.images[&draw.texture].bindings[draw.sampler], &[]);
+                pass.set_bind_group(
+                    0,
+                    self.images[&draw.texture].bindings[draw.sampler]
+                        .as_ref()
+                        .expect("draw sampler binding was prepared"),
+                    &[],
+                );
                 let [x, y, w, h] = draw.scissor;
                 pass.set_scissor_rect(
                     x * scale as u32,
@@ -567,9 +731,60 @@ impl VulkanRaster {
         }
         self.queue.submit([encoder.finish()]);
         color_target.gpu_valid = true;
+        if self.draws.iter().any(|(draw, _)| draw.pipeline.color_write) {
+            self.color_revision = self.color_revision.wrapping_add(1);
+            color_target.revision = self.color_revision;
+        }
         depth_target.gpu_valid = true;
+        if self.capture {
+            let recorded = if matches!(color_load, gpu::LoadOp::Clear(_)) {
+                self.recorded.remove(&fb_key);
+                Some(GeometryFrame::new(size, z_key))
+            } else {
+                self.recorded.remove(&fb_key)
+            };
+            if let Some(mut frame) = recorded {
+                if frame.record(z_key, color_load, depth_load, self, triangles) {
+                    self.recorded.insert(fb_key, frame);
+                }
+            }
+        }
         !self.failed.load(Ordering::Relaxed)
     }
+}
+
+fn submit_and_read(
+    device: &gpu::Device,
+    queue: &gpu::Queue,
+    failed: &AtomicBool,
+    readback: &gpu::Buffer,
+    encoder: gpu::CommandEncoder,
+    byte_len: u64,
+    copy: impl FnOnce(&[u8]),
+) -> bool {
+    if failed.load(Ordering::Relaxed) {
+        return false;
+    }
+    let submission = queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    readback
+        .slice(..byte_len)
+        .map_async(gpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+    let _ = device.poll(gpu::Maintain::WaitForSubmissionIndex(submission));
+    if !matches!(rx.recv(), Ok(Ok(()))) {
+        failed.store(true, Ordering::Relaxed);
+        return false;
+    }
+    {
+        let mapped = readback.slice(..byte_len).get_mapped_range();
+        if !failed.load(Ordering::Relaxed) {
+            copy(&mapped);
+        }
+    }
+    readback.unmap();
+    !failed.load(Ordering::Relaxed)
 }
 
 fn ensure_color_target<'a>(
@@ -587,7 +802,8 @@ fn ensure_color_target<'a>(
     targets.entry(key).or_insert_with(|| {
         let usage = gpu::TextureUsages::RENDER_ATTACHMENT
             | gpu::TextureUsages::COPY_DST
-            | gpu::TextureUsages::COPY_SRC;
+            | gpu::TextureUsages::COPY_SRC
+            | gpu::TextureUsages::TEXTURE_BINDING;
         let texture = make_texture(device, size, COLOR, usage);
         let view = texture.create_view(&Default::default());
         ColorTarget {
@@ -596,6 +812,7 @@ fn ensure_color_target<'a>(
             size,
             gpu_valid: false,
             pending_clear: None,
+            revision: 0,
         }
     })
 }
@@ -708,20 +925,33 @@ fn make_pipeline(
     layout: &gpu::PipelineLayout,
     shader: &gpu::ShaderModule,
     key: PipelineKey,
+    interpolated: bool,
 ) -> gpu::RenderPipeline {
     use gpu::CompareFunction as C;
+    let buffers = [
+        gpu::VertexBufferLayout {
+            array_stride: 36,
+            step_mode: gpu::VertexStepMode::Vertex,
+            attributes: &VERTEX_ATTRIBUTES,
+        },
+        gpu::VertexBufferLayout {
+            array_stride: 40,
+            step_mode: gpu::VertexStepMode::Vertex,
+            attributes: &MOTION_ATTRIBUTES,
+        },
+    ];
     device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
         label: None,
         layout: Some(layout),
         vertex: gpu::VertexState {
             module: shader,
-            entry_point: Some("vertex_main"),
+            entry_point: Some(if interpolated {
+                "vertex_interpolated"
+            } else {
+                "vertex_main"
+            }),
             compilation_options: Default::default(),
-            buffers: &[gpu::VertexBufferLayout {
-                array_stride: 36,
-                step_mode: gpu::VertexStepMode::Vertex,
-                attributes: &VERTEX_ATTRIBUTES,
-            }],
+            buffers: &buffers[..if interpolated { 2 } else { 1 }],
         },
         fragment: Some(gpu::FragmentState {
             module: shader,
@@ -893,6 +1123,7 @@ mod tests {
                 sy1: 90,
                 inv_area: -1.0 / 6400.0,
                 batch_idx: 0,
+                motion_key: None,
             }
         };
         let fb_key = (0x0400_0000, 512, 3);
@@ -966,12 +1197,14 @@ mod tests {
                 sy1: 90,
                 inv_area: -1.0 / 6400.0,
                 batch_idx: 0,
+                motion_key: None,
             }
         };
         let fb_key = (0x0400_0000, 512, 3);
         let z_key = (0x0408_8000, 512);
         gpu.set_color_clear(fb_key, 1, 0xff11_2233);
         gpu.set_depth_clear(z_key, 1, u16::MAX);
+        assert_eq!(gpu.frame_status(fb_key), VulkanFrameStatus::Clearing);
         // Pass 1: draw near green triangle.
         assert!(gpu.draw(
             1,
@@ -983,6 +1216,9 @@ mod tests {
             &pixels,
             &depth
         ));
+        let VulkanFrameStatus::Ready(first_revision) = gpu.frame_status(fb_key) else {
+            panic!("color draw should complete the target");
+        };
         // Pass 2 (no readback between passes): draw far red triangle overlapping it, plus offset blue triangle.
         assert!(gpu.draw(
             1,
@@ -998,8 +1234,40 @@ mod tests {
             &depth
         ));
         assert!(gpu.readback_color(fb_key, &mut pixels, true));
+        assert!(
+            matches!(gpu.frame_status(fb_key), VulkanFrameStatus::Ready(revision) if revision > first_revision)
+        );
         assert_eq!(pixels[0], 0xff11_2233);
         assert_eq!(pixels[20 * 480 + 20], 0xff00_ff00);
         assert_eq!(pixels[20 * 480 + 210], 0xffff_0000);
+
+        gpu.capture_geometry(true);
+        let record = |gpu: &mut VulkanRaster, x, overlay_color| {
+            gpu.set_color_clear(fb_key, 1, 0xff00_0000);
+            gpu.set_depth_clear(z_key, 1, u16::MAX);
+            let mut world = triangle(x, 100.0, 0xff00_ff00);
+            world.motion_key = Some(MotionKey::World(1));
+            let overlay = triangle(320.0, 100.0, overlay_color);
+            assert!(gpu.draw(
+                1,
+                fb_key,
+                z_key,
+                &[world, overlay],
+                &[state],
+                &[],
+                &pixels,
+                &depth
+            ));
+            gpu.take_geometry_frame(fb_key).unwrap()
+        };
+        let mut old = record(&mut gpu, 10.0, 0xffff_0000);
+        let new = record(&mut gpu, 90.0, 0xff00_00ff);
+        assert!(old.match_next(&new));
+        let mut presenter = gpu.geometry_presenter();
+        assert!(presenter.render(&old, 0.5, 1, &mut pixels));
+        assert_eq!(pixels[20 * 480 + 55], 0xff00_ff00);
+        assert_eq!(pixels[20 * 480 + 115], 0xff00_ff00);
+        assert_eq!(pixels[20 * 480 + 20], 0xff00_0000);
+        assert_eq!(pixels[20 * 480 + 330], 0xffff_0000);
     }
 }

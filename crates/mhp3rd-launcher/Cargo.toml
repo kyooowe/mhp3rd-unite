@@ -11,7 +11,7 @@ allegrex = { path = "../allegrex" }
 psp-hle = { path = "../psp-hle" }
 serde.workspace = true
 toml.workspace = true
-eframe.workspace = true
+eframe = { workspace = true, features = ["wgpu"] }
 egui.workspace = true
 rfd.workspace = true
 image.workspace = true

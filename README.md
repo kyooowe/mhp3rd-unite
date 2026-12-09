@@ -51,6 +51,8 @@ mhp3rd-unite/
     │   │   ├── nid.rs                  # PSP syscall/NID HLE, thread sync & font rendering
     │   │   ├── ge.rs                   # GE command processor, 1x–8x scaling & Vulkan bridge
     │   │   ├── vulkan_raster.rs        # wgpu/Vulkan GPU-resident 3D/2D rasterizer
+    │   │   ├── vulkan_presentation.rs  # GPU snapshots for the game window
+    │   │   ├── geometry_interpolation.rs # Vulkan replay of intermediate geometry
     │   │   ├── vulkan_raster.wgsl      # WGSL vertex/fragment shaders
     │   │   ├── mpeg.rs                 # PSMF/MPEG opening movie & audio VBlank pacing
     │   │   ├── character_save.rs       # Character creation & Memory Stick save automation
@@ -66,6 +68,7 @@ mhp3rd-unite/
     └── mhp3rd-launcher/src/
         ├── main.rs                     # egui app, worker thread (1ms Win timer) & runtime viewport
         ├── config.rs                   # LauncherConfig, FpsTarget & keybindings
+        ├── frame_interpolation.rs      # Motion-compensated frame presentation
         ├── mods.rs                     # ./mods/ scanner
         ├── saves.rs                    # ./savedata/ manager
         └── screens/
@@ -76,7 +79,7 @@ mhp3rd-unite/
 
 - **ISO / CSO Picker & Drag-and-Drop**: Validates `PARAM.SFO` Disc IDs, previews `ICON0.PNG`, and caches extracted system/PRX files and `DATA.BIN` with a live progress bar.
 - **Built-in `~PSP` Decryption**: Automatically decrypts supported `EBOOT.BIN` executables into raw ELFs with no external tools required.
-- **Graphics & Display**: GPU-accelerated Vulkan 3D/2D rendering (`1x–8x` internal resolution with GPU-resident render targets), cached `Scale2x`/`Scale3x` texture upscaling, linear framebuffer presentation, custom window resolution, FPS target presets (`30 FPS`, `60 FPS (Best Experience)`, `120 FPS`, `144 FPS`, `165 FPS`, `180 FPS`, `Uncapped`) with 1 ms Windows timer pacing, Aspect Ratio (`16:9`, `21:9`, `Stretch`), Fullscreen/Borderless/Windowed, VSync, and keyboard HUD button prompts (`keyboard_prompts.rs`).
+- **Graphics & Display**: GPU-accelerated Vulkan 3D/2D rendering (`1x–8x` internal resolution with GPU-resident render targets), cached `Scale2x`/`Scale3x` texture upscaling, custom window resolution, `30 FPS` native presentation, motion-compensated `60`, `90`, and `120 FPS` presentation at normal game speed, fast-forward modes, 1 ms Windows timer pacing, Aspect Ratio (`16:9`, `21:9`, `Stretch`), Fullscreen/Borderless/Windowed, VSync, and keyboard HUD button prompts (`keyboard_prompts.rs`).
 - **Controls & Menu Navigation**: True right-stick analog camera, Target Camera toggle, interactive keyboard/gamepad remapping, plus Yukumo-themed menu hover highlight with Left-Click confirm (`Circle`) and Right-Click back (`Cross`) on 2D menu screens.
 - **Mods & Save Data**: Virtual `./mods/` folder scanner (`mod.toml` manifests) and `./savedata/` PSP/PPSSPP save import, export, and timestamped backups.
 - **Recomp Lab**: Timestamped Dev Logs, decrypted ELF & NID inspection, entry-point Rust lifting preview, and filterable ISO9660 file tree.
@@ -114,11 +117,17 @@ cargo run --release -p psp-hle --example new_game_smoke
 
 | Target / Mode | Status | Actual Behavior |
 | :--- | :--- | :--- |
-| **`60 FPS (Best Experience)`** *(Default)* | ✅ Fixed (1× Speed) | Paces PSP VBlank at **60 Hz** (`16,667 µs`). MHP3rd's own VBlank handler (`sub_intr(30,0)`) wakes the main thread via `sceKernelSleepThreadCB` / `sceKernelWakeupThread` every 2 VBlanks, yielding **30 rendered FPS at 1.0× normal PSP speed** (`~10–12 ms` avg work / `~5–6 ms` headroom at 4× Vulkan on RX 6600 XT). |
-| **True `60 FPS` (1× Normal Speed)** | ⏳ Planned / Next Up | Currently **not** implemented. MHP3rd natively renders gameplay at 30 FPS and ties animations/physics/timers to each frame; achieving **60 rendered FPS at 1× normal speed** requires a game-specific 60 FPS speed-patch (unlocking the 2-VBlank divider + halving per-frame step rates) and bringing full 4× CPU + Vulkan frame work under `16.6 ms`. |
-| **`90 FPS`** | ➖ Not a Preset | Not currently in `FpsTarget`. Pacing VBlanks at 90 Hz without a speed patch would run gameplay at **~45 FPS (~1.5× fast-forward)**. |
-| **`120 FPS` (and `144` / `165` / `180 FPS`)** | ✅ Enabled (Fast-Forward) | Available in Graphics settings (`8,333`–`5,556 µs` VBlank interval). Because MHP3rd updates per rendered frame without a speed patch, **120 Hz VBlank runs ~60 rendered FPS at ~2× speed**. |
-| **`Uncapped`** | ✅ Enabled (Fast-Forward) | Disables VBlank sleep (`interval_us = 0`) and runs as fast as the CPU MIPS interpreter + GPU finish (`~16–20 ms` per full gameplay frame at 4× Vulkan, i.e., **~50–58 FPS fast-forward** in 3D scenes and faster in menus). |
+| **`30 FPS`** | Native | A 60 Hz PSP clock preserves normal speed and presents the game's own frames. |
+| **`60 FPS`** *(Default)* | Interpolated | Targets 60 display frames per second at normal game speed. |
+| **`90 FPS` / `120 FPS`** | Interpolated | Targets 90 or 120 display frames per second at normal game speed. |
+| **`144` / `165` / `180 Hz Fast-Forward`** | Fast-forward | Increases the PSP VBlank rate and speeds up the game. |
+| **`Uncapped Fast-Forward`** | Fast-forward | Removes host pacing between guest VBlanks. |
+
+With Vulkan enabled, interpolation matches the game's triangles across frames and redraws their intermediate poses on the GPU. Animated menu artwork uses the same display clock, and HUD sprites in 3D scenes stay at their original poses. The software renderer uses image-based interpolation. Gameplay still uses its original simulation and render cadence, typically 30 rendered FPS. Interpolation adds up to one source frame of display latency and skips incompatible frame pairs, such as scene cuts. Internal resolution stays at the selected scale by default. Enable **Adaptive Resolution** in Graphics to let the runtime lower it under load. Achievable display rates depend on display refresh, VSync, and available CPU/GPU time.
+
+The Vulkan renderer and game window share a GPU device. The window samples completed GPU snapshots of original and interpolated frames directly. Movies and software rendering use the framebuffer transfer path.
+
+The game's animated **Now Loading** screen also uses Vulkan interpolation at the selected 60, 90, or 120 FPS target. The renderer interpolates the rotating diamonds and leaves the lettering and background in place. Loading and game timing still follow the guest clock.
 
 ### Progress
 
@@ -133,9 +142,8 @@ cargo run --release -p psp-hle --example new_game_smoke
 | 2D Graphics, Upscaling & HUD Prompts | ✅ Done | `1x–8x` internal resolution scaling, cached `Scale2x`/`Scale3x` texture upscaling, L/R/D-pad/face keyboard glyph replacements (`keyboard_prompts.rs`) |
 | Fonts & Menu Text (`sceFont`) | ✅ Done | `Segoe UI Semibold` rendering, full-width ASCII (`0xFF01..=0xFF5E`) mapping, fixed launcher UTF-8 UI strings |
 | FMV Playback & Save Automation | ✅ Done | PSMF/MPEG video + audio VBlank pacing (`mpeg.rs`), New Game / Continue save-data flow (`character_save.rs`, `savedata.rs`), OSK name entry (`utility.rs`) |
-| Launcher & Frame Pacing (`mhp3rd-launcher`) | ✅ Done | `60 FPS (Best Experience)` default, `30/60/120/144/165/180/Uncapped` presets, Windows 1 ms timer (`timeBeginPeriod(1)` + spin tail), Vulkan resolution preservation |
-| True `60 FPS` (1× Speed) + CPU Speedup | 🚧 Next Up | MHP3rd 60 FPS speed-patch (1× speed at 60 rendered FPS) and reducing ~14.5 ms MIPS CPU frame time below `16.6 ms` |
-| `90 FPS` Option / Smooth Frame Pacing | ⏳ Planned | Optional 90 Hz preset evaluation or presentation/interpolation work after true 60 FPS speed-patch support |
+| Launcher & Frame Pacing (`mhp3rd-launcher`) | ✅ Done | Normal-speed 30/60/90/120 FPS modes, Vulkan geometry interpolation, separate fast-forward presets, and Windows 1 ms timer |
+| Native gameplay above 30 FPS | ⏳ Planned | Validate game-side animation, timers, and combat at higher render rates. |
 | Audio (`sceAudio` / `sceAtrac3plus`) | ⏳ Planned | Host audio output, BGM/SFX decoding, and launcher volume mixing |
 | Graphics Polish (MSAA / AF) | ⏳ Planned | UI settings wired in config; hardware MSAA and Anisotropic Filtering pending |
 | Ad-Hoc Multiplayer | ⏳ Planned | Local/relay `sceNetAdhoc` support for Gathering Hall |
@@ -144,7 +152,7 @@ cargo run --release -p psp-hle --example new_game_smoke
 
 | Area | Priority | Details |
 | :--- | :--- | :--- |
-| True `60 FPS` (1× Normal Speed) | High | Implement MHP3rd (`NPJB40001`) 60 FPS step-divider patch so 60 rendered FPS plays at 1× speed (unlocking `60` / `90` / `120` FPS without fast-forward), plus optimize MIPS CPU interpreter overhead (`< 16.6 ms` at 4×) |
+| Native high-FPS gameplay | High | Investigate game-side timing and reduce MIPS interpreter overhead at high internal resolutions. |
 | Audio (`sceAudio` / `Atrac3+`) | Medium | `sceAudio` host audio output, `sceAtrac3plus` BGM/SFX decoding, and volume mixing |
 | Graphics Polish | Medium | Hardware MSAA, Anisotropic Filtering, and further Vulkan shader/readback optimizations |
 | Ad-Hoc Multiplayer | Low | Local/relay `sceNetAdhoc` support for Gathering Hall multiplayer |

@@ -1,4 +1,5 @@
 mod config;
+mod frame_interpolation;
 mod mods;
 mod saves;
 
@@ -12,10 +13,13 @@ use std::time::{Duration, Instant};
 
 use config::{AspectRatio, FpsTarget, KeyBindings, LauncherConfig, WindowMode};
 use eframe::egui;
+use eframe::egui_wgpu;
+use frame_interpolation::FrameImage;
 use gilrs::{Axis, Button, Gilrs};
 use mods::ModEntry;
 use psp_elf::PspElf;
 use psp_hle::cpu::CpuState;
+use psp_hle::ge::VulkanFrameStatus;
 use psp_hle::memory::PspMemory;
 use psp_hle::nid::nid_name;
 use psp_iso::eboot::EbootFormat;
@@ -35,18 +39,31 @@ enum Tab {
 }
 
 enum ExtractProgress {
-    Step { current: usize, total: usize, label: String },
-    Done { count: usize, out_dir: PathBuf, decrypt_note: Option<String> },
+    Step {
+        current: usize,
+        total: usize,
+        label: String,
+    },
+    Done {
+        count: usize,
+        out_dir: PathBuf,
+        decrypt_note: Option<String>,
+    },
     Error(String),
 }
 
 struct SharedFramebuffer {
     size: [usize; 2],
     pixels: Vec<egui::Color32>,
+    vulkan: Option<Arc<psp_hle::ge::VulkanFrame>>,
     seq: u64,
+    captured: Instant,
+    interpolate: bool,
+    geometry: Option<psp_hle::ge::GeometryFrame>,
 }
 
 struct RuntimeShared {
+    direct_vulkan: bool,
     stop: AtomicBool,
     running: AtomicBool,
     pending_tap_buttons: AtomicU32,
@@ -55,7 +72,9 @@ struct RuntimeShared {
     ctrl_ly: AtomicU8,
     keyboard_prompts: Mutex<Option<psp_hle::ge::KeyboardPrompts>>,
     resolution_scale: AtomicU32,
+    adaptive_resolution: AtomicBool,
     frame_interval_us: AtomicU64,
+    capture_geometry: AtomicBool,
     frame_seq: AtomicU64,
     fb: Mutex<SharedFramebuffer>,
     repaint_ctx: Mutex<Option<(egui::Context, egui::ViewportId)>>,
@@ -66,6 +85,7 @@ struct RuntimeShared {
 impl RuntimeShared {
     fn new(running: bool, resolution_scale: u32, frame_interval_us: u64) -> Self {
         Self {
+            direct_vulkan: false,
             stop: AtomicBool::new(false),
             running: AtomicBool::new(running),
             pending_tap_buttons: AtomicU32::new(0),
@@ -74,12 +94,18 @@ impl RuntimeShared {
             ctrl_ly: AtomicU8::new(128),
             keyboard_prompts: Mutex::new(None),
             resolution_scale: AtomicU32::new(resolution_scale),
+            adaptive_resolution: AtomicBool::new(false),
             frame_interval_us: AtomicU64::new(frame_interval_us),
+            capture_geometry: AtomicBool::new(false),
             frame_seq: AtomicU64::new(0),
             fb: Mutex::new(SharedFramebuffer {
                 size: [480, 272],
                 pixels: vec![egui::Color32::from_rgb(10, 12, 16); 480 * 272],
+                vulkan: None,
                 seq: 0,
+                captured: Instant::now(),
+                interpolate: false,
+                geometry: None,
             }),
             repaint_ctx: Mutex::new(None),
             text_request: Mutex::new(None),
@@ -112,8 +138,7 @@ impl KeyboardTaps {
 struct RuntimeSession {
     shared: Arc<RuntimeShared>,
     worker: Option<JoinHandle<()>>,
-    fb_tex: Option<egui::TextureHandle>,
-    spare_pixels: Vec<egui::Color32>,
+    presentation: frame_interpolation::FrameInterpolation,
     gilrs: Option<Gilrs>,
     last_presented_seq: u64,
     window_mode_applied: Option<WindowMode>,
@@ -187,7 +212,11 @@ impl RenderResolution {
         let next = self.active + 1;
         let cheap_enough = !draws_3d
             || self.average_work * (next * next) < budget * (self.active * self.active) * 3 / 4;
-        self.fast_frames = if cheap_enough { self.fast_frames + 1 } else { 0 };
+        self.fast_frames = if cheap_enough {
+            self.fast_frames + 1
+        } else {
+            0
+        };
         if self.fast_frames >= 120 {
             self.active = if draws_3d { next } else { self.requested };
             self.fast_frames = 0;
@@ -262,6 +291,8 @@ fn spawn_emulation_worker(
             let mut last_publish_at = Instant::now();
             let mut last_list_count = u64::MAX;
             let mut last_fb_state: Option<(u32, u32, u32, usize)> = None;
+            let mut last_vulkan_revision = None;
+            let mut last_display_flip = 0;
             let mut last_fb_gens: Vec<u64> = Vec::new();
             let mut menu_fast_forward_frames = 0u8;
             let mut prev_menu_action_buttons = 0u32;
@@ -273,33 +304,46 @@ fn spawn_emulation_worker(
             let mut resolution = RenderResolution::default();
 
             while !shared.stop.load(Ordering::Relaxed) && cpu.running {
-                if let Some(prompts) = shared.keyboard_prompts.lock().ok().and_then(|mut slot| slot.take()) {
+                if let Some(prompts) = shared
+                    .keyboard_prompts
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take())
+                {
                     cpu.ge.set_keyboard_prompts(prompts);
                     menu_render_cooldown = 0;
                 }
                 let buttons = keyboard_taps.buttons_for_frame(&shared, cpu.osk.request.is_some());
-                if let Some((id, response)) = shared.text_response.lock().ok().and_then(|mut r| r.take()) {
+                if let Some((id, response)) =
+                    shared.text_response.lock().ok().and_then(|mut r| r.take())
+                {
                     cpu.osk.complete(&mut mem, id, response);
                 }
-                cpu.ctrl_buttons = buttons;
                 cpu.ctrl_lx = shared.ctrl_lx.load(Ordering::Relaxed);
                 cpu.ctrl_ly = shared.ctrl_ly.load(Ordering::Relaxed);
+                cpu.ctrl_buttons = buttons;
 
                 let action_bits = buttons & 0x0000_6008; // PSP_CIRCLE | PSP_CROSS | PSP_START
                 let rising_action = action_bits & !prev_menu_action_buttons;
                 prev_menu_action_buttons = action_bits;
-                if rising_action != 0 && on_title_menu {
+                let interpolation_enabled = shared.capture_geometry.load(Ordering::Relaxed);
+                if rising_action != 0 && on_title_menu && !interpolation_enabled {
                     menu_fast_forward_frames = 15;
                     on_title_menu = false;
                 }
 
                 let in_movie = cpu.is_playing_movie();
+                cpu.ge.capture_geometry(
+                    interpolation_enabled && !in_movie && cpu.osk.request.is_none(),
+                );
                 let selected_interval_us = shared.frame_interval_us.load(Ordering::Relaxed);
                 let requested_scale = shared.resolution_scale.load(Ordering::Relaxed).clamp(1, 8);
-                let scene_scale = if cpu.ge.vulkan_enabled() {
-                    requested_scale
-                } else {
+                let adaptive_resolution = shared.adaptive_resolution.load(Ordering::Relaxed);
+                let scene_scale = if adaptive_resolution {
                     resolution.scale(requested_scale)
+                } else {
+                    resolution = RenderResolution::default();
+                    requested_scale
                 };
                 let scale = if in_movie {
                     // The viewport already scales the movie on the GPU.
@@ -307,24 +351,25 @@ fn spawn_emulation_worker(
                 } else {
                     scene_scale
                 };
-                let buffer_native = !in_movie && scene_scale == 1
+                let buffer_native = !in_movie
+                    && scene_scale == 1
                     && (requested_scale > 1 || cpu.ge.vulkan_enabled());
                 mem.set_scaled_tracking(scale > 1 || buffer_native);
                 cpu.ge.set_render_resolution(scale, buffer_native);
                 let skip_static_menu = on_title_menu
+                    && !interpolation_enabled
                     && buttons == 0
                     && menu_render_cooldown > 0
                     && mem.read_u32(TITLE_MENU_ROW_ADDR) == rendered_title_menu_row;
                 let speed_up_save = !in_movie && buttons == 0 && cpu.can_speed_up_character_save();
                 let skip_save_frame = speed_up_save && save_render_cooldown > 0;
-                cpu.ge.skip_render =
-                    (in_movie && cpu.mpeg.skip_requested())
-                        || (!in_movie && (menu_fast_forward_frames > 0 || skip_static_menu || skip_save_frame));
+                cpu.ge.skip_render = (in_movie && cpu.mpeg.skip_requested())
+                    || (!in_movie
+                        && (menu_fast_forward_frames > 0 || skip_static_menu || skip_save_frame));
                 save_render_cooldown = if skip_save_frame {
                     save_render_cooldown - 1
                 } else if speed_up_save {
-                    // Render 1 initial frame on entering a Memory Stick progress screen,
-                    // then fast-forward headless frames (GE still scans confirmation cues).
+                    // Periodically resume rendering while GE scans the progress screen.
                     29
                 } else {
                     0
@@ -372,18 +417,25 @@ fn spawn_emulation_worker(
                 let scale_usize = cpu.ge.resolution_scale() as usize;
                 let fb_state = (fb, stride, fmt, scale_usize);
                 let mut fb_dirty = last_fb_state != Some(fb_state);
-                if !fb_dirty && !list_changed && mem.tracks_guest_writes() {
+                if !fb_dirty && mem.tracks_guest_writes() {
                     let bpp = if fmt == 3 { 4u32 } else { 2u32 };
                     let start = fb & 0x1fff_ffff;
                     let page_start = start & !4095;
-                    let end = start.saturating_add(stride.saturating_mul(272).saturating_mul(bpp).saturating_sub(1));
+                    let end = start.saturating_add(
+                        stride
+                            .saturating_mul(272)
+                            .saturating_mul(bpp)
+                            .saturating_sub(1),
+                    );
                     let page_end = end & !4095;
                     let page_count = ((page_end.saturating_sub(page_start)) / 4096) as usize + 1;
                     if last_fb_gens.len() != page_count {
                         fb_dirty = true;
                     } else {
                         for (i, &prev) in last_fb_gens.iter().enumerate() {
-                            if mem.page_generation(page_start.wrapping_add((i as u32) * 4096)) != prev {
+                            if mem.page_generation(page_start.wrapping_add((i as u32) * 4096))
+                                != prev
+                            {
                                 fb_dirty = true;
                                 break;
                             }
@@ -395,25 +447,60 @@ fn spawn_emulation_worker(
                     || fb_dirty
                     || (!mem.tracks_guest_writes() && cpu.vblank_wait);
                 let in_movie_now = cpu.is_playing_movie();
+                let memory_stick_screen = cpu.is_memory_stick_screen();
+                if memory_stick_screen {
+                    // A suppressed dialog must also stay out of the interpolation history.
+                    cpu.ge.take_geometry_frame(fb, stride, fmt);
+                }
                 let skipping_movie = in_movie_now && cpu.mpeg.skip_requested();
+                let direct = shared.direct_vulkan && !in_movie && !in_movie_now;
+                let frame_status = if direct {
+                    cpu.ge.vulkan_frame_status(fb, stride, fmt)
+                } else {
+                    VulkanFrameStatus::Unavailable
+                };
                 if !in_movie_now {
                     previous_movie_picture.clear();
                 }
                 let publish_due = if in_movie_now {
                     cpu.vblank_wait && !skipping_movie
                 } else {
-                    menu_fast_forward_frames == 0 && !skip_static_menu && !skip_save_frame
+                    !memory_stick_screen
+                        && menu_fast_forward_frames == 0
+                        && !skip_static_menu
+                        && !skip_save_frame
+                        && (!direct
+                            || cpu.vblank_wait
+                            || cpu.display_flip_count != last_display_flip)
                         && (last_list_count == u64::MAX
-                            || (content_changed
-                                && now.duration_since(last_publish_at)
-                                    >= Duration::from_micros(selected_interval_us.min(8_000))))
+                            || (frame_changed(
+                                frame_status,
+                                last_vulkan_revision,
+                                content_changed,
+                                fb_dirty,
+                                list_changed,
+                                now.duration_since(last_publish_at),
+                            ) && now.duration_since(last_publish_at)
+                                >= Duration::from_micros(selected_interval_us.min(8_000))))
                 };
                 if publish_due {
                     let size = [480 * scale_usize, 272 * scale_usize];
                     let total = size[0] * size[1];
-                    if let Some(surface) = cpu.ge.scaled_framebuffer(&mem, fb, stride, fmt) {
+                    let draws_3d = cpu.ge.non_through_prim_count != draws_before;
+                    let loading = interpolation_enabled
+                        && list_changed
+                        && cpu.ge.has_loading_frame(fb, stride, fmt);
+                    let vulkan = if direct && matches!(frame_status, VulkanFrameStatus::Ready(_)) {
+                        cpu.ge.vulkan_framebuffer(&mem, fb, stride, fmt)
+                    } else {
+                        None
+                    };
+                    if vulkan.is_some() {
                         scratch_pixels.clear();
-                        scratch_pixels.reserve(surface.len().saturating_sub(scratch_pixels.capacity()));
+                    } else if let Some(surface) = cpu.ge.scaled_framebuffer(&mem, fb, stride, fmt) {
+                        scratch_pixels.clear();
+                        scratch_pixels
+                            .reserve(surface.len().saturating_sub(scratch_pixels.capacity()));
                         scratch_pixels.extend(surface.iter().map(|&word| {
                             egui::Color32::from_rgb(
                                 word as u8,
@@ -426,7 +513,8 @@ fn spawn_emulation_worker(
                         for y in 0..272 {
                             let row_off = y as usize * 480;
                             for x in 0..480 {
-                                let word = psp_hle::ge::decode_fb_pixel(&mem, fb, stride, fmt, x, y);
+                                let word =
+                                    psp_hle::ge::decode_fb_pixel(&mem, fb, stride, fmt, x, y);
                                 scratch_pixels[row_off + x as usize] = egui::Color32::from_rgb(
                                     word as u8,
                                     (word >> 8) as u8,
@@ -438,41 +526,61 @@ fn spawn_emulation_worker(
                     if in_movie_now {
                         blend_movie_picture(&mut previous_movie_picture, &mut scratch_pixels);
                     }
+                    last_vulkan_revision = match (vulkan.is_some(), frame_status) {
+                        (true, VulkanFrameStatus::Ready(revision)) => Some(revision),
+                        _ => None,
+                    };
                     if mem.tracks_guest_writes() {
                         let bpp = if fmt == 3 { 4u32 } else { 2u32 };
                         let start = fb & 0x1fff_ffff;
                         let page_start = start & !4095;
-                        let end = start.saturating_add(stride.saturating_mul(272).saturating_mul(bpp).saturating_sub(1));
+                        let end = start.saturating_add(
+                            stride
+                                .saturating_mul(272)
+                                .saturating_mul(bpp)
+                                .saturating_sub(1),
+                        );
                         let page_end = end & !4095;
-                        let page_count = ((page_end.saturating_sub(page_start)) / 4096) as usize + 1;
+                        let page_count =
+                            ((page_end.saturating_sub(page_start)) / 4096) as usize + 1;
                         last_fb_gens.clear();
                         for i in 0..page_count {
-                            last_fb_gens.push(mem.page_generation(page_start.wrapping_add((i as u32) * 4096)));
+                            last_fb_gens.push(
+                                mem.page_generation(page_start.wrapping_add((i as u32) * 4096)),
+                            );
                         }
                     }
                     last_fb_state = Some(fb_state);
-                    on_title_menu = detect_title_menu(&scratch_pixels, size[0], scale_usize);
+                    on_title_menu = vulkan.is_none()
+                        && detect_title_menu(&scratch_pixels, size[0], scale_usize);
                     if on_title_menu && cpu.ge.pixels_written != pixels_before {
                         rendered_title_menu_row = mem.read_u32(TITLE_MENU_ROW_ADDR);
                         menu_render_cooldown = 15;
                     }
                     if let Ok(mut guard) = shared.fb.lock() {
                         std::mem::swap(&mut guard.pixels, &mut scratch_pixels);
+                        guard.vulkan = vulkan;
                         guard.size = size;
+                        guard.captured = now;
+                        guard.geometry = cpu.ge.take_geometry_frame(fb, stride, fmt);
+                        guard.interpolate = !in_movie
+                            && !in_movie_now
+                            && cpu.osk.request.is_none()
+                            && (draws_3d || loading || guard.geometry.is_some());
                         guard.seq = guard.seq.wrapping_add(1);
                         shared.frame_seq.store(guard.seq, Ordering::Release);
                     }
                     if let Ok(slot) = shared.repaint_ctx.lock() {
                         if let Some((ctx, vp_id)) = slot.as_ref() {
                             ctx.request_repaint_of(*vp_id);
-                            ctx.request_repaint_of(egui::ViewportId::ROOT);
                         }
                     }
                     last_list_count = cpu.ge.list_count;
+                    last_display_flip = cpu.display_flip_count;
                     last_publish_at = now;
                 }
 
-                if !in_movie && !in_movie_now && !cpu.ge.skip_render && !cpu.ge.vulkan_enabled() {
+                if adaptive_resolution && !in_movie && !in_movie_now && !cpu.ge.skip_render {
                     let budget_us = if selected_interval_us == 0 {
                         16_667
                     } else {
@@ -493,7 +601,8 @@ fn spawn_emulation_worker(
                     } else {
                         selected_interval_us
                     };
-                    if interval_us > 0 && !skipping_movie
+                    if interval_us > 0
+                        && !skipping_movie
                         && (in_movie_now || (menu_fast_forward_frames == 0 && !speed_up_save))
                     {
                         let iv = Duration::from_micros(interval_us);
@@ -512,6 +621,31 @@ fn spawn_emulation_worker(
             shared.running.store(false, Ordering::Relaxed);
         })
         .expect("spawn emulation worker thread")
+}
+
+fn frame_changed(
+    status: VulkanFrameStatus,
+    previous_revision: Option<u64>,
+    content_changed: bool,
+    fb_dirty: bool,
+    list_changed: bool,
+    age: Duration,
+) -> bool {
+    match status {
+        VulkanFrameStatus::Ready(revision) => previous_revision != Some(revision) || fb_dirty,
+        // A clear or a framebuffer switch can occur before the next drawing list arrives.
+        VulkanFrameStatus::Clearing
+            if previous_revision.is_some() && age < Duration::from_millis(50) =>
+        {
+            false
+        }
+        VulkanFrameStatus::Unavailable
+            if previous_revision.is_some() && !list_changed && age < Duration::from_millis(50) =>
+        {
+            false
+        }
+        _ => content_changed,
+    }
 }
 
 fn blend_movie_picture(previous: &mut Vec<egui::Color32>, picture: &mut [egui::Color32]) {
@@ -538,6 +672,7 @@ fn blend_movie_picture(previous: &mut Vec<egui::Color32>, picture: &mut [egui::C
 
 struct LauncherApp {
     config: LauncherConfig,
+    wgpu_display: Option<egui_wgpu::RenderState>,
     resolved_bindings: ResolvedKeyBindings,
     tab: Tab,
     disc: Option<PspDiscSummary>,
@@ -586,6 +721,7 @@ impl LauncherApp {
         let resolved_bindings = ResolvedKeyBindings::from_config(&config.controls);
         let mut app = Self {
             config,
+            wgpu_display: cc.wgpu_render_state.clone(),
             resolved_bindings,
             tab: Tab::Home,
             disc: None,
@@ -606,10 +742,16 @@ impl LauncherApp {
 
         if let Some(path) = app.config.iso_path.clone() {
             if path.exists() {
-                app.log("INFO", format!("Auto-loading saved disc path: {}", path.display()));
+                app.log(
+                    "INFO",
+                    format!("Auto-loading saved disc path: {}", path.display()),
+                );
                 app.load_iso(&cc.egui_ctx, path);
             } else {
-                app.log("WARN", format!("Saved disc path not found: {}", path.display()));
+                app.log(
+                    "WARN",
+                    format!("Saved disc path not found: {}", path.display()),
+                );
             }
         }
         app
@@ -671,10 +813,7 @@ impl LauncherApp {
 
                 self.config.iso_path = Some(path);
                 let _ = self.config.save();
-                self.status_msg = Some(format!(
-                    "Loaded {} ({})",
-                    summary.title, summary.disc_id
-                ));
+                self.status_msg = Some(format!("Loaded {} ({})", summary.title, summary.disc_id));
                 self.disc = Some(summary);
             }
             Err(err) => {
@@ -713,13 +852,21 @@ impl LauncherApp {
         self.extract_rx = Some(rx);
         self.extract_progress = Some((0.0, "Starting extraction...".into()));
         self.error_msg = None;
-        self.log("INFO", format!("Starting background extraction ({} targets)...", targets.len()));
+        self.log(
+            "INFO",
+            format!(
+                "Starting background extraction ({} targets)...",
+                targets.len()
+            ),
+        );
 
         std::thread::spawn(move || {
             let mut reader = match IsoReader::open(&iso_path) {
                 Ok(r) => r,
                 Err(e) => {
-                    let _ = tx.send(ExtractProgress::Error(format!("Failed to open disc image: {e}")));
+                    let _ = tx.send(ExtractProgress::Error(format!(
+                        "Failed to open disc image: {e}"
+                    )));
                     return;
                 }
             };
@@ -787,11 +934,19 @@ impl LauncherApp {
             let mut keep = true;
             while let Ok(msg) = rx.try_recv() {
                 match msg {
-                    ExtractProgress::Step { current, total, label } => {
+                    ExtractProgress::Step {
+                        current,
+                        total,
+                        label,
+                    } => {
                         let frac = (current as f32 / total.max(1) as f32).clamp(0.0, 1.0);
                         self.extract_progress = Some((frac, label));
                     }
-                    ExtractProgress::Done { count, out_dir, decrypt_note } => {
+                    ExtractProgress::Done {
+                        count,
+                        out_dir,
+                        decrypt_note,
+                    } => {
                         let summary = format!("Extracted {count} file(s) to {}", out_dir.display());
                         self.log("INFO", &summary);
                         if let Some(note) = decrypt_note {
@@ -842,13 +997,20 @@ impl LauncherApp {
         match fs::read(&target) {
             Ok(bytes) => {
                 let elf_bytes = if bytes.starts_with(b"~PSP") {
-                    self.log("INFO", "Decrypting ~PSP EBOOT.BIN with built-in Kirk decrypter...");
+                    self.log(
+                        "INFO",
+                        "Decrypting ~PSP EBOOT.BIN with built-in Kirk decrypter...",
+                    );
                     match psp_decrypt::decrypt_psp(&bytes) {
                         Ok(dec) => {
                             let _ = fs::write(&dec_path, &dec);
                             self.log(
                                 "INFO",
-                                format!("Decrypted EBOOT.BIN -> {} ({} bytes)", dec_path.display(), dec.len()),
+                                format!(
+                                    "Decrypted EBOOT.BIN -> {} ({} bytes)",
+                                    dec_path.display(),
+                                    dec.len()
+                                ),
                             );
                             dec
                         }
@@ -871,11 +1033,33 @@ impl LauncherApp {
                         cpu.load_elf(&elf, &mut mem);
                         cpu.configure_disc(&disc_id);
                         cpu.savedata_directory = Some(saves::savedata_dir());
-                        cpu.ge.set_keyboard_prompts(self.resolved_bindings.keyboard_prompts());
+                        cpu.ge
+                            .set_keyboard_prompts(self.resolved_bindings.keyboard_prompts());
+                        let mut display = None;
                         if self.config.vulkan {
-                            match cpu.ge.enable_vulkan() {
-                                Ok(adapter) => self.log("INFO", &format!("Vulkan 3D renderer using {adapter}")),
-                                Err(error) => self.log("WARN", &format!("Using CPU rendering: {error}")),
+                            let adapter = if let Some(window) = &self.wgpu_display {
+                                cpu.ge
+                                    .enable_vulkan_on_device(
+                                        window.device.clone(),
+                                        window.queue.clone(),
+                                    )
+                                    .map(|()| {
+                                        display = Some(window.clone());
+                                        format!(
+                                            "{} with direct presentation",
+                                            window.adapter.get_info().name
+                                        )
+                                    })
+                            } else {
+                                cpu.ge.enable_vulkan()
+                            };
+                            match adapter {
+                                Ok(adapter) => {
+                                    self.log("INFO", &format!("Vulkan 3D renderer using {adapter}"))
+                                }
+                                Err(error) => {
+                                    self.log("WARN", &format!("Using CPU rendering: {error}"))
+                                }
                             }
                         }
                         if let Some(ref iso_path) = self.config.iso_path {
@@ -894,15 +1078,25 @@ impl LauncherApp {
                         let scale = self.config.resolution_scale.clamp(1, 8);
                         mem.set_scaled_tracking(scale > 1);
                         cpu.ge.set_resolution_scale(scale);
-                        let frame_interval_us = self.config.fps_target.frame_interval_us();
-                        let shared =
-                            Arc::new(RuntimeShared::new(cpu.running, scale, frame_interval_us));
+                        let frame_interval_us = self.config.fps_target.emulation_interval_us();
+                        let mut shared = RuntimeShared::new(cpu.running, scale, frame_interval_us);
+                        shared.direct_vulkan = display.is_some();
+                        shared
+                            .adaptive_resolution
+                            .store(self.config.adaptive_resolution, Ordering::Relaxed);
+                        let shared = Arc::new(shared);
+                        shared
+                            .capture_geometry
+                            .store(self.config.fps_target.interpolates(), Ordering::Relaxed);
+                        let presentation = frame_interpolation::FrameInterpolation::new(
+                            cpu.ge.geometry_presenter(),
+                            display,
+                        );
                         let worker = spawn_emulation_worker(cpu, mem, Arc::clone(&shared));
                         self.runtime = Some(RuntimeSession {
                             shared,
                             worker: Some(worker),
-                            fb_tex: None,
-                            spare_pixels: Vec::new(),
+                            presentation,
                             gilrs: Gilrs::new().ok(),
                             last_presented_seq: u64::MAX,
                             window_mode_applied: None,
@@ -993,28 +1187,28 @@ impl eframe::App for LauncherApp {
             .exact_height(46.0)
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                ui.label(
-                    egui::RichText::new("MHP3rd Unite")
-                        .size(17.0)
-                        .strong()
-                        .color(egui::Color32::from_rgb(240, 243, 248)),
-                );
-                pill_badge(ui, "v0.1", egui::Color32::from_rgb(44, 50, 64));
-                ui.separator();
+                    ui.label(
+                        egui::RichText::new("MHP3rd Unite")
+                            .size(17.0)
+                            .strong()
+                            .color(egui::Color32::from_rgb(240, 243, 248)),
+                    );
+                    pill_badge(ui, "v0.1", egui::Color32::from_rgb(44, 50, 64));
+                    ui.separator();
 
-                ui.selectable_value(&mut self.tab, Tab::Home, "Home");
-                ui.selectable_value(&mut self.tab, Tab::Graphics, "Graphics");
-                ui.selectable_value(&mut self.tab, Tab::Controls, "Controls");
-                ui.selectable_value(&mut self.tab, Tab::Mods, "Mods");
-                ui.selectable_value(&mut self.tab, Tab::Saves, "Saves");
-                ui.selectable_value(&mut self.tab, Tab::Online, "Online");
-                ui.selectable_value(&mut self.tab, Tab::RecompLab, "Recomp Lab");
+                    ui.selectable_value(&mut self.tab, Tab::Home, "Home");
+                    ui.selectable_value(&mut self.tab, Tab::Graphics, "Graphics");
+                    ui.selectable_value(&mut self.tab, Tab::Controls, "Controls");
+                    ui.selectable_value(&mut self.tab, Tab::Mods, "Mods");
+                    ui.selectable_value(&mut self.tab, Tab::Saves, "Saves");
+                    ui.selectable_value(&mut self.tab, Tab::Online, "Online");
+                    ui.selectable_value(&mut self.tab, Tab::RecompLab, "Recomp Lab");
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Select ISO/CSO...").clicked() {
-                        self.pick_iso(ctx);
-                    }
-                });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Select ISO/CSO...").clicked() {
+                            self.pick_iso(ctx);
+                        }
+                    });
                 });
             });
 
@@ -1059,9 +1253,21 @@ impl LauncherApp {
 
         let scale = self.config.resolution_scale.clamp(1, 8);
         rt.shared.resolution_scale.store(scale, Ordering::Relaxed);
+        rt.shared
+            .adaptive_resolution
+            .store(self.config.adaptive_resolution, Ordering::Relaxed);
         let frame_interval_us = self.config.fps_target.frame_interval_us();
-        rt.shared.frame_interval_us.store(frame_interval_us, Ordering::Relaxed);
-        let frame_interval = (frame_interval_us > 0).then(|| Duration::from_micros(frame_interval_us));
+        rt.shared.frame_interval_us.store(
+            self.config.fps_target.emulation_interval_us(),
+            Ordering::Relaxed,
+        );
+        let frame_interval =
+            (frame_interval_us > 0).then(|| Duration::from_micros(frame_interval_us));
+        let interpolation_interval =
+            frame_interval.filter(|_| self.config.fps_target.interpolates());
+        rt.shared
+            .capture_geometry
+            .store(interpolation_interval.is_some(), Ordering::Relaxed);
         let mut close_requested = false;
         let parent_center = ctx.input(|i| i.viewport().outer_rect.map(|r| r.center()));
         let vp_id = egui::ViewportId::from_hash_of("mhp3rd_game_viewport");
@@ -1070,17 +1276,28 @@ impl LauncherApp {
             AspectRatio::Ultrawide21x9 => (1260.0, 540.0),
             AspectRatio::Stretch => (960.0, 544.0),
         };
-        let custom_resolution = self.config.window_resolution.map(|[width, height]| {
-            [width.clamp(320, 7680), height.clamp(180, 4320)]
-        });
+        let custom_resolution = self
+            .config
+            .window_resolution
+            .map(|[width, height]| [width.clamp(320, 7680), height.clamp(180, 4320)]);
         let pixels_per_point = ctx.pixels_per_point();
         let (initial_width, initial_height) = custom_resolution
-            .map(|[width, height]| (width as f32 / pixels_per_point, height as f32 / pixels_per_point))
+            .map(|[width, height]| {
+                (
+                    width as f32 / pixels_per_point,
+                    height as f32 / pixels_per_point,
+                )
+            })
             .unwrap_or((initial_width, initial_height));
-        let [render_width, render_height] = rt.shared.fb.lock()
+        let [render_width, render_height] = rt
+            .shared
+            .fb
+            .lock()
             .map_or([480 * scale as usize, 272 * scale as usize], |fb| fb.size);
         let builder = egui::ViewportBuilder::default()
-            .with_title(format!("MHP3rd Unite — Built-in Runtime ({render_width}×{render_height})"))
+            .with_title(format!(
+                "MHP3rd Unite — Built-in Runtime ({render_width}×{render_height})"
+            ))
             .with_inner_size([initial_width, initial_height])
             .with_resizable(true);
 
@@ -1095,15 +1312,27 @@ impl LauncherApp {
                 rt.window_aspect_applied = None;
                 rt.window_resolution_applied = None;
                 let scale = ctx.pixels_per_point();
-                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(320.0 / scale, 180.0 / scale)));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(7680.0 / scale, 4320.0 / scale)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                    320.0 / scale,
+                    180.0 / scale,
+                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
+                    7680.0 / scale,
+                    4320.0 / scale,
+                )));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(mode == WindowMode::Windowed));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(
+                    mode == WindowMode::Windowed,
+                ));
                 match mode {
-                    WindowMode::Windowed => {},
-                    WindowMode::Borderless => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true)),
-                    WindowMode::Fullscreen => ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true)),
+                    WindowMode::Windowed => {}
+                    WindowMode::Borderless => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true))
+                    }
+                    WindowMode::Fullscreen => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true))
+                    }
                 }
                 rt.window_mode_applied = Some(mode);
             }
@@ -1119,12 +1348,22 @@ impl LauncherApp {
                 let (width, height) = custom_resolution
                     .map(|[width, height]| (width as f32 / scale, height as f32 / scale))
                     .unwrap_or((default_width, default_height));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(320.0 / scale, 180.0 / scale)));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(7680.0 / scale, 4320.0 / scale)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                    320.0 / scale,
+                    180.0 / scale,
+                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
+                    7680.0 / scale,
+                    4320.0 / scale,
+                )));
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
                 if custom_resolution.is_none() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(width, height)));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(width, height)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                        width, height,
+                    )));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
+                        width, height,
+                    )));
                 }
                 if let Some(center) = parent_center {
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
@@ -1142,61 +1381,84 @@ impl LauncherApp {
             let manual_buttons = if text_request.is_some() {
                 rt.shared.pending_tap_buttons.store(0, Ordering::Relaxed);
                 0
-            } else { poll_input_to_cpu(
-                ctx,
-                &self.resolved_bindings,
-                self.config.right_stick_camera,
-                rt.gilrs.as_mut(),
-                &rt.shared,
-            ) };
-            rt.shared.ctrl_buttons.store(manual_buttons, Ordering::Relaxed);
+            } else {
+                poll_input_to_cpu(
+                    ctx,
+                    &self.resolved_bindings,
+                    self.config.right_stick_camera,
+                    rt.gilrs.as_mut(),
+                    &rt.shared,
+                )
+            };
+            rt.shared
+                .ctrl_buttons
+                .store(manual_buttons, Ordering::Relaxed);
 
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                 .show(ctx, |ui| {
-                let latest_seq = rt.shared.frame_seq.load(Ordering::Acquire);
-                if rt.fb_tex.is_none() || latest_seq != rt.last_presented_seq {
-                    let mut upload_img: Option<egui::ColorImage> = None;
-                    if let Ok(mut guard) = rt.shared.fb.lock() {
-                        let pixels = std::mem::take(&mut rt.spare_pixels);
-                        let taken = std::mem::replace(&mut guard.pixels, pixels);
-                        upload_img = Some(egui::ColorImage {
-                            size: guard.size,
-                            pixels: taken,
-                        });
-                        rt.last_presented_seq = guard.seq;
-                    }
-                    if let Some(img) = upload_img {
-                        if let Some(tex) = &mut rt.fb_tex {
-                            tex.set(img, egui::TextureOptions::LINEAR);
-                        } else {
-                            rt.fb_tex = Some(ctx.load_texture("psp_fb", img, egui::TextureOptions::LINEAR));
+                    let latest_seq = rt.shared.frame_seq.load(Ordering::Acquire);
+                    let now = Instant::now();
+                    if !rt.presentation.has_image()
+                        || (latest_seq != rt.last_presented_seq
+                            && rt.presentation.can_take_source(interpolation_interval, now))
+                    {
+                        let mut upload = None;
+                        if let Ok(mut guard) = rt.shared.fb.lock() {
+                            let img = if let Some(frame) = guard.vulkan.take() {
+                                FrameImage::Vulkan {
+                                    size: guard.size,
+                                    frame,
+                                }
+                            } else {
+                                FrameImage::Cpu(egui::ColorImage {
+                                    size: guard.size,
+                                    pixels: std::mem::take(&mut guard.pixels),
+                                })
+                            };
+                            upload = Some((
+                                img,
+                                guard.captured,
+                                guard.interpolate,
+                                guard.geometry.take(),
+                            ));
+                            rt.last_presented_seq = guard.seq;
+                        }
+                        if let Some((img, captured, interpolate, geometry)) = upload {
+                            rt.presentation.upload(
+                                ctx,
+                                img,
+                                captured,
+                                interpolate && interpolation_interval.is_some(),
+                                geometry,
+                            );
                         }
                     }
-                }
-                let tex = rt.fb_tex.as_ref().expect("framebuffer texture initialized");
 
-                let avail = ui.available_size();
-                let size = match self.config.aspect_ratio {
-                    AspectRatio::Stretch => avail,
-                    aspect => {
-                        let ratio = match aspect {
-                            AspectRatio::Native16x9 => 16.0 / 9.0,
-                            AspectRatio::Ultrawide21x9 => 21.0 / 9.0,
-                            AspectRatio::Stretch => unreachable!(),
-                        };
-                        let width = avail.x.min(avail.y * ratio);
-                        egui::vec2(width, width / ratio)
+                    let avail = ui.available_size();
+                    let size = match self.config.aspect_ratio {
+                        AspectRatio::Stretch => avail,
+                        aspect => {
+                            let ratio = match aspect {
+                                AspectRatio::Native16x9 => 16.0 / 9.0,
+                                AspectRatio::Ultrawide21x9 => 21.0 / 9.0,
+                                AspectRatio::Stretch => unreachable!(),
+                            };
+                            let width = avail.x.min(avail.y * ratio);
+                            egui::vec2(width, width / ratio)
+                        }
+                    };
+                    let rect = egui::Rect::from_center_size(ui.max_rect().center(), size);
+                    if let Some(next) = rt.presentation.paint(
+                        ui.painter(),
+                        rect,
+                        interpolation_interval,
+                        self.config.adaptive_resolution,
+                        now,
+                    ) {
+                        ctx.request_repaint_after(next);
                     }
-                };
-                let rect = egui::Rect::from_center_size(ui.max_rect().center(), size);
-                ui.painter().image(
-                    tex.id(),
-                    rect,
-                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
-            });
+                });
 
             if let Some(request) = text_request {
                 let first_frame = rt.text_request_id != Some(request.id);
@@ -1213,16 +1475,27 @@ impl LauncherApp {
                     .show(ctx, |ui| {
                         let mut confirm = false;
                         for (i, field) in request.fields.iter().enumerate() {
-                            if !field.description.is_empty() { ui.label(&field.description); }
-                            let edit = ui.add(egui::TextEdit::singleline(&mut rt.text_values[i]).desired_width(f32::INFINITY));
+                            if !field.description.is_empty() {
+                                ui.label(&field.description);
+                            }
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(&mut rt.text_values[i])
+                                    .desired_width(f32::INFINITY),
+                            );
                             let mut units = 0;
-                            let keep_bytes = rt.text_values[i].char_indices().find_map(|(offset, ch)| {
-                                units += ch.len_utf16();
-                                (units > field.max_units).then_some(offset)
-                            });
-                            if let Some(end) = keep_bytes { rt.text_values[i].truncate(end); }
-                            if first_frame && i == 0 { edit.request_focus(); }
-                            confirm |= edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                            let keep_bytes =
+                                rt.text_values[i].char_indices().find_map(|(offset, ch)| {
+                                    units += ch.len_utf16();
+                                    (units > field.max_units).then_some(offset)
+                                });
+                            if let Some(end) = keep_bytes {
+                                rt.text_values[i].truncate(end);
+                            }
+                            if first_frame && i == 0 {
+                                edit.request_focus();
+                            }
+                            confirm |= edit.lost_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter));
                         }
                         let mut cancel = ui.input(|input| input.key_pressed(egui::Key::Escape));
                         ui.horizontal(|ui| {
@@ -1231,7 +1504,14 @@ impl LauncherApp {
                         });
                         if confirm || cancel {
                             if let Ok(mut response) = rt.shared.text_response.lock() {
-                                *response = Some((request.id, if cancel { None } else { Some(rt.text_values.clone()) }));
+                                *response = Some((
+                                    request.id,
+                                    if cancel {
+                                        None
+                                    } else {
+                                        Some(rt.text_values.clone())
+                                    },
+                                ));
                             }
                         }
                     });
@@ -1249,10 +1529,7 @@ impl LauncherApp {
         });
 
         if rt.shared.running.load(Ordering::Relaxed) {
-            let iv = frame_interval
-                .map(|iv| iv.max(Duration::from_millis(16)))
-                .unwrap_or_else(|| Duration::from_millis(16));
-            ctx.request_repaint_after(iv);
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
 
         if close_requested {
@@ -1548,7 +1825,7 @@ impl LauncherApp {
                         changed |= ui.checkbox(&mut self.config.vulkan, "Vulkan (next game launch)").changed();
                         ui.end_row();
 
-                        ui.label("Maximum Internal Resolution");
+                        ui.label(if self.config.adaptive_resolution { "Maximum Internal Resolution" } else { "Internal Resolution" });
                         ui.horizontal(|ui| {
                             changed |= ui
                                 .add(
@@ -1566,6 +1843,9 @@ impl LauncherApp {
                                 .weak(),
                             );
                         });
+                        ui.end_row();
+                        ui.label("Adaptive Resolution");
+                        changed |= ui.checkbox(&mut self.config.adaptive_resolution, "Lower resolution to meet the frame budget").changed();
                         ui.end_row();
 
                         ui.label("Anti-Aliasing (MSAA, unavailable)");
@@ -1610,13 +1890,14 @@ impl LauncherApp {
                         });
                         ui.end_row();
 
-                        ui.label("Frame Rate Limit").on_hover_text(
-                            "Targets the built-in runtime's update rate. Internal resolution may drop to meet it. The game can render fewer distinct pictures.",
+                        ui.label("Frame Rate").on_hover_text(
+                            "60, 90, and 120 FPS use frame interpolation for 3D scenes at normal speed. Fast-forward modes speed up gameplay.",
                         );
                         ui.vertical(|ui| {
                             for row in [
-                                [FpsTarget::Fps30, FpsTarget::Fps60, FpsTarget::Uncapped].as_slice(),
-                                &[FpsTarget::Fps120, FpsTarget::Fps144, FpsTarget::Fps165, FpsTarget::Fps180],
+                                [FpsTarget::Fps30, FpsTarget::Fps60, FpsTarget::Fps90, FpsTarget::Fps120].as_slice(),
+                                &[FpsTarget::Fps144, FpsTarget::Fps165, FpsTarget::Fps180],
+                                &[FpsTarget::Uncapped],
                             ] {
                                 ui.horizontal(|ui| {
                                     for &target in row {
@@ -2321,7 +2602,8 @@ impl ResolvedKeyBindings {
                     key => key.symbol_or_name(),
                 },
                 None => "—",
-            }.into()
+            }
+            .into()
         };
         psp_hle::ge::KeyboardPrompts {
             circle: label(self.circle),
@@ -2332,8 +2614,20 @@ impl ResolvedKeyBindings {
             right_trigger: label(self.r_trigger),
             start: label(self.start),
             select: label(self.select),
-            movement: [self.move_up, self.move_left, self.move_down, self.move_right].map(label),
-            dpad: [self.dpad_up, self.dpad_left, self.dpad_down, self.dpad_right].map(label),
+            movement: [
+                self.move_up,
+                self.move_left,
+                self.move_down,
+                self.move_right,
+            ]
+            .map(label),
+            dpad: [
+                self.dpad_up,
+                self.dpad_left,
+                self.dpad_down,
+                self.dpad_right,
+            ]
+            .map(label),
         }
     }
 
@@ -2370,11 +2664,15 @@ const TITLE_MENU_ROW_ADDR: u32 = 0x09F4_FB80;
 fn detect_title_menu(pixels: &[egui::Color32], width: usize, scale: usize) -> bool {
     let is_parchment = |px: usize, py: usize| -> bool {
         let idx = (py * scale) * width + (px * scale);
-        pixels.get(idx).is_some_and(|c| c.r() > 170 && c.g() > 140 && c.b() > 110)
+        pixels
+            .get(idx)
+            .is_some_and(|c| c.r() > 170 && c.g() > 140 && c.b() > 110)
     };
     let is_gold_corner = |px: usize, py: usize| -> bool {
         let idx = (py * scale) * width + (px * scale);
-        pixels.get(idx).is_some_and(|c| c.r() > 80 && c.g() > 50 && c.b() < 55)
+        pixels
+            .get(idx)
+            .is_some_and(|c| c.r() > 80 && c.g() > 50 && c.b() < 55)
     };
     if !(is_parchment(240, 48)
         && is_parchment(240, 220)
@@ -2426,18 +2724,42 @@ fn poll_input_to_cpu(
     // 1. Zero-allocation keyboard polling from pre-resolved bindings + rising-edge tap capture
     ctx.input(|i| {
         let down = |k: Option<BoundKey>| k.is_some_and(|b| b.is_down(i));
-        if down(bindings.cross) { buttons |= PSP_CROSS; }
-        if down(bindings.circle) { buttons |= PSP_CIRCLE; }
-        if down(bindings.square) { buttons |= PSP_SQUARE; }
-        if down(bindings.triangle) { buttons |= PSP_TRIANGLE; }
-        if down(bindings.l_trigger) { buttons |= PSP_L; }
-        if down(bindings.r_trigger) { buttons |= PSP_R; }
-        if down(bindings.start) { buttons |= PSP_START; }
-        if down(bindings.select) { buttons |= PSP_SELECT; }
-        if down(bindings.dpad_up) { buttons |= PSP_UP; }
-        if down(bindings.dpad_down) { buttons |= PSP_DOWN; }
-        if down(bindings.dpad_left) { buttons |= PSP_LEFT; }
-        if down(bindings.dpad_right) { buttons |= PSP_RIGHT; }
+        if down(bindings.cross) {
+            buttons |= PSP_CROSS;
+        }
+        if down(bindings.circle) {
+            buttons |= PSP_CIRCLE;
+        }
+        if down(bindings.square) {
+            buttons |= PSP_SQUARE;
+        }
+        if down(bindings.triangle) {
+            buttons |= PSP_TRIANGLE;
+        }
+        if down(bindings.l_trigger) {
+            buttons |= PSP_L;
+        }
+        if down(bindings.r_trigger) {
+            buttons |= PSP_R;
+        }
+        if down(bindings.start) {
+            buttons |= PSP_START;
+        }
+        if down(bindings.select) {
+            buttons |= PSP_SELECT;
+        }
+        if down(bindings.dpad_up) {
+            buttons |= PSP_UP;
+        }
+        if down(bindings.dpad_down) {
+            buttons |= PSP_DOWN;
+        }
+        if down(bindings.dpad_left) {
+            buttons |= PSP_LEFT;
+        }
+        if down(bindings.dpad_right) {
+            buttons |= PSP_RIGHT;
+        }
 
         for ev in &i.events {
             if let egui::Event::Key {
@@ -2448,18 +2770,42 @@ fn poll_input_to_cpu(
             } = ev
             {
                 let match_key = |b: Option<BoundKey>| b == Some(BoundKey::Key(*key));
-                if match_key(bindings.cross) { tap_buttons |= PSP_CROSS; }
-                if match_key(bindings.circle) { tap_buttons |= PSP_CIRCLE; }
-                if match_key(bindings.square) { tap_buttons |= PSP_SQUARE; }
-                if match_key(bindings.triangle) { tap_buttons |= PSP_TRIANGLE; }
-                if match_key(bindings.l_trigger) { tap_buttons |= PSP_L; }
-                if match_key(bindings.r_trigger) { tap_buttons |= PSP_R; }
-                if match_key(bindings.start) { tap_buttons |= PSP_START; }
-                if match_key(bindings.select) { tap_buttons |= PSP_SELECT; }
-                if match_key(bindings.dpad_up) { tap_buttons |= PSP_UP; }
-                if match_key(bindings.dpad_down) { tap_buttons |= PSP_DOWN; }
-                if match_key(bindings.dpad_left) { tap_buttons |= PSP_LEFT; }
-                if match_key(bindings.dpad_right) { tap_buttons |= PSP_RIGHT; }
+                if match_key(bindings.cross) {
+                    tap_buttons |= PSP_CROSS;
+                }
+                if match_key(bindings.circle) {
+                    tap_buttons |= PSP_CIRCLE;
+                }
+                if match_key(bindings.square) {
+                    tap_buttons |= PSP_SQUARE;
+                }
+                if match_key(bindings.triangle) {
+                    tap_buttons |= PSP_TRIANGLE;
+                }
+                if match_key(bindings.l_trigger) {
+                    tap_buttons |= PSP_L;
+                }
+                if match_key(bindings.r_trigger) {
+                    tap_buttons |= PSP_R;
+                }
+                if match_key(bindings.start) {
+                    tap_buttons |= PSP_START;
+                }
+                if match_key(bindings.select) {
+                    tap_buttons |= PSP_SELECT;
+                }
+                if match_key(bindings.dpad_up) {
+                    tap_buttons |= PSP_UP;
+                }
+                if match_key(bindings.dpad_down) {
+                    tap_buttons |= PSP_DOWN;
+                }
+                if match_key(bindings.dpad_left) {
+                    tap_buttons |= PSP_LEFT;
+                }
+                if match_key(bindings.dpad_right) {
+                    tap_buttons |= PSP_RIGHT;
+                }
             }
         }
 
@@ -2473,25 +2819,51 @@ fn poll_input_to_cpu(
         }
     });
     if tap_buttons != 0 {
-        shared.pending_tap_buttons.fetch_or(tap_buttons, Ordering::Relaxed);
+        shared
+            .pending_tap_buttons
+            .fetch_or(tap_buttons, Ordering::Relaxed);
     }
 
     // 2. Gamepad / Controller input via gilrs (Xbox / PlayStation / Switch)
     if let Some(g) = gilrs {
         while g.next_event().is_some() {}
         if let Some((_id, pad)) = g.gamepads().next() {
-            if pad.is_pressed(Button::South) { buttons |= PSP_CROSS; }
-            if pad.is_pressed(Button::East) { buttons |= PSP_CIRCLE; }
-            if pad.is_pressed(Button::West) { buttons |= PSP_SQUARE; }
-            if pad.is_pressed(Button::North) { buttons |= PSP_TRIANGLE; }
-            if pad.is_pressed(Button::LeftTrigger) { buttons |= PSP_L; }
-            if pad.is_pressed(Button::RightTrigger) { buttons |= PSP_R; }
-            if pad.is_pressed(Button::Start) { buttons |= PSP_START; }
-            if pad.is_pressed(Button::Select) { buttons |= PSP_SELECT; }
-            if pad.is_pressed(Button::DPadUp) { buttons |= PSP_UP; }
-            if pad.is_pressed(Button::DPadDown) { buttons |= PSP_DOWN; }
-            if pad.is_pressed(Button::DPadLeft) { buttons |= PSP_LEFT; }
-            if pad.is_pressed(Button::DPadRight) { buttons |= PSP_RIGHT; }
+            if pad.is_pressed(Button::South) {
+                buttons |= PSP_CROSS;
+            }
+            if pad.is_pressed(Button::East) {
+                buttons |= PSP_CIRCLE;
+            }
+            if pad.is_pressed(Button::West) {
+                buttons |= PSP_SQUARE;
+            }
+            if pad.is_pressed(Button::North) {
+                buttons |= PSP_TRIANGLE;
+            }
+            if pad.is_pressed(Button::LeftTrigger) {
+                buttons |= PSP_L;
+            }
+            if pad.is_pressed(Button::RightTrigger) {
+                buttons |= PSP_R;
+            }
+            if pad.is_pressed(Button::Start) {
+                buttons |= PSP_START;
+            }
+            if pad.is_pressed(Button::Select) {
+                buttons |= PSP_SELECT;
+            }
+            if pad.is_pressed(Button::DPadUp) {
+                buttons |= PSP_UP;
+            }
+            if pad.is_pressed(Button::DPadDown) {
+                buttons |= PSP_DOWN;
+            }
+            if pad.is_pressed(Button::DPadLeft) {
+                buttons |= PSP_LEFT;
+            }
+            if pad.is_pressed(Button::DPadRight) {
+                buttons |= PSP_RIGHT;
+            }
 
             let sx = pad.value(Axis::LeftStickX);
             let sy = pad.value(Axis::LeftStickY);
@@ -2505,10 +2877,18 @@ fn poll_input_to_cpu(
             if right_stick_camera {
                 let rx = pad.value(Axis::RightStickX);
                 let ry = pad.value(Axis::RightStickY);
-                if rx < -0.35 { buttons |= PSP_LEFT; }
-                if rx > 0.35 { buttons |= PSP_RIGHT; }
-                if ry > 0.35 { buttons |= PSP_UP; }
-                if ry < -0.35 { buttons |= PSP_DOWN; }
+                if rx < -0.35 {
+                    buttons |= PSP_LEFT;
+                }
+                if rx > 0.35 {
+                    buttons |= PSP_RIGHT;
+                }
+                if ry > 0.35 {
+                    buttons |= PSP_UP;
+                }
+                if ry < -0.35 {
+                    buttons |= PSP_DOWN;
+                }
             }
         }
     }
@@ -2571,7 +2951,11 @@ fn pill_badge(ui: &mut egui::Ui, text: &str, bg: egui::Color32) {
     });
 }
 
-fn decode_png_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
+fn decode_png_texture(
+    ctx: &egui::Context,
+    name: &str,
+    bytes: &[u8],
+) -> Option<egui::TextureHandle> {
     let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
     let rgba = img.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
@@ -2580,8 +2964,10 @@ fn decode_png_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<e
 }
 
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        vsync: LauncherConfig::load().vsync,
+    let vsync = LauncherConfig::load().vsync;
+    let mut options = eframe::NativeOptions {
+        vsync,
+        renderer: eframe::Renderer::Glow,
         centered: true,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([890.0, 550.0])
@@ -2589,6 +2975,24 @@ fn main() -> eframe::Result<()> {
             .with_drag_and_drop(true),
         ..Default::default()
     };
+    match psp_hle::ge::VulkanDevice::new() {
+        Ok(vulkan) => {
+            options.renderer = eframe::Renderer::Wgpu;
+            options.wgpu_options.wgpu_setup =
+                egui_wgpu::WgpuSetup::Existing(egui_wgpu::WgpuSetupExisting {
+                    instance: vulkan.instance,
+                    adapter: vulkan.adapter,
+                    device: vulkan.device,
+                    queue: vulkan.queue,
+                });
+            options.wgpu_options.present_mode = if vsync {
+                egui_wgpu::wgpu::PresentMode::AutoVsync
+            } else {
+                egui_wgpu::wgpu::PresentMode::AutoNoVsync
+            };
+        }
+        Err(error) => eprintln!("Vulkan window unavailable, using OpenGL: {error}"),
+    }
 
     eframe::run_native(
         "MHP3rd Unite — Launcher",
@@ -2604,6 +3008,45 @@ mod tests {
     };
     use eframe::egui;
 
+    #[test]
+    fn gpu_publication_holds_clear_only_buffers_and_skips_duplicate_targets() {
+        use super::{frame_changed, VulkanFrameStatus};
+        use std::time::Duration;
+        let fresh = Duration::from_millis(17);
+        assert!(!frame_changed(
+            VulkanFrameStatus::Clearing,
+            Some(10),
+            true,
+            true,
+            true,
+            fresh
+        ));
+        assert!(!frame_changed(
+            VulkanFrameStatus::Ready(10),
+            Some(10),
+            true,
+            false,
+            true,
+            fresh
+        ));
+        assert!(frame_changed(
+            VulkanFrameStatus::Ready(11),
+            Some(10),
+            true,
+            false,
+            true,
+            fresh
+        ));
+        assert!(frame_changed(
+            VulkanFrameStatus::Clearing,
+            Some(10),
+            true,
+            true,
+            true,
+            Duration::from_millis(55)
+        ));
+        assert!(!super::LauncherConfig::default().adaptive_resolution);
+    }
     #[test]
     fn resolution_scales_down_for_slow_3d_and_recovers_in_menus() {
         use std::time::Duration;
@@ -2628,20 +3071,24 @@ mod tests {
     fn resolution_uses_the_selected_frame_rate_budget() {
         use std::time::Duration;
 
-        assert_eq!(super::LauncherConfig::default().fps_target, super::FpsTarget::Fps60);
+        assert_eq!(
+            super::LauncherConfig::default().fps_target,
+            super::FpsTarget::Fps60
+        );
 
         for (target, work_ms, expected) in [
-            (super::FpsTarget::Fps30, 22, 2),
+            (super::FpsTarget::Fps30, 22, 1),
             (super::FpsTarget::Fps60, 22, 1),
             (super::FpsTarget::Fps60, 12, 2),
-            (super::FpsTarget::Fps120, 12, 1),
+            (super::FpsTarget::Fps90, 12, 2),
+            (super::FpsTarget::Fps120, 12, 2),
             (super::FpsTarget::Fps144, 12, 1),
             (super::FpsTarget::Fps165, 12, 1),
             (super::FpsTarget::Fps180, 12, 1),
         ] {
             let mut resolution = super::RenderResolution::default();
             resolution.scale(2);
-            let budget = Duration::from_micros(target.frame_interval_us());
+            let budget = Duration::from_micros(target.emulation_interval_us());
             for _ in 0..12 {
                 resolution.observe(Duration::from_millis(work_ms), budget, true);
             }
@@ -2749,10 +3196,16 @@ mod tests {
     #[test]
     fn keyboard_prompts_use_the_same_remapped_keys_as_input() {
         let mut controls = KeyBindings::default();
-        controls.bindings.insert("L Trigger (Camera Reset / Target)".into(), "Tab".into());
-        controls.bindings.insert("Triangle (Attack)".into(), "K".into());
+        controls
+            .bindings
+            .insert("L Trigger (Camera Reset / Target)".into(), "Tab".into());
+        controls
+            .bindings
+            .insert("Triangle (Attack)".into(), "K".into());
         controls.bindings.insert("Move Up".into(), "I".into());
-        controls.bindings.insert("Camera Down (D-Pad Down)".into(), "PageDown".into());
+        controls
+            .bindings
+            .insert("Camera Down (D-Pad Down)".into(), "PageDown".into());
         let resolved = ResolvedKeyBindings::from_config(&controls);
         let prompts = resolved.keyboard_prompts();
         assert_eq!(prompts.left_trigger, "Tab");
@@ -2760,7 +3213,7 @@ mod tests {
         assert_eq!(prompts.cross, "Space");
         assert_eq!(prompts.triangle, "K");
         assert_eq!(prompts.movement, ["I", "A", "S", "D"]);
-        assert_eq!(prompts.dpad, ["↑", "←", "PgDn", "→"]);
+        assert_eq!(prompts.dpad, ["\u{2191}", "\u{2190}", "PgDn", "\u{2192}"]);
         assert_eq!(resolved.triangle, Some(BoundKey::Key(egui::Key::K)));
     }
     #[test]

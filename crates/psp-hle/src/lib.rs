@@ -2,6 +2,7 @@ mod character_save;
 pub mod cpu;
 pub mod ge;
 pub mod interp;
+mod jit_x64;
 pub mod memory;
 pub mod mpeg;
 pub mod nid;

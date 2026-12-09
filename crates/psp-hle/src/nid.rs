@@ -547,6 +547,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             let pixel_fmt = cpu.gpr[6];
             if addr != 0 {
                 cpu.display_fb_addr = addr;
+                cpu.display_flip_count = cpu.display_flip_count.wrapping_add(1);
             }
             if buf_width > 0 {
                 cpu.display_buf_width = buf_width;
@@ -846,10 +847,12 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             let list_addr = cpu.gpr[4];
             let stall_addr = cpu.gpr[5];
             let cbid = cpu.gpr[6];
-            if let Some(msg) = cpu.ge.execute_list(mem, list_addr, stall_addr) {
-                if cpu.logging_enabled {
+            if cpu.logging_enabled {
+                if let Some(msg) = cpu.ge.execute_list(mem, list_addr, stall_addr) {
                     cpu.hle_logs.push(msg);
                 }
+            } else {
+                cpu.ge.execute_list_quiet(mem, list_addr, stall_addr);
             }
             let list_id = cpu.ge.list_count as u32;
             if let Some(&(finish_fn, finish_arg)) = cpu.ge.callbacks.get(&cbid) {

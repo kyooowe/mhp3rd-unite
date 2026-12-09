@@ -24,15 +24,9 @@ pub fn run_frame(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> u
     let mut steps = 0usize;
     while cpu.running && !cpu.vblank_wait && steps < max_steps {
         let chunk = (max_steps - steps).min(300_000);
-        let start_steps = steps;
-        for _ in 0..chunk {
-            if !cpu.running || cpu.vblank_wait {
-                break;
-            }
-            step(cpu, mem);
-            steps += 1;
-        }
-        if cpu.running && !cpu.vblank_wait && (steps - start_steps) == 300_000 {
+        let ran = crate::jit_x64::run_chunk(cpu, mem, chunk);
+        steps += ran;
+        if cpu.running && !cpu.vblank_wait && ran == 300_000 {
             cpu.yield_thread();
         }
     }
@@ -315,7 +309,7 @@ fn eval_branch_target(cpu: &mut CpuState, pc: u32, insn: Insn) -> (bool, u32) {
     }
 }
 
-fn exec_simple(cpu: &mut CpuState, mem: &mut PspMemory, pc: u32, insn: Insn) {
+pub(crate) fn exec_simple(cpu: &mut CpuState, mem: &mut PspMemory, pc: u32, insn: Insn) {
     match insn {
         Insn::Nop => {}
         Insn::Addiu { rt, rs, imm } => {

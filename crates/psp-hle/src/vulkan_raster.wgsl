@@ -16,10 +16,24 @@ struct FragmentInput {
 
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var image_sampler: sampler;
+@group(1) @binding(0) var<uniform> blend: vec4<f32>;
 
 @vertex
 fn vertex_main(v: VertexInput) -> FragmentInput {
     return FragmentInput(v.position, v.uv, v.color, v.flags, v.alpha_test);
+}
+
+@vertex
+fn vertex_interpolated(
+    v: VertexInput,
+    @location(5) next_position: vec4<f32>,
+    @location(6) next_uv: vec2<f32>,
+    @location(7) next_color: vec4<f32>,
+) -> FragmentInput {
+    let start = v.position.xyz / v.position.w;
+    let w = 1.0 / mix(1.0 / v.position.w, next_position.w, blend.x);
+    let position = vec4(mix(start, next_position.xyz, blend.x) * w, w);
+    return FragmentInput(position, mix(v.uv, next_uv, blend.x), mix(v.color, next_color, blend.x), v.flags, v.alpha_test);
 }
 
 fn alpha_pass(alpha: u32, reference: u32, condition: u32) -> bool {

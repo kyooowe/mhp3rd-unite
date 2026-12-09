@@ -87,6 +87,7 @@ pub struct CpuState {
     pub display_fb_addr: u32,
     pub display_buf_width: u32,
     pub display_pixel_format: u32,
+    pub display_flip_count: u64,
     pub ctrl_buttons: u32,
     pub(crate) opening_movie_skip: OpeningMovieSkip,
     pub ctrl_lx: u8,
@@ -119,6 +120,7 @@ pub struct CpuState {
     pub hle_logs: Vec<String>,
     pub logging_enabled: bool,
     pub insn_cache: Vec<(u32, u32, allegrex::decode::Insn)>,
+    pub(crate) jit: Option<Box<crate::jit_x64::JitCache>>,
 }
 
 impl Default for CpuState {
@@ -144,6 +146,7 @@ impl Default for CpuState {
             switched_thread: false,
             insn_count: 0,
             display_fb_addr: VRAM_BASE,
+            display_flip_count: 0,
             display_buf_width: 512,
             display_pixel_format: 3,
             ctrl_buttons: 0,
@@ -178,6 +181,7 @@ impl Default for CpuState {
             hle_logs: Vec::new(),
             logging_enabled: true,
             insn_cache: vec![(0, 0, allegrex::decode::Insn::Nop); 65_536],
+            jit: None,
         }
     }
 }
@@ -200,6 +204,10 @@ impl CpuState {
 
     pub fn can_speed_up_character_save(&self) -> bool {
         self.character_save_flow.can_speed_up()
+    }
+
+    pub fn is_memory_stick_screen(&self) -> bool {
+        self.character_save_flow.is_memory_stick_screen()
     }
 
     pub fn is_playing_movie(&self) -> bool {

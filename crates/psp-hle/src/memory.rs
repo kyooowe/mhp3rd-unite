@@ -17,6 +17,8 @@ pub struct PspMemory {
     write_generation: u64,
     vram_page_generation: Vec<u64>,
     ram_page_generation: Vec<u64>,
+    ram_code_pages: Vec<u8>,
+    code_epoch: u64,
 }
 
 impl Default for PspMemory {
@@ -29,6 +31,8 @@ impl Default for PspMemory {
             write_generation: 0,
             vram_page_generation: vec![0; VRAM_SIZE / 4096],
             ram_page_generation: vec![0; RAM_SIZE / 4096],
+            ram_code_pages: vec![0; RAM_SIZE / 4096],
+            code_epoch: 1,
         }
     }
 }
@@ -157,7 +161,47 @@ impl PspMemory {
     }
 
     #[inline(always)]
+    pub fn code_epoch(&self) -> u64 {
+        self.code_epoch
+    }
+
+    pub(crate) fn mark_code_page(&mut self, ram_off: usize) {
+        if let Some(slot) = self.ram_code_pages.get_mut(ram_off >> 12) {
+            *slot = 1;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn jit_pointers(&mut self) -> (*mut u8, *mut u64, *const u8, *mut u64, *mut u64, u8) {
+        (
+            self.ram.as_mut_ptr(),
+            self.ram_page_generation.as_mut_ptr(),
+            self.ram_code_pages.as_ptr(),
+            &mut self.write_generation as *mut u64,
+            &mut self.code_epoch as *mut u64,
+            u8::from(self.track_guest_writes),
+        )
+    }
+
+    #[inline(always)]
+    fn bump_code_if_written(&mut self, ram_off: usize, len: usize) {
+        let first_page = ram_off >> 12;
+        if self.ram_code_pages[first_page] != 0 {
+            self.code_epoch = self.code_epoch.wrapping_add(1);
+            return;
+        }
+        let last_page = (ram_off + len - 1) >> 12;
+        if last_page != first_page && self.ram_code_pages[last_page] != 0 {
+            self.code_epoch = self.code_epoch.wrapping_add(1);
+        }
+    }
+
+    #[inline(always)]
     fn mark_ram_write(&mut self, ram_off: usize, len: usize) {
+        self.bump_code_if_written(ram_off, len);
+        if !self.track_guest_writes {
+            return;
+        }
         self.write_generation = self.write_generation.wrapping_add(1).max(1);
         let generation = self.write_generation;
         let first_page = ram_off >> 12;
@@ -211,9 +255,7 @@ impl PspMemory {
         let paddr = vaddr & 0x1FFF_FFFF;
         let ram_off = paddr.wrapping_sub(RAM_BASE) as usize;
         if ram_off < RAM_SIZE {
-            if self.track_guest_writes {
-                self.mark_ram_write(ram_off, 1);
-            }
+            self.mark_ram_write(ram_off, 1);
             self.ram[ram_off] = val;
             return;
         }
@@ -230,9 +272,7 @@ impl PspMemory {
         let paddr = vaddr & 0x1FFF_FFFF;
         let ram_off = paddr.wrapping_sub(RAM_BASE) as usize;
         if ram_off <= RAM_SIZE - 2 {
-            if self.track_guest_writes {
-                self.mark_ram_write(ram_off, 2);
-            }
+            self.mark_ram_write(ram_off, 2);
             self.ram[ram_off..ram_off + 2].copy_from_slice(&val.to_le_bytes());
             return;
         }
@@ -249,9 +289,7 @@ impl PspMemory {
         let paddr = vaddr & 0x1FFF_FFFF;
         let ram_off = paddr.wrapping_sub(RAM_BASE) as usize;
         if ram_off <= RAM_SIZE - 4 {
-            if self.track_guest_writes {
-                self.mark_ram_write(ram_off, 4);
-            }
+            self.mark_ram_write(ram_off, 4);
             self.ram[ram_off..ram_off + 4].copy_from_slice(&val.to_le_bytes());
             return;
         }
@@ -324,7 +362,22 @@ impl PspMemory {
     }
 
     fn mark_guest_range(&mut self, vaddr: u32, len: usize) {
-        if !self.track_guest_writes || len == 0 {
+        if len == 0 {
+            return;
+        }
+        let paddr = vaddr & 0x1fff_ffff;
+        if let Some(off) = paddr.checked_sub(RAM_BASE).map(|o| o as usize) {
+            if off < self.ram.len() {
+                let end_page = (off + len.min(self.ram.len() - off) - 1) >> 12;
+                for page in (off >> 12)..=end_page {
+                    if self.ram_code_pages[page] != 0 {
+                        self.code_epoch = self.code_epoch.wrapping_add(1);
+                        break;
+                    }
+                }
+            }
+        }
+        if !self.track_guest_writes {
             return;
         }
         let mut offset = 0usize;

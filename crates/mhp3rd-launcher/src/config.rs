@@ -22,6 +22,7 @@ pub enum WindowMode {
 pub enum FpsTarget {
     Fps30,
     Fps60,
+    Fps90,
     Fps120,
     Fps144,
     Fps165,
@@ -34,6 +35,7 @@ impl FpsTarget {
         match self {
             Self::Fps30 => 33_333,
             Self::Fps60 => 16_667,
+            Self::Fps90 => 11_111,
             Self::Fps120 => 8_333,
             Self::Fps144 => 6_944,
             Self::Fps165 => 6_061,
@@ -42,15 +44,28 @@ impl FpsTarget {
         }
     }
 
+    pub fn emulation_interval_us(self) -> u64 {
+        if matches!(self, Self::Fps30 | Self::Fps60 | Self::Fps90 | Self::Fps120) {
+            16_667
+        } else {
+            self.frame_interval_us()
+        }
+    }
+
+    pub fn interpolates(self) -> bool {
+        matches!(self, Self::Fps60 | Self::Fps90 | Self::Fps120)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Fps30 => "30 FPS",
-            Self::Fps60 => "60 FPS (Best Experience)",
+            Self::Fps60 => "60 FPS",
+            Self::Fps90 => "90 FPS",
             Self::Fps120 => "120 FPS",
-            Self::Fps144 => "144 FPS",
-            Self::Fps165 => "165 FPS",
-            Self::Fps180 => "180 FPS",
-            Self::Uncapped => "Uncapped",
+            Self::Fps144 => "144 Hz Fast-Forward",
+            Self::Fps165 => "165 Hz Fast-Forward",
+            Self::Fps180 => "180 Hz Fast-Forward",
+            Self::Uncapped => "Uncapped Fast-Forward",
         }
     }
 }
@@ -119,6 +134,7 @@ impl Default for KeyBindings {
 pub struct LauncherConfig {
     pub iso_path: Option<PathBuf>,
     pub resolution_scale: u32,
+    pub adaptive_resolution: bool,
     pub window_resolution: Option<[u32; 2]>,
     pub msaa_samples: u32,
     pub anisotropic_filtering: u32,
@@ -144,6 +160,7 @@ impl Default for LauncherConfig {
         Self {
             iso_path: None,
             resolution_scale: 4,
+            adaptive_resolution: false,
             window_resolution: None,
             msaa_samples: 4,
             anisotropic_filtering: 8,
