@@ -643,7 +643,6 @@ impl GeometryPresenter {
         scale: u32,
         output: &mut [u32],
     ) -> bool {
-        let _gpu = lock_gpu();
         if !(1..=frame.size.width / 480).contains(&scale)
             || output.len() != 480 * 272 * (scale as usize).pow(2)
         {

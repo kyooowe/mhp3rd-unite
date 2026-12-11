@@ -357,7 +357,6 @@ impl VulkanRaster {
         pixels: &mut [u32],
         keep_gpu_valid: bool,
     ) -> bool {
-        let _gpu = lock_gpu();
         if !keep_gpu_valid {
             self.recorded.remove(&fb_key);
         }
@@ -412,7 +411,6 @@ impl VulkanRaster {
         depth: &mut [u16],
         keep_gpu_valid: bool,
     ) -> bool {
-        let _gpu = lock_gpu();
         let Some(target) = self.depth_targets.get_mut(&z_key) else {
             return true;
         };
@@ -765,13 +763,19 @@ fn submit_and_read(
     if failed.load(Ordering::Relaxed) {
         return false;
     }
-    let submission = queue.submit([encoder.finish()]);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    readback
-        .slice(..byte_len)
-        .map_async(gpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
+    let submission = {
+        let _gpu = lock_gpu();
+        let submission = queue.submit([encoder.finish()]);
+        readback
+            .slice(..byte_len)
+            .map_async(gpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        submission
+    };
+    // The caller exclusively owns this readback buffer. Presentation can
+    // submit its own work while the guest waits for the map to complete.
     let _ = device.poll(gpu::Maintain::WaitForSubmissionIndex(submission));
     if !matches!(rx.recv(), Ok(Ok(()))) {
         failed.store(true, Ordering::Relaxed);

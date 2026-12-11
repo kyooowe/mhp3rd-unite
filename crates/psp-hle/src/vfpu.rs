@@ -1,13 +1,15 @@
 //! Allegrex vector math. Registers are stored as eight column-major 4x4 matrices.
 use crate::cpu::CpuState;
 
+#[inline(always)]
 pub(crate) fn scalar_index(reg: u8) -> usize {
     ((reg >> 2) & 7) as usize * 16 + (reg & 3) as usize * 4 + (reg >> 5) as usize
 }
 
-pub(crate) fn indices(reg: u8, n: usize) -> Vec<usize> {
+#[inline(always)]
+pub(crate) fn indices(reg: u8, n: usize) -> [usize; 4] {
     if n == 1 {
-        return vec![scalar_index(reg)];
+        return [scalar_index(reg), 0, 0, 0];
     }
     let base = ((reg >> 2) & 7) as usize * 16;
     let start = if n == 3 {
@@ -16,16 +18,17 @@ pub(crate) fn indices(reg: u8, n: usize) -> Vec<usize> {
         (reg >> 5) & 2
     } as usize;
     let fixed = (reg & 3) as usize;
-    (0..n)
-        .map(|i| {
-            let moving = (start + i) & 3;
-            base + if reg & 32 == 0 {
+    let mut out = [0usize; 4];
+    for i in 0..n {
+        let moving = (start + i) & 3;
+        out[i] = base
+            + if reg & 32 == 0 {
                 fixed * 4 + moving
             } else {
                 moving * 4 + fixed
-            }
-        })
-        .collect()
+            };
+    }
+    out
 }
 
 fn matrix_index(reg: u8, n: usize, col: usize, row: usize) -> usize {
@@ -40,10 +43,12 @@ fn matrix_index(reg: u8, n: usize, col: usize, row: usize) -> usize {
     base + if reg & 32 == 0 { x * 4 + y } else { y * 4 + x }
 }
 
+#[inline(always)]
 fn read(cpu: &CpuState, reg: u8, n: usize) -> [f32; 4] {
     let mut result = [0.0; 4];
-    for (lane, idx) in indices(reg, n).into_iter().enumerate() {
-        result[lane] = cpu.vfpu[idx];
+    let idxs = indices(reg, n);
+    for lane in 0..n {
+        result[lane] = cpu.vfpu[idxs[lane]];
     }
     result
 }
@@ -70,14 +75,16 @@ fn prefix(values: [f32; 4], bits: u32) -> [f32; 4] {
     })
 }
 
+#[inline(always)]
 fn write(cpu: &mut CpuState, reg: u8, n: usize, values: [f32; 4]) {
     let bits = cpu.vfpu_prefix[2];
-    for (lane, idx) in indices(reg, n).into_iter().enumerate() {
+    let idxs = indices(reg, n);
+    for lane in 0..n {
         if bits & (1 << (8 + lane)) != 0 {
             continue;
         }
         let x = values[lane];
-        cpu.vfpu[idx] = match (bits >> (lane * 2)) & 3 {
+        cpu.vfpu[idxs[lane]] = match (bits >> (lane * 2)) & 3 {
             1 => x.clamp(0.0, 1.0),
             3 => x.clamp(-1.0, 1.0),
             _ => x,
@@ -508,8 +515,8 @@ mod tests {
     #[test]
     fn row_vectors_do_not_skip_the_first_column() {
         assert_eq!(indices(32, 4), [0, 4, 8, 12]);
-        assert_eq!(indices(64, 2), [2, 3]);
-        assert_eq!(indices(64, 3), [1, 2, 3]);
+        assert_eq!(&indices(64, 2)[..2], [2, 3]);
+        assert_eq!(&indices(64, 3)[..3], [1, 2, 3]);
     }
     #[test]
     fn half_immediates_and_rotation_build_finite_camera_values() {

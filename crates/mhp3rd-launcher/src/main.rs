@@ -299,6 +299,7 @@ fn spawn_emulation_worker(
             let mut on_title_menu = false;
             let mut menu_render_cooldown = 0u8;
             let mut save_render_cooldown = 0u8;
+            let mut loading_screen = false;
             let mut rendered_title_menu_row = 0;
             let mut keyboard_taps = KeyboardTaps::default();
             let mut resolution = RenderResolution::default();
@@ -377,6 +378,7 @@ fn spawn_emulation_worker(
 
                 let pixels_before = cpu.ge.pixels_written;
                 let draws_before = cpu.ge.non_through_prim_count;
+                let lists_before = cpu.ge.list_count;
                 let work_started = Instant::now();
                 psp_hle::interp::run_frame(&mut cpu, &mut mem, 1_500_000);
                 if skip_save_frame {
@@ -447,9 +449,21 @@ fn spawn_emulation_worker(
                     || fb_dirty
                     || (!mem.tracks_guest_writes() && cpu.vblank_wait);
                 let in_movie_now = cpu.is_playing_movie();
+                let draws_3d = cpu.ge.non_through_prim_count != draws_before;
                 let memory_stick_screen = cpu.is_memory_stick_screen();
+                if !interpolation_enabled
+                    || in_movie
+                    || in_movie_now
+                    || memory_stick_screen
+                    || cpu.osk.request.is_some()
+                    || draws_3d
+                {
+                    loading_screen = false;
+                } else if cpu.ge.list_count != lists_before {
+                    loading_screen = cpu.ge.has_loading_frame(fb, stride, fmt);
+                }
                 if memory_stick_screen {
-                    // A suppressed dialog must also stay out of the interpolation history.
+                    // Keep Memory Stick dialogs visible without interpolating them.
                     cpu.ge.take_geometry_frame(fb, stride, fmt);
                 }
                 let skipping_movie = in_movie_now && cpu.mpeg.skip_requested();
@@ -465,8 +479,7 @@ fn spawn_emulation_worker(
                 let publish_due = if in_movie_now {
                     cpu.vblank_wait && !skipping_movie
                 } else {
-                    !memory_stick_screen
-                        && menu_fast_forward_frames == 0
+                    menu_fast_forward_frames == 0
                         && !skip_static_menu
                         && !skip_save_frame
                         && (!direct
@@ -486,10 +499,6 @@ fn spawn_emulation_worker(
                 if publish_due {
                     let size = [480 * scale_usize, 272 * scale_usize];
                     let total = size[0] * size[1];
-                    let draws_3d = cpu.ge.non_through_prim_count != draws_before;
-                    let loading = interpolation_enabled
-                        && list_changed
-                        && cpu.ge.has_loading_frame(fb, stride, fmt);
                     let vulkan = if direct && matches!(frame_status, VulkanFrameStatus::Ready(_)) {
                         cpu.ge.vulkan_framebuffer(&mem, fb, stride, fmt)
                     } else {
@@ -565,8 +574,9 @@ fn spawn_emulation_worker(
                         guard.geometry = cpu.ge.take_geometry_frame(fb, stride, fmt);
                         guard.interpolate = !in_movie
                             && !in_movie_now
+                            && !memory_stick_screen
                             && cpu.osk.request.is_none()
-                            && (draws_3d || loading || guard.geometry.is_some());
+                            && (draws_3d || loading_screen || guard.geometry.is_some());
                         guard.seq = guard.seq.wrapping_add(1);
                         shared.frame_seq.store(guard.seq, Ordering::Release);
                     }
@@ -589,13 +599,17 @@ fn spawn_emulation_worker(
                     resolution.observe(
                         work_started.elapsed(),
                         Duration::from_micros(budget_us),
-                        cpu.ge.non_through_prim_count != draws_before,
+                        draws_3d,
                     );
                 }
 
                 if cpu.vblank_wait {
                     let interval_us = if in_movie_now {
                         16_667
+                    } else if loading_screen {
+                        // Advance the loader as soon as work completes. Frame publication
+                        // remains paced separately.
+                        0
                     } else if on_title_menu && menu_fast_forward_frames == 0 {
                         selected_interval_us.max(16_667)
                     } else {

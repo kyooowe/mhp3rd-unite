@@ -530,7 +530,7 @@ pub(crate) fn exec_simple(cpu: &mut CpuState, mem: &mut PspMemory, pc: u32, insn
             let addr = cpu.gpr[rs as usize].wrapping_add(off as i32 as u32);
             if quad {
                 let idxs = crate::vfpu::indices(vt, 4);
-                for (i, idx) in idxs.into_iter().enumerate() {
+                for (i, &idx) in idxs.iter().enumerate() {
                     cpu.vfpu[idx] = f32::from_bits(mem.read_u32(addr.wrapping_add((i * 4) as u32)));
                 }
             } else {
@@ -541,7 +541,7 @@ pub(crate) fn exec_simple(cpu: &mut CpuState, mem: &mut PspMemory, pc: u32, insn
             let addr = cpu.gpr[rs as usize].wrapping_add(off as i32 as u32);
             if quad {
                 let idxs = crate::vfpu::indices(vt, 4);
-                for (i, idx) in idxs.into_iter().enumerate() {
+                for (i, &idx) in idxs.iter().enumerate() {
                     mem.write_u32(addr.wrapping_add((i * 4) as u32), cpu.vfpu[idx].to_bits());
                 }
             } else {

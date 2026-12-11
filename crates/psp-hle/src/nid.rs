@@ -1039,11 +1039,26 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             cpu.gpr[2] = 0;
             cpu.yield_thread_from_stub();
         }
+        NID_SCE_ATRAC_DECODE_DATA => {
+            // Standalone ATRAC is silent. Report end of stream so the guest
+            // can retire the sound instead of waiting for samples forever.
+            for (addr, value) in [(cpu.gpr[6], 0), (cpu.gpr[7], 1), (cpu.gpr[8], 0)] {
+                if mem.is_valid_range(addr, 4) {
+                    mem.write_u32(addr, value);
+                }
+            }
+            cpu.gpr[2] = 0x8063_0024; // SCE_ATRAC_ERROR_ALLDATA_WAS_DECODED
+        }
+        NID_SCE_ATRAC_GET_REMAIN_FRAME => {
+            let addr = cpu.gpr[5];
+            if mem.is_valid_range(addr, 4) {
+                mem.write_u32(addr, 0);
+            }
+            cpu.gpr[2] = 0;
+        }
         NID_SCE_AUDIO_CH_RELEASE
         | NID_SCE_AUDIO_SET_CH_DATA_LEN
         | NID_SCE_AUDIO_GET_CH_REST_LEN
-        | NID_SCE_ATRAC_DECODE_DATA
-        | NID_SCE_ATRAC_GET_REMAIN_FRAME
         | NID_SCE_ATRAC_RELEASE_ID
         | NID_SCE_MPEG_ATRAC_DECODE
         | NID_SCE_KERNEL_POWER_TICK
@@ -1800,6 +1815,28 @@ fn read_cstr(mem: &PspMemory, mut addr: u32) -> String {
 mod tests {
     use super::*;
     use crate::cpu::PspThread;
+
+    #[test]
+    fn silent_atrac_reports_end_of_stream() {
+        let mut cpu = CpuState::new();
+        let mut mem = PspMemory::new();
+        let samples = crate::memory::RAM_BASE;
+        let finished = samples + 4;
+        let remaining = samples + 8;
+        mem.write_u32(samples, 2048);
+        mem.write_u32(finished, 0);
+        mem.write_u32(remaining, 3);
+        cpu.gpr[6] = samples;
+        cpu.gpr[7] = finished;
+        cpu.gpr[8] = remaining;
+
+        dispatch(NID_SCE_ATRAC_DECODE_DATA, &mut cpu, &mut mem);
+
+        assert_eq!(cpu.gpr[2], 0x8063_0024);
+        assert_eq!(mem.read_u32(samples), 0);
+        assert_eq!(mem.read_u32(finished), 1);
+        assert_eq!(mem.read_u32(remaining), 0);
+    }
 
     fn make_started_thread(id: u32, entry: u32) -> PspThread {
         PspThread {
