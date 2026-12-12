@@ -182,6 +182,14 @@ mod x64_impl {
     }
 
     impl JitCache {
+        #[cfg(test)]
+        pub(super) fn interpreter_only() -> Self {
+            Self {
+                disabled: true,
+                ..Self::default()
+            }
+        }
+
         fn reset_all(&mut self) {
             self.entries.fill(BlockEntry::default());
             self.fast_table.fill(FastEntry::default());
@@ -2070,7 +2078,11 @@ mod x64_impl {
         if cache.disabled {
             cpu.jit = Some(cache);
             let mut steps = 0;
-            while cpu.running && !cpu.vblank_wait && steps < max_steps {
+            while cpu.running
+                && !cpu.vblank_wait
+                && steps < max_steps
+                && cpu.steps_until_scheduler_event() > 0
+            {
                 interp::step(cpu, mem);
                 steps += 1;
             }
@@ -2096,6 +2108,10 @@ mod x64_impl {
 
         let mut steps = 0usize;
         while cpu.running && !cpu.vblank_wait && steps < max_steps {
+            let remaining = (max_steps - steps).min(cpu.steps_until_scheduler_event());
+            if remaining == 0 {
+                break;
+            }
             let pc = cpu.pc;
             if pc == RETURN_SENTINEL || cpu.lookup_nid(pc).is_some() {
                 interp::step(cpu, mem);
@@ -2131,7 +2147,7 @@ mod x64_impl {
                     FastEntry::default()
                 };
             }
-            if entry.fallback || (max_steps - steps) < entry.steps as usize {
+            if entry.fallback || remaining < entry.steps as usize {
                 interp::step(cpu, mem);
                 steps += 1;
                 env.track_writes = u8::from(mem.tracks_guest_writes());
@@ -2145,7 +2161,7 @@ mod x64_impl {
             env.fast_table = cache.fast_table.as_ptr();
             env.dispatch_stub = cache.dispatch_stub.unwrap();
             env.expected_epoch = epoch;
-            env.steps_left = (max_steps - steps).min(i32::MAX as usize) as i32;
+            env.steps_left = remaining.min(i32::MAX as usize) as i32;
             let ran = unsafe { enter_fn(&mut env as *mut JitEnv, entry.ptr.unwrap()) } as usize;
             steps += ran;
         }
@@ -2166,7 +2182,11 @@ mod x64_impl {
 
     pub fn run_chunk(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> usize {
         let mut steps = 0usize;
-        while cpu.running && !cpu.vblank_wait && steps < max_steps {
+        while cpu.running
+            && !cpu.vblank_wait
+            && steps < max_steps
+            && cpu.steps_until_scheduler_event() > 0
+        {
             interp::step(cpu, mem);
             steps += 1;
         }
@@ -2344,91 +2364,23 @@ mod tests {
 
         let mut t_interp = std::time::Duration::ZERO;
         let mut t_jit = std::time::Duration::ZERO;
-        let mut chunk_i = 0usize;
-        let mut chunk_j = 0usize;
+        cpu_i.jit = Some(Box::new(JitCache::interpreter_only()));
         for frame in 0..1600 {
-            let mut si = 0usize;
-            let mut sj = 0usize;
-            cpu_i.vblank_wait = false;
-            cpu_j.vblank_wait = false;
-            while (cpu_i.running && !cpu_i.vblank_wait && si < 1_500_000)
-                || (cpu_j.running && !cpu_j.vblank_wait && sj < 1_500_000)
-            {
-                let prev_pc = cpu_j.pc;
-                let step_cap = (1_500_000 - sj).min(300_000 - chunk_j).min(64);
-                if step_cap == 0 {
-                    break;
-                }
-                let tj0 = std::time::Instant::now();
-                let ran = run_chunk(&mut cpu_j, &mut mem_j, step_cap);
-                t_jit += tj0.elapsed();
-                assert!(ran > 0);
-                sj += ran;
-                chunk_j += ran;
-                if cpu_j.running && !cpu_j.vblank_wait && chunk_j == 300_000 {
-                    cpu_j.yield_thread();
-                    chunk_j = 0;
-                }
-                let ti0 = std::time::Instant::now();
-                for _ in 0..ran {
-                    if !cpu_i.running || cpu_i.vblank_wait {
-                        break;
-                    }
-                    interp::step(&mut cpu_i, &mut mem_i);
-                    si += 1;
-                    chunk_i += 1;
-                    if cpu_i.running && !cpu_i.vblank_wait && chunk_i == 300_000 {
-                        cpu_i.yield_thread();
-                        chunk_i = 0;
-                    }
-                }
-                t_interp += ti0.elapsed();
-                if cpu_i.pc != cpu_j.pc
-                    || cpu_i.gpr != cpu_j.gpr
-                    || cpu_i.lo != cpu_j.lo
-                    || cpu_i.hi != cpu_j.hi
-                    || cpu_i.fcr31_cc != cpu_j.fcr31_cc
-                    || cpu_i.vblank_wait != cpu_j.vblank_wait
-                    || cpu_i.running != cpu_j.running
-                    || si != sj
-                {
-                    let mut listing = String::new();
-                    for off in 0..ran.min(32) {
-                        let a = prev_pc.wrapping_add((off as u32) * 4);
-                        let w = mem_i.read_u32(a);
-                        let d = allegrex::decode::decode(w, a);
-                        listing.push_str(&format!("  0x{a:08X}: 0x{w:08X} {d:?}\n"));
-                    }
-                    panic!(
-                        "Divergence at frame {frame} si={si} sj={sj} block_start=0x{prev_pc:08X} (ran {ran}):\npc_i=0x{:08X} pc_j=0x{:08X}\nvb=({},{}) lo=({},{}) hi=({},{}) cc=({},{})\ngpr_i={:?}\ngpr_j={:?}\nblock:\n{listing}",
-                        cpu_i.pc, cpu_j.pc, cpu_i.vblank_wait, cpu_j.vblank_wait, cpu_i.lo, cpu_j.lo, cpu_i.hi, cpu_j.hi, cpu_i.fcr31_cc, cpu_j.fcr31_cc, cpu_i.gpr, cpu_j.gpr
-                    );
-                }
-            }
-            chunk_i = 0;
-            chunk_j = 0;
-            // Advance vblank handlers too so full run_frame parity is checked!
-            for &mut ref mut c in [&mut cpu_i, &mut cpu_j] {
-                let _ = c;
-            }
-            let vi: Vec<(u32, u32, u32)> = cpu_i
-                .sub_intrs
-                .iter()
-                .filter(|(&(intno, _), h)| intno == 30 && h.enabled && h.handler != 0)
-                .map(|(&(_, subno), h)| (subno, h.handler, h.arg))
-                .collect();
-            for (subno, handler, arg) in vi {
-                interp::call_guest_fn(&mut cpu_i, &mut mem_i, handler, subno, arg);
-            }
-            let vj: Vec<(u32, u32, u32)> = cpu_j
-                .sub_intrs
-                .iter()
-                .filter(|(&(intno, _), h)| intno == 30 && h.enabled && h.handler != 0)
-                .map(|(&(_, subno), h)| (subno, h.handler, h.arg))
-                .collect();
-            for (subno, handler, arg) in vj {
-                interp::call_guest_fn(&mut cpu_j, &mut mem_j, handler, subno, arg);
-            }
+            let start = std::time::Instant::now();
+            let interpreted = interp::run_frame(&mut cpu_i, &mut mem_i, 1_500_000);
+            t_interp += start.elapsed();
+            let start = std::time::Instant::now();
+            let compiled = interp::run_frame(&mut cpu_j, &mut mem_j, 1_500_000);
+            t_jit += start.elapsed();
+            assert_eq!(interpreted, compiled, "instruction budget at frame {frame}");
+            assert_eq!(cpu_i.pc, cpu_j.pc, "PC at frame {frame}");
+            assert_eq!(cpu_i.gpr, cpu_j.gpr, "registers at frame {frame}");
+            assert_eq!(cpu_i.lo, cpu_j.lo, "LO at frame {frame}");
+            assert_eq!(cpu_i.hi, cpu_j.hi, "HI at frame {frame}");
+            assert_eq!(cpu_i.fcr31_cc, cpu_j.fcr31_cc, "FPU flags at frame {frame}");
+            assert_eq!(cpu_i.vblank_wait, cpu_j.vblank_wait, "VBlank at frame {frame}");
+            assert_eq!(cpu_i.running, cpu_j.running, "runtime state at frame {frame}");
+            assert_eq!(cpu_i.display_flip_count, cpu_j.display_flip_count, "display flips at frame {frame}");
         }
         println!(
             "1600 boot frames matched 100% (interp={:.1}ms, jit={:.1}ms)",

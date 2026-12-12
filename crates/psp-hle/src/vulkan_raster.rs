@@ -1256,7 +1256,17 @@ mod tests {
                 1,
                 fb_key,
                 z_key,
-                &[world, overlay],
+                &[world],
+                &[state],
+                &[],
+                &pixels,
+                &depth
+            ));
+            assert!(gpu.draw(
+                1,
+                fb_key,
+                z_key,
+                &[overlay],
                 &[state],
                 &[],
                 &pixels,

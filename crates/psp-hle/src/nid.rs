@@ -435,6 +435,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
                 waiting_frame: false,
                 waiting_vblank: false,
                 wait_vblanks: 0,
+                delay_until: None,
                 sleeping: false,
                 wakeup_count: 0,
             });
@@ -461,6 +462,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
                 t.gpr[4] = arglen;
                 t.gpr[5] = child_argp;
                 t.pc = t.entry;
+                t.delay_until = None;
                 t.started = true;
                 cpu.hle_logs.push(format!(
                     "[HLE] sceKernelStartThread(thid={thid}, entry=0x{:08X})",
@@ -520,16 +522,11 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             // Do not let a polling display thread terminate thread 0's VBlank early
             // after an instruction-quantum preemption while thread 0 is still mid-frame.
             let t0_busy = cpu.current_thread_idx == Some(1)
-                && cpu.threads.first().is_some_and(|t0| {
-                    t0.started
-                        && !t0.sleeping
-                        && !t0.waiting_frame
-                        && t0.wait_vblanks == 0
-                        && t0.waiting_sema.is_none()
-                        && t0.waiting_ef.is_none()
-                        && t0.waiting_mutex.is_none()
-                });
-            if matches!(cpu.current_thread_idx, Some(0) | Some(1)) && !t0_busy {
+                && cpu.threads.first().is_some_and(CpuState::is_runnable);
+            if matches!(cpu.current_thread_idx, Some(0) | Some(1))
+                && !t0_busy
+                && !cpu.delay_due_before_vblank()
+            {
                 cpu.vblank_wait = true;
             }
             if let Some(cur) = cpu.current_thread_idx {
@@ -577,13 +574,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             cpu.gpr[2] = count;
         }
         NID_SCE_KERNEL_DELAY_THREAD | NID_SCE_KERNEL_DELAY_THREAD_CB | NID_SCE_KERNEL_DELAY_THREAD_US => {
-            if cpu.gpr[4] >= 1000 {
-                if let Some(cur) = cpu.current_thread_idx {
-                    if cur < cpu.threads.len() {
-                        cpu.threads[cur].waiting_frame = true;
-                    }
-                }
-            }
+            cpu.delay_current_thread(cpu.gpr[4]);
             cpu.gpr[2] = 0;
             cpu.yield_thread_from_stub();
         }
@@ -1859,9 +1850,89 @@ mod tests {
             waiting_frame: false,
             waiting_vblank: false,
             wait_vblanks: 0,
+            delay_until: None,
             sleeping: false,
             wakeup_count: 0,
         }
+    }
+
+    #[test]
+    fn one_millisecond_delay_expires_before_vblank() {
+        let mut cpu = CpuState::new();
+        let mut mem = PspMemory::new();
+        cpu.threads = vec![
+            make_started_thread(1, 0x0880_0100),
+            make_started_thread(2, 0x0880_0200),
+        ];
+        cpu.current_thread_idx = Some(0);
+        cpu.begin_scheduler_frame();
+        cpu.gpr[4] = 1_000;
+        cpu.gpr[31] = 0x0880_0108;
+
+        dispatch(NID_SCE_KERNEL_DELAY_THREAD, &mut cpu, &mut mem);
+        assert_eq!(cpu.current_thread_idx, Some(1));
+        assert_eq!(cpu.steps_until_scheduler_event(), 90_000);
+        cpu.insn_count = 89_999;
+        cpu.yield_thread();
+        assert_eq!(cpu.current_thread_idx, Some(1));
+        cpu.insn_count += 1;
+        cpu.yield_thread();
+        assert_eq!(cpu.current_thread_idx, Some(0));
+        assert_eq!(cpu.pc, 0x0880_0108);
+        assert!(!cpu.vblank_wait);
+    }
+
+    #[test]
+    fn delay_crosses_vblank_without_waking_early() {
+        let mut cpu = CpuState::new();
+        let mut mem = PspMemory::new();
+        cpu.threads.push(make_started_thread(1, 0x0880_0100));
+        cpu.current_thread_idx = Some(0);
+        cpu.begin_scheduler_frame();
+        cpu.gpr[4] = 20_000;
+        dispatch(NID_SCE_KERNEL_DELAY_THREAD_CB, &mut cpu, &mut mem);
+        assert!(cpu.vblank_wait);
+        assert_eq!(cpu.threads[0].delay_until, Some(1_800_000));
+
+        cpu.begin_scheduler_frame();
+        assert!(!cpu.vblank_wait);
+        assert_eq!(cpu.threads[0].delay_until, None);
+    }
+
+    #[test]
+    fn instruction_slice_does_not_start_a_new_vblank() {
+        let mut cpu = CpuState::new();
+        cpu.begin_scheduler_frame();
+        cpu.insn_count = 300_000;
+        cpu.begin_scheduler_frame();
+        assert_eq!(cpu.steps_until_scheduler_event(), 1_200_000);
+
+        cpu.insn_count = 1_500_000;
+        cpu.yield_thread();
+        assert!(cpu.vblank_wait);
+        cpu.begin_scheduler_frame();
+        assert_eq!(cpu.steps_until_scheduler_event(), 1_500_000);
+    }
+
+    #[test]
+    fn display_wait_lets_a_short_timer_finish_first() {
+        let mut cpu = CpuState::new();
+        let mut mem = PspMemory::new();
+        cpu.threads = vec![
+            make_started_thread(1, 0x0880_0100),
+            make_started_thread(2, 0x0880_0200),
+        ];
+        cpu.current_thread_idx = Some(0);
+        cpu.begin_scheduler_frame();
+        cpu.gpr[4] = 1_000;
+        dispatch(NID_SCE_KERNEL_DELAY_THREAD, &mut cpu, &mut mem);
+        assert_eq!(cpu.current_thread_idx, Some(1));
+
+        dispatch(NID_SCE_DISPLAY_WAIT_VBLANK_START, &mut cpu, &mut mem);
+        assert!(!cpu.vblank_wait);
+        assert_eq!(cpu.current_thread_idx, Some(0));
+        assert!(cpu.threads[1].waiting_vblank);
+        assert_eq!(cpu.steps_until_scheduler_event(), 1_410_000);
     }
 
     #[test]

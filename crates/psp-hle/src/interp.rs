@@ -5,7 +5,7 @@ use crate::memory::{PspMemory, RAM_BASE, RAM_SIZE};
 
 /// Executes up to `max_steps` instructions, stopping early on VBlank or halt.
 pub fn run_frame(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> usize {
-    cpu.vblank_wait = false;
+    cpu.begin_scheduler_frame();
     cpu.mpeg.observe_skip_button(cpu.ctrl_buttons & 0x6008 != 0);
     let pixels_before = cpu.ge.pixels_written;
     let lists_before = cpu.ge.list_count;
@@ -16,17 +16,21 @@ pub fn run_frame(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> u
         OpeningMovieSkip::Pressing(frames) => OpeningMovieSkip::Pressing(frames - 1),
         state => state,
     };
-    for t in &mut cpu.threads {
-        t.waiting_frame = false;
-        t.waiting_vblank = false;
-        t.wait_vblanks = t.wait_vblanks.saturating_sub(1);
-    }
     let mut steps = 0usize;
     while cpu.running && !cpu.vblank_wait && steps < max_steps {
-        let chunk = (max_steps - steps).min(300_000);
+        let chunk = (max_steps - steps)
+            .min(300_000)
+            .min(cpu.steps_until_scheduler_event());
+        if chunk == 0 {
+            cpu.yield_thread();
+            continue;
+        }
         let ran = crate::jit_x64::run_chunk(cpu, mem, chunk);
         steps += ran;
-        if cpu.running && !cpu.vblank_wait && ran == 300_000 {
+        if cpu.running
+            && !cpu.vblank_wait
+            && (ran == 300_000 || cpu.steps_until_scheduler_event() == 0)
+        {
             cpu.yield_thread();
         }
     }
@@ -38,14 +42,16 @@ pub fn run_frame(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> u
             cpu.ge.pixels_written != pixels_before || cpu.ge.list_count != lists_before,
         );
     }
-    let vblank_handlers: Vec<(u32, u32, u32)> = cpu
-        .sub_intrs
-        .iter()
-        .filter(|(&(intno, _), h)| intno == 30 && h.enabled && h.handler != 0)
-        .map(|(&(_, subno), h)| (subno, h.handler, h.arg))
-        .collect();
-    for (subno, handler, arg) in vblank_handlers {
-        call_guest_fn(cpu, mem, handler, subno, arg);
+    if cpu.vblank_wait {
+        let vblank_handlers: Vec<(u32, u32, u32)> = cpu
+            .sub_intrs
+            .iter()
+            .filter(|(&(intno, _), h)| intno == 30 && h.enabled && h.handler != 0)
+            .map(|(&(_, subno), h)| (subno, h.handler, h.arg))
+            .collect();
+        for (subno, handler, arg) in vblank_handlers {
+            call_guest_fn(cpu, mem, handler, subno, arg);
+        }
     }
     steps
 }
@@ -140,8 +146,11 @@ pub fn step(cpu: &mut CpuState, mem: &mut PspMemory) {
     // Handle return from module_start / thread entry
     if pc == RETURN_SENTINEL {
         if let Some(cur) = cpu.current_thread_idx {
-            if cur < cpu.threads.len() {
-                cpu.threads[cur].started = false;
+            cpu.threads[cur].started = false;
+            cpu.threads[cur].delay_until = None;
+            if cpu.threads.iter().any(|thread| thread.started) {
+                cpu.yield_thread();
+                return;
             }
         }
         if let Some(idx) = cpu.threads.iter().position(|t| t.started) {

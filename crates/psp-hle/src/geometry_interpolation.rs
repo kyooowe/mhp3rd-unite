@@ -71,30 +71,35 @@ impl GeometryFrame {
         let start_vertex = (self.vertices.len() / WORDS_PER_VERTEX) as u32;
         self.vertices.extend_from_slice(&source.vertices);
         self.keys.extend(triangles.iter().map(|tri| tri.motion_key));
-        self.passes.push(ReplayPass {
-            color_clear: match color_load {
-                gpu::LoadOp::Clear(value) => Some(value),
-                _ => None,
-            },
-            depth_clear: match depth_load {
-                gpu::LoadOp::Clear(value) => Some(value),
-                _ => None,
-            },
-            vertices_end: (self.vertices.len() / WORDS_PER_VERTEX) as u32,
-            draws: source
-                .draws
-                .iter()
-                .map(|(draw, end)| ReplayDraw {
-                    pipeline: draw.pipeline,
-                    texture: source.images[&draw.texture].bindings[draw.sampler]
-                        .as_ref()
-                        .expect("recorded draw sampler binding was prepared")
-                        .clone(),
-                    scissor: draw.scissor,
-                    end: start_vertex + end,
-                })
-                .collect(),
-        });
+        let color_clear = match color_load {
+            gpu::LoadOp::Clear(value) => Some(value),
+            gpu::LoadOp::Load => None,
+        };
+        let depth_clear = match depth_load {
+            gpu::LoadOp::Clear(value) => Some(value),
+            gpu::LoadOp::Load => None,
+        };
+        // Replay uses the same color and depth attachments throughout the frame.
+        // A guest flush that loads both attachments can continue the previous pass.
+        if self.passes.is_empty() || color_clear.is_some() || depth_clear.is_some() {
+            self.passes.push(ReplayPass {
+                color_clear,
+                depth_clear,
+                vertices_end: start_vertex,
+                draws: Vec::new(),
+            });
+        }
+        let pass = self.passes.last_mut().unwrap();
+        pass.vertices_end = (self.vertices.len() / WORDS_PER_VERTEX) as u32;
+        pass.draws.extend(source.draws.iter().map(|(draw, end)| ReplayDraw {
+            pipeline: draw.pipeline,
+            texture: source.images[&draw.texture].bindings[draw.sampler]
+                .as_ref()
+                .expect("recorded draw sampler binding was prepared")
+                .clone(),
+            scissor: draw.scissor,
+            end: start_vertex + end,
+        }));
         true
     }
 
@@ -599,13 +604,21 @@ impl GeometryPresenter {
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.set_vertex_buffer(1, self.motion_buffer.slice(..));
             pass.set_bind_group(1, &self.uniform_binding, &[]);
+            let mut previous: Option<&ReplayDraw> = None;
             for draw in &recorded.draws {
-                pass.set_pipeline(&self.pipelines[&draw.pipeline]);
-                pass.set_bind_group(0, &draw.texture, &[]);
-                let [x, y, w, h] = draw.scissor;
-                pass.set_scissor_rect(x * scale, y * scale, w * scale, h * scale);
+                if previous.is_none_or(|last| last.pipeline != draw.pipeline) {
+                    pass.set_pipeline(&self.pipelines[&draw.pipeline]);
+                }
+                if previous.is_none_or(|last| last.texture != draw.texture) {
+                    pass.set_bind_group(0, &draw.texture, &[]);
+                }
+                if previous.is_none_or(|last| last.scissor != draw.scissor) {
+                    let [x, y, w, h] = draw.scissor;
+                    pass.set_scissor_rect(x * scale, y * scale, w * scale, h * scale);
+                }
                 pass.draw(start..draw.end, 0..1);
                 start = draw.end;
+                previous = Some(draw);
             }
             debug_assert_eq!(start, recorded.vertices_end);
         }

@@ -13,6 +13,9 @@ pub type RecompiledFn = fn(&mut CpuState, &mut PspMemory);
 pub const RETURN_SENTINEL: u32 = 0xFFFF_FFF0;
 pub const HEAP_START: u32 = 0x0A30_0000;
 pub const HEAP_END: u32 = 0x0BF0_0000;
+// The runtime budgets 1.5 million guest instructions per 60 Hz frame.
+const SCHEDULER_TICKS_PER_US: u64 = 90;
+const VBLANK_TICKS: u64 = 1_500_000;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) enum OpeningMovieSkip {
@@ -51,6 +54,7 @@ pub struct PspThread {
     pub waiting_frame: bool,
     pub waiting_vblank: bool,
     pub wait_vblanks: u8,
+    pub(crate) delay_until: Option<u64>,
     pub sleeping: bool,
     pub wakeup_count: i32,
 }
@@ -84,6 +88,9 @@ pub struct CpuState {
     pub vblank_wait: bool,
     pub switched_thread: bool,
     pub insn_count: u64,
+    idle_ticks: u64,
+    next_vblank_tick: Option<u64>,
+    next_delay_tick: Option<u64>,
     pub display_fb_addr: u32,
     pub display_buf_width: u32,
     pub display_pixel_format: u32,
@@ -145,6 +152,9 @@ impl Default for CpuState {
             vblank_wait: false,
             switched_thread: false,
             insn_count: 0,
+            idle_ticks: 0,
+            next_vblank_tick: None,
+            next_delay_tick: None,
             display_fb_addr: VRAM_BASE,
             display_flip_count: 0,
             display_buf_width: 512,
@@ -282,6 +292,86 @@ impl CpuState {
         nid::dispatch(nid_val, self, mem);
     }
 
+    fn scheduler_tick(&self) -> u64 {
+        self.insn_count.saturating_add(self.idle_ticks)
+    }
+
+    fn advance_scheduler_to(&mut self, tick: u64) {
+        self.idle_ticks += tick.saturating_sub(self.scheduler_tick());
+    }
+
+    pub(crate) fn begin_scheduler_frame(&mut self) {
+        if let Some(tick) = self.next_vblank_tick {
+            if !self.vblank_wait {
+                return;
+            }
+            self.advance_scheduler_to(tick);
+        }
+        self.next_vblank_tick = Some(self.scheduler_tick() + VBLANK_TICKS);
+        self.vblank_wait = false;
+        for thread in &mut self.threads {
+            thread.waiting_frame = false;
+            thread.waiting_vblank = false;
+            thread.wait_vblanks = thread.wait_vblanks.saturating_sub(1);
+        }
+        self.wake_delayed_threads();
+        if self
+            .current_thread_idx
+            .is_some_and(|idx| !Self::is_runnable(&self.threads[idx]))
+        {
+            self.yield_thread();
+        }
+    }
+
+    pub(crate) fn delay_current_thread(&mut self, microseconds: u32) {
+        if let Some(idx) = self.current_thread_idx {
+            let tick = self.scheduler_tick() + u64::from(microseconds) * SCHEDULER_TICKS_PER_US;
+            self.threads[idx].delay_until = Some(tick);
+            self.next_delay_tick = Some(self.next_delay_tick.map_or(tick, |next| next.min(tick)));
+        }
+    }
+
+    pub(crate) fn delay_due_before_vblank(&self) -> bool {
+        self.next_delay_tick
+            .zip(self.next_vblank_tick)
+            .is_some_and(|(deadline, vblank)| deadline < vblank && self.scheduler_tick() < vblank)
+    }
+
+    pub(crate) fn steps_until_scheduler_event(&self) -> usize {
+        let deadline = self
+            .next_delay_tick
+            .unwrap_or(u64::MAX)
+            .min(self.next_vblank_tick.unwrap_or(u64::MAX));
+        deadline
+            .saturating_sub(self.scheduler_tick())
+            .try_into()
+            .unwrap_or(usize::MAX)
+    }
+
+    fn wake_delayed_threads(&mut self) {
+        let now = self.scheduler_tick();
+        self.next_delay_tick = None;
+        for thread in &mut self.threads {
+            if thread.delay_until.is_some_and(|tick| now >= tick) {
+                thread.delay_until = None;
+            }
+            if let Some(tick) = thread.delay_until.filter(|_| thread.started) {
+                self.next_delay_tick = Some(self.next_delay_tick.map_or(tick, |next| next.min(tick)));
+            }
+        }
+    }
+
+    pub(crate) fn is_runnable(thread: &PspThread) -> bool {
+        thread.started
+            && !thread.sleeping
+            && thread.waiting_sema.is_none()
+            && thread.waiting_ef.is_none()
+            && thread.waiting_mutex.is_none()
+            && !thread.waiting_frame
+            && thread.wait_vblanks == 0
+            && thread.delay_until.is_none()
+    }
+
     /// Saves current thread context (resuming at `pc`, or `$ra` when yielding from a stub)
     /// and switches to the next started thread.
     pub fn yield_thread(&mut self) {
@@ -293,25 +383,28 @@ impl CpuState {
     }
 
     fn yield_thread_at(&mut self, resume_pc: u32) -> bool {
+        self.wake_delayed_threads();
+        if self
+            .next_vblank_tick
+            .is_some_and(|tick| self.scheduler_tick() >= tick)
+        {
+            self.vblank_wait = true;
+        }
         let Some(cur) = self.current_thread_idx else {
             return false;
         };
-        let is_runnable = |t: &PspThread| {
-            t.started
-                && !t.sleeping
-                && t.waiting_sema.is_none()
-                && t.waiting_ef.is_none()
-                && t.waiting_mutex.is_none()
-                && !t.waiting_frame
-                && t.wait_vblanks == 0
-        };
         let n = self.threads.len();
-        let mut next = None;
-        for step in 1..=n {
-            let idx = (cur + step) % n;
-            if is_runnable(&self.threads[idx]) {
-                next = Some(idx);
-                break;
+        let next_runnable = |threads: &[PspThread]| {
+            (1..=n)
+                .map(|step| (cur + step) % n)
+                .find(|&idx| Self::is_runnable(&threads[idx]))
+        };
+        let mut next = next_runnable(&self.threads);
+        if next.is_none() && !self.vblank_wait && self.delay_due_before_vblank() {
+            if let Some(tick) = self.next_delay_tick {
+                self.advance_scheduler_to(tick);
+                self.wake_delayed_threads();
+                next = next_runnable(&self.threads);
             }
         }
         if next.is_none() {
@@ -329,17 +422,13 @@ impl CpuState {
                 if woke_vblank {
                     self.vblank_wait = true;
                 }
-                for step in 1..=n {
-                    let idx = (cur + step) % n;
-                    if is_runnable(&self.threads[idx]) {
-                        next = Some(idx);
-                        break;
-                    }
-                }
+                next = next_runnable(&self.threads);
             }
         }
         let Some(next_idx) = next else {
-            if self.threads.iter().any(|t| t.started && t.wait_vblanks > 0) {
+            if self.next_delay_tick.is_some()
+                || self.threads.iter().any(|t| t.started && t.wait_vblanks > 0)
+            {
                 self.vblank_wait = true;
             }
             return false;
