@@ -225,7 +225,7 @@ impl PresentationBlitter {
 mod tests {
     use super::*;
     use crate::ge::vulkan_raster::{
-        copy_texture, extent, layout, make_texture, submit_and_read, VulkanDevice,
+        copy_texture, extent, layout, lock_gpu, make_texture, submit_and_read, VulkanDevice,
     };
     use std::sync::atomic::AtomicBool;
 
@@ -285,6 +285,7 @@ mod tests {
                 size,
             );
             assert!(submit_and_read(
+                lock_gpu(),
                 &device,
                 &queue,
                 &AtomicBool::new(false),

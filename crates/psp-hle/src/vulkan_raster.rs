@@ -305,7 +305,6 @@ impl VulkanRaster {
     }
 
     pub(super) fn present_color(&mut self, key: FbKey) -> Option<Arc<VulkanFrame>> {
-        let _gpu = lock_gpu();
         let target = self.color_targets.get(&key)?;
         if !target.gpu_valid
             || target.pending_clear.is_some()
@@ -319,7 +318,9 @@ impl VulkanRaster {
             .get_or_insert_with(|| PresentationBlitter::new(&self.device));
         let frame =
             presentation.encode(&self.device, &mut encoder, &target.view, target.size, None);
-        self.queue.submit([encoder.finish()]);
+        let commands = encoder.finish();
+        let _gpu = lock_gpu();
+        self.queue.submit([commands]);
         Some(frame)
     }
 
@@ -334,7 +335,6 @@ impl VulkanRaster {
     }
 
     pub(super) fn set_color_clear(&mut self, fb_key: FbKey, scale: usize, color: u32) {
-        let _gpu = lock_gpu();
         self.recorded.remove(&fb_key);
         let size = extent(480 * scale as u32, 272 * scale as u32);
         let target = ensure_color_target(&self.device, &mut self.color_targets, fb_key, size);
@@ -344,7 +344,6 @@ impl VulkanRaster {
     }
 
     pub(super) fn set_depth_clear(&mut self, z_key: ZKey, scale: usize, depth: u16) {
-        let _gpu = lock_gpu();
         let size = extent(480 * scale as u32, 272 * scale as u32);
         let target = ensure_depth_target(&self.device, &mut self.depth_targets, z_key, size);
         target.gpu_valid = true;
@@ -463,6 +462,7 @@ impl VulkanRaster {
         copy: F,
     ) -> bool {
         submit_and_read(
+            lock_gpu(),
             &self.device,
             &self.queue,
             &self.failed,
@@ -538,7 +538,7 @@ impl VulkanRaster {
         if self.failed.load(Ordering::Relaxed) {
             return false;
         }
-        // Check the entire batch before locking/submitting. The caller can replay it on the CPU.
+        // Check the entire batch before submitting. The caller can replay it on the CPU.
         let Some(pipelines) = states.iter().map(pipeline_key).collect::<Option<Vec<_>>>() else {
             return false;
         };
@@ -565,9 +565,12 @@ impl VulkanRaster {
                     | usize::from(linear) << 2,
                 scissor: state.scissor,
             };
+            // Apply doubled source alpha in the shader before fixed-function blending.
+            let double_src = state.a_blend && state.blend_mode & 15 == 6;
             let flags = u32::from(state.use_tex)
                 | (u32::from(state.tex_func & 7 == 3) << 1)
-                | (u32::from(state.tex_func & 0x100 != 0) << 2);
+                | (u32::from(state.tex_func & 0x100 != 0) << 2)
+                | (u32::from(double_src) << 3);
             let alpha = if state.a_test {
                 state.a_test_func | state.a_test_ref << 8 | state.a_test_mask << 16
             } else {
@@ -601,7 +604,7 @@ impl VulkanRaster {
             }
         }
 
-        let _gpu = lock_gpu();
+        let guard = lock_gpu();
         if self.failed.load(Ordering::Relaxed) {
             return false;
         }
@@ -707,27 +710,40 @@ impl VulkanRaster {
             });
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             let mut first = 0;
+            let mut previous: Option<Draw> = None;
             for &(draw, end) in &self.draws {
-                pass.set_pipeline(&self.pipelines[&draw.pipeline]);
-                pass.set_bind_group(
-                    0,
-                    self.images[&draw.texture].bindings[draw.sampler]
-                        .as_ref()
-                        .expect("draw sampler binding was prepared"),
-                    &[],
-                );
-                let [x, y, w, h] = draw.scissor;
-                pass.set_scissor_rect(
-                    x * scale as u32,
-                    y * scale as u32,
-                    w * scale as u32,
-                    h * scale as u32,
-                );
+                if previous.is_none_or(|last| last.pipeline != draw.pipeline) {
+                    pass.set_pipeline(&self.pipelines[&draw.pipeline]);
+                }
+                if previous
+                    .is_none_or(|last| last.texture != draw.texture || last.sampler != draw.sampler)
+                {
+                    pass.set_bind_group(
+                        0,
+                        self.images[&draw.texture].bindings[draw.sampler]
+                            .as_ref()
+                            .expect("draw sampler binding was prepared"),
+                        &[],
+                    );
+                }
+                if previous.is_none_or(|last| last.scissor != draw.scissor) {
+                    let [x, y, w, h] = draw.scissor;
+                    pass.set_scissor_rect(
+                        x * scale as u32,
+                        y * scale as u32,
+                        w * scale as u32,
+                        h * scale as u32,
+                    );
+                }
                 pass.draw(first..end, 0..1);
                 first = end;
+                previous = Some(draw);
             }
         }
         self.queue.submit([encoder.finish()]);
+        // Recording geometry only reads worker-owned state. Let the presenter
+        // submit the previous frame while we prepare the next one.
+        drop(guard);
         color_target.gpu_valid = true;
         if self.draws.iter().any(|(draw, _)| draw.pipeline.color_write) {
             self.color_revision = self.color_revision.wrapping_add(1);
@@ -752,6 +768,7 @@ impl VulkanRaster {
 }
 
 fn submit_and_read(
+    guard: std::sync::MutexGuard<'_, ()>,
     device: &gpu::Device,
     queue: &gpu::Queue,
     failed: &AtomicBool,
@@ -764,16 +781,13 @@ fn submit_and_read(
         return false;
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let submission = {
-        let _gpu = lock_gpu();
-        let submission = queue.submit([encoder.finish()]);
-        readback
-            .slice(..byte_len)
-            .map_async(gpu::MapMode::Read, move |result| {
-                let _ = tx.send(result);
-            });
-        submission
-    };
+    let submission = queue.submit([encoder.finish()]);
+    readback
+        .slice(..byte_len)
+        .map_async(gpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+    drop(guard);
     // The caller exclusively owns this readback buffer. Presentation can
     // submit its own work while the guest waits for the map to complete.
     let _ = device.poll(gpu::Maintain::WaitForSubmissionIndex(submission));
@@ -895,12 +909,10 @@ fn pipeline_key(state: &Draw3DState) -> Option<PipelineKey> {
             _ => None,
         };
         Some(gpu::BlendComponent {
-            src_factor: factor(
-                state.blend_mode & 15,
-                state.blend_sfix,
-                F::Dst,
-                F::OneMinusDst,
-            )?,
+            src_factor: match state.blend_mode & 15 {
+                6 => F::One,
+                value => factor(value, state.blend_sfix, F::Dst, F::OneMinusDst)?,
+            },
             dst_factor: factor(
                 (state.blend_mode >> 4) & 15,
                 state.blend_dfix,
@@ -1245,6 +1257,45 @@ mod tests {
         assert_eq!(pixels[20 * 480 + 20], 0xff00_ff00);
         assert_eq!(pixels[20 * 480 + 210], 0xffff_0000);
 
+        // Doubled source alpha is applied after the alpha test and saturates at one.
+        let additive = Draw3DState {
+            a_blend: true,
+            blend_mode: 0xa6,
+            blend_dfix: 0xffffff,
+            a_test: true,
+            a_test_func: 4,
+            a_test_ref: 200,
+            ..state
+        };
+        let background = 0xff11_2233;
+        gpu.set_color_clear(fb_key, 1, background);
+        gpu.set_depth_clear(z_key, 1, u16::MAX);
+        let colors = [0x4080_8040, 0x9080_8040, 0xff80_8040];
+        let triangles = [
+            triangle(10.0, 100.0, colors[0]),
+            triangle(110.0, 100.0, colors[1]),
+            triangle(210.0, 100.0, colors[2]),
+        ];
+        assert!(gpu.draw(
+            1,
+            fb_key,
+            z_key,
+            &triangles,
+            &[additive],
+            &[],
+            &pixels,
+            &depth
+        ));
+        assert!(gpu.readback_color(fb_key, &mut pixels, true));
+        for (i, color) in colors.into_iter().enumerate() {
+            let expected = if i == 2 {
+                background
+            } else {
+                crate::ge::blend_ge(color, background, 0xa6, 0, 0xffffff)
+            };
+            assert_eq!(pixels[20 * 480 + 20 + i * 100], expected);
+        }
+
         gpu.capture_geometry(true);
         let record = |gpu: &mut VulkanRaster, x, overlay_color| {
             gpu.set_color_clear(fb_key, 1, 0xff00_0000);
@@ -1278,7 +1329,24 @@ mod tests {
         let new = record(&mut gpu, 90.0, 0xff00_00ff);
         assert!(old.match_next(&new));
         let mut presenter = gpu.geometry_presenter();
-        assert!(presenter.render(&old, 0.5, 1, &mut pixels));
+        // Submit new guest draws while replaying an earlier pair. The two
+        // owners must not overwrite one another's vertices or attachments.
+        let mut replay_pixels = vec![0; pixels.len()];
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..4 {
+                    assert!(presenter.render_frame(&old, 0.5, 1, None).is_some());
+                }
+                assert!(presenter.render(&old, 0.5, 1, &mut replay_pixels));
+            });
+            for x in [30.0, 60.0, 90.0, 120.0] {
+                record(&mut gpu, x, 0xff00_00ff);
+            }
+        });
+        assert!(gpu.readback_color(fb_key, &mut pixels, true));
+        assert_eq!(pixels[20 * 480 + 130], 0xff00_ff00);
+        assert_eq!(pixels[20 * 480 + 330], 0xff00_00ff);
+        let pixels = replay_pixels;
         assert_eq!(pixels[20 * 480 + 55], 0xff00_ff00);
         assert_eq!(pixels[20 * 480 + 115], 0xff00_ff00);
         assert_eq!(pixels[20 * 480 + 20], 0xff00_0000);
