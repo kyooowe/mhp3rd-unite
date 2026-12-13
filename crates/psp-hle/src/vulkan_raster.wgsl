@@ -65,5 +65,10 @@ fn fragment_main(input: FragmentInput) -> @location(0) vec4<f32> {
     if !alpha_pass(u32(round(clamp(color.a, 0.0, 1.0) * 255.0)) & mask, reference, input.alpha_test & 7u) {
         discard;
     }
+    // The PSP clamps twice the final source alpha before scaling RGB.
+    // Preserve alpha for the destination factor and the alpha blend equation.
+    if (input.flags & 8u) != 0u {
+        color = vec4(color.rgb * min(2.0 * color.a, 1.0), color.a);
+    }
     return color;
 }

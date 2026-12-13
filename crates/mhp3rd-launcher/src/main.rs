@@ -263,7 +263,9 @@ mod win_timer {
 }
 
 fn sleep_until_precise(deadline: Instant) {
-    let spin_margin = Duration::from_micros(2_000);
+    // The Windows worker requests a 1 ms timer period. Leave one period
+    // for the final spin without spending two periods busy on each VBlank.
+    let spin_margin = Duration::from_millis(if cfg!(windows) { 1 } else { 2 });
     let now = Instant::now();
     if let Some(remaining) = deadline.checked_duration_since(now) {
         if remaining > spin_margin {

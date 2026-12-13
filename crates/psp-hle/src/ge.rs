@@ -57,6 +57,21 @@ struct TextureCacheKey {
     clut_start: u32,
 }
 
+impl TextureCacheKey {
+    fn palette_matches(&self, cached: &[u32; 256], current: &[u32; 256]) -> bool {
+        match self.format {
+            0..=3 => true,
+            // A 4-bit index can only reach 16 palette slots. Other banks
+            // often change between draws without changing this texture.
+            4 => (0..16u32).all(|n| {
+                let index = (((n >> self.clut_shift) & self.clut_mask) | self.clut_start) & 0xff;
+                cached[index as usize] == current[index as usize]
+            }),
+            _ => cached == current,
+        }
+    }
+}
+
 struct UpscaledTexture {
     id: u64,
     key: TextureCacheKey,
@@ -2867,14 +2882,16 @@ impl GeState {
         let mut tex_scale = scale.clamp(1, 4);
         if self.tex_width == 0
             || self.tex_height == 0
-            || self.tex_width > 512
-            || self.tex_height > 512
+            || self.tex_width > 1024
+            || self.tex_height > 1024
         {
             return None;
         }
         let rw_key = (self.tex_addr, self.tex_width, self.tex_height, self.tex_format);
         let rewrites = self.tex_rewrites.get(&rw_key).copied().unwrap_or(0);
-        if rewrites >= 3 {
+        // Large atlases still need a prepared texture to keep draws on the GPU.
+        // Native size bounds their decoded storage to 4 MiB, as for 512x512 at 2x.
+        if rewrites >= 3 || self.tex_width > 512 || self.tex_height > 512 {
             tex_scale = 1;
         } else if self.tex_width * self.tex_height > 256 * 256 {
             tex_scale = tex_scale.min(2);
@@ -2913,7 +2930,7 @@ impl GeState {
         let hit_pos = self.tex_addr_index.get(&self.tex_addr).and_then(|slots| {
             slots.iter().copied().find(|&pos| {
                 let entry = &self.upscaled_textures[pos];
-                if entry.key != key || (self.tex_format >= 4 && entry.palette != self.clut) {
+                if entry.key != key || !key.palette_matches(&entry.palette, &self.clut) {
                     return false;
                 }
                 saw_same_key = true;
@@ -3061,11 +3078,19 @@ impl GeState {
             || self.upscaled_textures.len() >= 2048)
             && !self.upscaled_textures.is_empty()
         {
+            // Mark queued textures once per eviction instead of scanning
+            // every pending draw for every cache entry.
+            let mut queued = vec![false; self.upscaled_textures.len()];
+            for batch in &self.queued_batches {
+                if let Some(idx) = batch.upscaled_idx {
+                    queued[idx] = true;
+                }
+            }
             let lru_unused = self
                 .upscaled_textures
                 .iter()
                 .enumerate()
-                .filter(|(idx, _)| !self.queued_batches.iter().any(|b| b.upscaled_idx == Some(*idx)))
+                .filter(|(idx, _)| !queued[*idx])
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(idx, _)| idx);
             let lru_idx = if let Some(idx) = lru_unused {
@@ -4017,81 +4042,87 @@ fn texture_coordinate(raw: i32, size: u32, clamp: bool) -> u32 {
 }
 
 fn scale2x_rgba(src: &[u32], w: usize, h: usize) -> Vec<u32> {
-    let out_w = w * 2;
-    let mut dst = vec![0u32; out_w * h * 2];
-    if w >= 2 && h >= 2 {
-        assert!(src.len() >= w * h);
-        for y in 0..h {
-            let ym = if y > 0 { y - 1 } else { 0 };
-            let yp = if y + 1 < h { y + 1 } else { h - 1 };
-            let row_m = &src[ym * w..ym * w + w];
-            let row = &src[y * w..y * w + w];
-            let row_p = &src[yp * w..yp * w + w];
-            let (out0, out1) = dst[(y * 2) * out_w..(y * 2 + 2) * out_w].split_at_mut(out_w);
-            let mut step = |x: usize, xm: usize, xp: usize| {
-                let p = row[x];
-                let a = row_m[x];
-                let b = row[xp];
-                let c = row[xm];
-                let d = row_p[x];
-                let (e0, e1, e2, e3) = if c != b && a != d {
-                    (
-                        if c == a { c } else { p },
-                        if a == b { b } else { p },
-                        if d == c { c } else { p },
-                        if b == d { b } else { p },
-                    )
-                } else {
-                    (p, p, p, p)
-                };
-                let ox = x * 2;
-                out0[ox] = e0;
-                out0[ox + 1] = e1;
-                out1[ox] = e2;
-                out1[ox + 1] = e3;
-            };
-            step(0, 0, 1);
-            for x in 1..w - 1 {
-                step(x, x - 1, x + 1);
-            }
-            step(w - 1, w - 2, w - 1);
-        }
+    let mut dst = vec![0; 4 * w * h];
+    if w == 0 || h == 0 {
         return dst;
     }
-    for y in 0..h {
-        let ym = y.saturating_sub(1);
-        let yp = (y + 1).min(h - 1);
-        let row = y * w;
-        let row_m = ym * w;
-        let row_p = yp * w;
-        let out0 = (y * 2) * out_w;
-        let out1 = out0 + out_w;
-        for x in 0..w {
-            let xm = x.saturating_sub(1);
-            let xp = (x + 1).min(w - 1);
-            let p = src[row + x];
-            let a = src[row_m + x];
-            let b = src[row + xp];
-            let c = src[row + xm];
-            let d = src[row_p + x];
-            let (e0, e1, e2, e3) = if c != b && a != d {
-                (
-                    if c == a { c } else { p },
-                    if a == b { b } else { p },
-                    if d == c { c } else { p },
-                    if b == d { b } else { p },
-                )
-            } else {
-                (p, p, p, p)
-            };
-            let ox = x * 2;
-            dst[out0 + ox] = e0;
-            dst[out0 + ox + 1] = e1;
-            dst[out1 + ox] = e2;
-            dst[out1 + ox + 1] = e3;
+    for (y, rows) in dst.chunks_exact_mut(w * 4).enumerate() {
+        let row = |i: usize| &src[i * w..(i + 1) * w];
+        let above = row(y.saturating_sub(1));
+        let center = row(y);
+        let below = row((y + 1).min(h - 1));
+        let (top, bottom) = rows.split_at_mut(2 * w);
+        let (top, _) = top.as_chunks_mut::<2>();
+        let (bottom, _) = bottom.as_chunks_mut::<2>();
+        // Use the same clamped neighbors at both borders as in the scalar filter.
+        let step = |x: usize, left: u32, right: u32| {
+            let p = center[x];
+            let a = above[x];
+            let b = below[x];
+            let edge = (left != right) & (a != b);
+            let first = [
+                if edge & (left == a) { a } else { p },
+                if edge & (right == a) { a } else { p },
+            ];
+            let second = [
+                if edge & (left == b) { b } else { p },
+                if edge & (right == b) { b } else { p },
+            ];
+            (first, second)
+        };
+        (top[0], bottom[0]) = step(0, center[0], center[1.min(w - 1)]);
+        if w > 1 {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            let end = unsafe { scale2x_interior(above, center, below, top, bottom) };
+            #[cfg(not(target_arch = "x86_64"))]
+            let end = 1;
+            for x in end..w - 1 {
+                (top[x], bottom[x]) = step(x, center[x - 1], center[x + 1]);
+            }
+            (top[w - 1], bottom[w - 1]) = step(w - 1, center[w - 2], center[w - 1]);
         }
     }
     dst
+}
+
+// SSE2 is available on every x86-64 CPU. Process four adjacent interior
+// pixels per group. Return the start of the remaining scalar tail.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+fn scale2x_interior(
+    above: &[u32],
+    center: &[u32],
+    below: &[u32],
+    top: &mut [[u32; 2]],
+    bottom: &mut [[u32; 2]],
+) -> usize {
+    use std::arch::x86_64::*;
+    let end = 1 + (center.len() - 2) / 4 * 4;
+    for x in (1..end).step_by(4) {
+        let load = |row: &[u32], i: usize| {
+            bytemuck::cast::<[u32; 4], __m128i>(row[i..i + 4].try_into().unwrap())
+        };
+        let p = load(center, x);
+        let left = load(center, x - 1);
+        let right = load(center, x + 1);
+        let a = load(above, x);
+        let b = load(below, x);
+        // Where opposite neighbors agree, all four outputs keep the center.
+        let flat = _mm_or_si128(_mm_cmpeq_epi32(left, right), _mm_cmpeq_epi32(a, b));
+        let write = |out: &mut [[u32; 2]], v| {
+            let diff = _mm_andnot_si128(flat, _mm_xor_si128(p, v));
+            let pick = |n| _mm_xor_si128(p, _mm_and_si128(diff, _mm_cmpeq_epi32(n, v)));
+            let l = pick(left);
+            let r = pick(right);
+            let pairs: [[u32; 2]; 4] =
+                bytemuck::cast([_mm_unpacklo_epi32(l, r), _mm_unpackhi_epi32(l, r)]);
+            out[x..x + 4].copy_from_slice(&pairs);
+        };
+        write(top, a);
+        write(bottom, b);
+    }
+    end
 }
 
 fn scale3x_rgba(src: &[u32], w: usize, h: usize) -> Vec<u32> {
@@ -4940,6 +4971,106 @@ mod tests {
             for (x, y) in [(12, 13), (127, 13), (12, 102), (127, 102)] {
                 let offset = ((y * 480 * scale + x) * scale) as usize;
                 assert_eq!(pixels[offset], panel_color, "{scale}x at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_texture_reuses_only_matching_palette_banks() {
+        let mut mem = PspMemory::new();
+        let mut ge = GeState::new();
+        ge.tex_addr = RAM_BASE + 256;
+        ge.tex_width = 32;
+        ge.tex_buf_width = 32;
+        ge.tex_height = 8;
+        ge.tex_format = 4;
+        ge.clut_mask = 0xff;
+        ge.clut_start = 32;
+        ge.clut_shift = 1;
+        mem.write_bytes(ge.tex_addr, &[0xff; 128]);
+        ge.clut[39] = 0xff11_2233;
+        let first = ge.prepare_texture(&mem, 2).unwrap();
+        assert_eq!(ge.upscaled_textures[first].pixels[0], 0xff11_2233);
+        ge.clut[47] = 0xff44_5566;
+        assert_eq!(ge.prepare_texture(&mem, 2), Some(first));
+        ge.clut[39] = 0xff77_8899;
+        let updated = ge.prepare_texture(&mem, 2).unwrap();
+        assert_ne!(updated, first);
+        assert_eq!(ge.upscaled_textures[updated].pixels[0], 0xff77_8899);
+
+        ge.tex_format = 5;
+        ge.clut_shift = 0;
+        ge.clut_start = 0;
+        let wide = ge.prepare_texture(&mem, 2).unwrap();
+        ge.clut[255] = 0xffaa_bbcc;
+        let changed = ge.prepare_texture(&mem, 2).unwrap();
+        assert_ne!(changed, wide);
+        assert_eq!(ge.upscaled_textures[changed].pixels[0], 0xffaa_bbcc);
+    }
+
+    #[test]
+    fn large_swizzled_atlas_matches_native_samples_and_tracks_writes() {
+        let mut mem = PspMemory::new();
+        mem.set_scaled_tracking(true);
+        let mut ge = GeState::new();
+        ge.tex_addr = RAM_BASE + 256;
+        ge.tex_format = 5;
+        ge.tex_swizzle = true;
+        ge.tex_width = 1024;
+        ge.tex_buf_width = 1024;
+        ge.tex_height = 512;
+        ge.clut_mask = 0xff;
+        ge.clut = std::array::from_fn(|i| 0xff00_0000 | i as u32);
+        let bytes: Vec<_> = (0..1024 * 512u32).map(|i| (i ^ (i >> 8)) as u8).collect();
+        mem.write_bytes(ge.tex_addr, &bytes);
+
+        let idx = ge.prepare_texture(&mem, 4).unwrap();
+        let atlas = &ge.upscaled_textures[idx];
+        assert_eq!((atlas.width, atlas.height, atlas.scale), (1024, 512, 1));
+        for (i, &pixel) in atlas.pixels.iter().enumerate() {
+            let (u, v) = (i as i32 % 1024, i as i32 / 1024);
+            assert_eq!(pixel, ge.sample_texel_uv(&mem, u, v));
+        }
+        assert_eq!(ge.prepare_texture(&mem, 1), Some(idx));
+        let last = ge.tex_addr + bytes.len() as u32 - 1;
+        mem.write_u8(last, 42);
+        let updated = ge.prepare_texture(&mem, 1).unwrap();
+        assert_eq!(
+            ge.upscaled_textures[updated].pixels.last(),
+            Some(&0xff00_002a)
+        );
+
+        ge.tex_width = 2048;
+        assert!(ge.prepare_texture(&mem, 1).is_none());
+    }
+
+    #[test]
+    fn scale2x_matches_scalar_rule_at_edges_and_across_vector_groups() {
+        for w in 1usize..=19 {
+            for h in [1usize, 2, 7] {
+                let src: Vec<u32> = (0..w * h)
+                    .map(|i| [0, 0xff11_2233, 0x8011_2233, 0xffff_ffff][((i * 7) ^ (i / 3)) % 4])
+                    .collect();
+                let scaled = scale2x_rgba(&src, w, h);
+                for y in 0..h {
+                    for x in 0..w {
+                        let p = src[y * w + x];
+                        let up = src[y.saturating_sub(1) * w + x];
+                        let down = src[(y + 1).min(h - 1) * w + x];
+                        let left = src[y * w + x.saturating_sub(1)];
+                        let right = src[y * w + (x + 1).min(w - 1)];
+                        for (dy, v) in [up, down].into_iter().enumerate() {
+                            for (dx, u) in [left, right].into_iter().enumerate() {
+                                let expected = if left != right && up != down && u == v {
+                                    u
+                                } else {
+                                    p
+                                };
+                                assert_eq!(scaled[(2 * y + dy) * 2 * w + 2 * x + dx], expected);
+                            }
+                        }
+                    }
+                }
             }
         }
     }

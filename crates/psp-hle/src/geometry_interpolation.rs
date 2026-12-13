@@ -27,7 +27,7 @@ pub struct GeometryFrame {
     passes: Vec<ReplayPass>,
     vertices: Vec<u32>,
     keys: Vec<Option<MotionKey>>,
-    destinations: Vec<(usize, [f32; 10])>,
+    destinations: Vec<[f32; 10]>,
     pair_id: u64,
     known_depth: bool,
 }
@@ -160,29 +160,30 @@ impl GeometryFrame {
             MotionKey::LoadingGlyph { .. } => loading,
             MotionKey::Screen(_) => !world && !loading,
         };
-        enum Bucket {
-            NextOnly(usize),
-            Single { prev: usize, next: usize },
-            Multi { prev: Vec<usize>, next: Vec<usize> },
+        // Keep the hash table small and visit matches in draw order. Most keys
+        // occur once, so only repeated instances need two lists of indices.
+        struct Instances {
+            prev: Vec<usize>,
+            next: Vec<usize>,
         }
-        let mut buckets: HashMap<MotionKey, Bucket> = HashMap::with_capacity(next.keys.len());
+        let mut indices = HashMap::with_capacity(next.keys.len());
+        let mut previous = vec![None; next.keys.len()];
+        let mut repeated = HashMap::<usize, Instances>::new();
         for (index, key) in next.keys.iter().enumerate() {
             let Some(key) = key.filter(|key| relevant(*key)) else {
                 continue;
             };
-            buckets
-                .entry(key)
-                .and_modify(|bucket| match bucket {
-                    Bucket::NextOnly(first) => {
-                        *bucket = Bucket::Multi {
-                            prev: Vec::new(),
-                            next: vec![*first, index],
-                        };
-                    }
-                    Bucket::Multi { next: list, .. } => list.push(index),
-                    Bucket::Single { .. } => unreachable!(),
-                })
-                .or_insert(Bucket::NextOnly(index));
+            let first = *indices.entry(key).or_insert(index);
+            if first != index {
+                repeated
+                    .entry(first)
+                    .or_insert_with(|| Instances {
+                        prev: Vec::new(),
+                        next: vec![first],
+                    })
+                    .next
+                    .push(index);
+            }
         }
         let mut candidates = 0usize;
         for (index, key) in self.keys.iter().enumerate() {
@@ -190,82 +191,87 @@ impl GeometryFrame {
                 continue;
             };
             candidates += 1;
-            if let Some(bucket) = buckets.get_mut(&key) {
-                match bucket {
-                    Bucket::NextOnly(next_idx) => {
-                        *bucket = Bucket::Single {
-                            prev: index,
-                            next: *next_idx,
-                        };
-                    }
-                    Bucket::Single {
-                        prev: first,
-                        next: next_idx,
-                    } => {
-                        *bucket = Bucket::Multi {
-                            prev: vec![*first, index],
-                            next: vec![*next_idx],
-                        };
-                    }
-                    Bucket::Multi { prev, .. } => prev.push(index),
+            if let Some(&first) = indices.get(&key) {
+                if previous[first].is_some() {
+                    let group = repeated.entry(first).or_insert_with(|| Instances {
+                        prev: Vec::new(),
+                        next: vec![first],
+                    });
+                    group.prev.push(index);
+                } else {
+                    previous[first] = Some(index);
                 }
             }
         }
+        for (&first, group) in &mut repeated {
+            // The first occurrence was stored inline even if only one frame
+            // contains duplicates. Keep draw order for equal-distance ties.
+            if let Some(old) = previous[first].take() {
+                group.prev.insert(0, old);
+            }
+        }
 
+        // The motion buffer is dense. Start with unmoved vertices for the HUD
+        // and unmatched geometry, then replace only accepted triangles.
+        self.destinations
+            .extend(self.vertices.chunks_exact(WORDS_PER_VERTEX).map(projected));
         let mut matched = 0usize;
         let mut moving = false;
-        for bucket in buckets.into_values() {
-            match bucket {
-                Bucket::NextOnly(_) => {}
-                Bucket::Single {
-                    prev,
-                    next: next_idx,
-                } => {
-                    if let Some((tri_moves, _, endpoints)) =
-                        match_triangle(&self.vertices, &next.vertices, prev, next_idx, 0.45, 0.15)
+        for (new, old) in previous.into_iter().enumerate() {
+            let Some(old) = old else { continue };
+            let start = old * 3;
+            if let Some((tri_moves, _, endpoints)) =
+                match_triangle(&self.destinations, &next.vertices, old, new, 0.45, 0.15)
+            {
+                matched += 1;
+                moving |= tri_moves;
+                self.destinations[start..start + 3].copy_from_slice(&endpoints);
+            }
+        }
+        // Sort small score/index tuples instead of moving three vertices per
+        // candidate. Only winning pairs need their full endpoint data again.
+        let mut pairs = Vec::new();
+        for Instances {
+            prev,
+            next: next_list,
+        } in repeated.into_values()
+        {
+            if prev.is_empty()
+                || prev.len() > MAX_MULTI_INSTANCES
+                || next_list.len() > MAX_MULTI_INSTANCES
+            {
+                continue;
+            }
+            pairs.clear();
+            for (pi, &old) in prev.iter().enumerate() {
+                for (ni, &new) in next_list.iter().enumerate() {
+                    if let Some((_, score, _)) =
+                        match_triangle(&self.destinations, &next.vertices, old, new, 0.25, 0.08)
                     {
-                        matched += 1;
-                        moving |= tri_moves;
-                        self.destinations.extend(endpoints);
+                        pairs.push((score, pi, ni));
                     }
                 }
-                Bucket::Multi {
-                    prev,
-                    next: next_list,
-                } => {
-                    if prev.is_empty()
-                        || prev.len() > MAX_MULTI_INSTANCES
-                        || next_list.len() > MAX_MULTI_INSTANCES
-                    {
-                        continue;
-                    }
-                    let mut pairs = Vec::with_capacity(prev.len() * next_list.len());
-                    for (pi, &old_idx) in prev.iter().enumerate() {
-                        for (ni, &new_idx) in next_list.iter().enumerate() {
-                            if let Some((tri_moves, score, endpoints)) = match_triangle(
-                                &self.vertices,
-                                &next.vertices,
-                                old_idx,
-                                new_idx,
-                                0.25,
-                                0.08,
-                            ) {
-                                pairs.push((score, pi, ni, tri_moves, endpoints));
-                            }
-                        }
-                    }
-                    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    let mut used_prev = [false; MAX_MULTI_INSTANCES];
-                    let mut used_next = [false; MAX_MULTI_INSTANCES];
-                    for (_, pi, ni, tri_moves, endpoints) in pairs {
-                        if !used_prev[pi] && !used_next[ni] {
-                            used_prev[pi] = true;
-                            used_next[ni] = true;
-                            matched += 1;
-                            moving |= tri_moves;
-                            self.destinations.extend(endpoints);
-                        }
-                    }
+            }
+            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut used_prev = [false; MAX_MULTI_INSTANCES];
+            let mut used_next = [false; MAX_MULTI_INSTANCES];
+            for &(_, pi, ni) in &pairs {
+                if !used_prev[pi] && !used_next[ni] {
+                    let old = prev[pi];
+                    let (tri_moves, _, endpoints) = match_triangle(
+                        &self.destinations,
+                        &next.vertices,
+                        old,
+                        next_list[ni],
+                        0.25,
+                        0.08,
+                    )
+                    .expect("accepted instance has not been matched yet");
+                    used_prev[pi] = true;
+                    used_next[ni] = true;
+                    matched += 1;
+                    moving |= tri_moves;
+                    self.destinations[old * 3..old * 3 + 3].copy_from_slice(&endpoints);
                 }
             }
         }
@@ -336,41 +342,81 @@ mod tests {
 
         assert!(prev.match_next(&next));
         assert_eq!(prev.destinations.len(), 6);
-        let first = prev
-            .destinations
-            .iter()
-            .find(|&&(off, _)| off == 0)
-            .unwrap()
-            .1[0];
-        let second = prev
-            .destinations
-            .iter()
-            .find(|&&(off, _)| off == 3 * WORDS_PER_VERTEX)
-            .unwrap()
-            .1[0];
+        let first = prev.destinations[0][0];
+        let second = prev.destinations[3][0];
         assert!((first - (-0.48)).abs() < 1e-6);
         assert!((second - 0.42).abs() < 1e-6);
+
+        // When one instance disappears, keep its original position. The
+        // remaining instance must still choose the nearest previous triangle.
+        next.keys.pop();
+        next.vertices.truncate(WORDS_PER_TRIANGLE);
+        next.passes[0].vertices_end = 3;
+        assert!(prev.match_next(&next));
+        assert_eq!(prev.destinations[0][0], -0.5);
+        assert_eq!(prev.destinations[3][0], 0.42);
+
+        // The reverse direction has one old instance and two new ones.
+        assert!(next.match_next(&prev));
+        assert_eq!(next.destinations[0][0], 0.4);
+    }
+
+    #[test]
+    fn motion_buffer_preserves_unmatched_vertices_and_resets_after_rejection() {
+        let make_frame = |x: f32| {
+            let mut frame = GeometryFrame::new(extent(480, 272), (0, 512));
+            frame.passes.push(ReplayPass {
+                color_clear: None,
+                depth_clear: None,
+                vertices_end: 6,
+                draws: Vec::new(),
+            });
+            frame.keys.extend([None, Some(MotionKey::World(1))]);
+            for pos in [x + 0.5, x] {
+                for _ in 0..3 {
+                    frame.vertices.extend([
+                        pos.to_bits(),
+                        0,
+                        0,
+                        1.0f32.to_bits(),
+                        0,
+                        0,
+                        0xffffffff,
+                        0,
+                        0,
+                    ]);
+                }
+            }
+            frame
+        };
+        let mut frame = make_frame(0.0);
+        assert!(frame.match_next(&make_frame(0.1)));
+        assert_eq!(frame.destinations.len(), 6);
+        assert_eq!(frame.destinations[0][0], 0.5);
+        assert_eq!(frame.destinations[3][0], 0.1);
+        assert!(!frame.match_next(&make_frame(0.9)));
+        assert!(frame.destinations.is_empty());
     }
 }
 
 fn match_triangle(
-    prev_vertices: &[u32],
+    prev_vertices: &[[f32; 10]],
     next_vertices: &[u32],
     old_index: usize,
     new_index: usize,
     max_xy: f32,
     max_z: f32,
-) -> Option<(bool, f32, [(usize, [f32; 10]); 3])> {
-    let old_offset = old_index * WORDS_PER_TRIANGLE;
+) -> Option<(bool, f32, [[f32; 10]; 3])> {
+    let old_offset = old_index * 3;
     let new_offset = new_index * WORDS_PER_TRIANGLE;
     let mut endpoints = [[0.0; 10]; 3];
     let mut moves = false;
     let mut score = 0.0f32;
     for (i, endpoint) in endpoints.iter_mut().enumerate() {
-        let a = old_offset + i * WORDS_PER_VERTEX;
+        let a = old_offset + i;
         let b = new_offset + i * WORDS_PER_VERTEX;
         *endpoint = projected(&next_vertices[b..b + 7]);
-        let start = projected(&prev_vertices[a..a + 7]);
+        let start = prev_vertices[a];
         let dx = (endpoint[0] - start[0]).abs();
         let dy = (endpoint[1] - start[1]).abs();
         let dz = (endpoint[2] - start[2]).abs();
@@ -384,15 +430,7 @@ fn match_triangle(
         moves |= *endpoint != start;
         score += dx + dy + dz * 4.0;
     }
-    Some((
-        moves,
-        score,
-        [
-            (old_offset, endpoints[0]),
-            (old_offset + WORDS_PER_VERTEX, endpoints[1]),
-            (old_offset + 2 * WORDS_PER_VERTEX, endpoints[2]),
-        ],
-    ))
+    Some((moves, score, endpoints))
 }
 
 fn projected(words: &[u32]) -> [f32; 10] {
@@ -426,7 +464,6 @@ pub struct GeometryPresenter {
     failed: Arc<AtomicBool>,
     vertex_buffer: gpu::Buffer,
     motion_buffer: gpu::Buffer,
-    endpoints: Vec<[f32; 10]>,
     uniform: gpu::Buffer,
     uniform_binding: gpu::BindGroup,
     layout: gpu::PipelineLayout,
@@ -479,7 +516,6 @@ impl GeometryPresenter {
             failed: source.failed.clone(),
             vertex_buffer: make_vertex_buffer(device, 64 * 1024),
             motion_buffer: make_vertex_buffer(device, 64 * 1024),
-            endpoints: Vec::new(),
             uniform,
             uniform_binding,
             layout,
@@ -500,13 +536,7 @@ impl GeometryPresenter {
         }
         self.queue.write_buffer(&self.vertex_buffer, 0, vertices);
 
-        self.endpoints.clear();
-        self.endpoints
-            .extend(frame.vertices.chunks_exact(WORDS_PER_VERTEX).map(projected));
-        for &(offset, end) in &frame.destinations {
-            self.endpoints[offset / WORDS_PER_VERTEX] = end;
-        }
-        let endpoints = bytemuck::cast_slice(&self.endpoints);
+        let endpoints = bytemuck::cast_slice(&frame.destinations);
         if endpoints.len() as u64 > self.motion_buffer.size() {
             self.motion_buffer =
                 make_vertex_buffer(&self.device, endpoints.len().next_power_of_two() as u64);
@@ -661,6 +691,7 @@ impl GeometryPresenter {
         {
             return false;
         }
+        let guard = lock_gpu();
         let Some(mut encoder) = self.encode(frame, fraction, scale) else {
             return false;
         };
@@ -679,6 +710,7 @@ impl GeometryPresenter {
             size,
         );
         submit_and_read(
+            guard,
             &self.device,
             &self.queue,
             &self.failed,
