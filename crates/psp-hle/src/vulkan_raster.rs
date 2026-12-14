@@ -1326,9 +1326,10 @@ mod tests {
             gpu.take_geometry_frame(fb_key).unwrap()
         };
         let mut old = record(&mut gpu, 10.0, 0xffff_0000);
-        let new = record(&mut gpu, 90.0, 0xff00_00ff);
-        assert!(old.match_next(&new));
+        let mut new = record(&mut gpu, 90.0, 0xff00_00ff);
+        let later = record(&mut gpu, 150.0, 0xff00_00ff);
         let mut presenter = gpu.geometry_presenter();
+        assert!(presenter.match_frames(&mut old, &new, None));
         // Submit new guest draws while replaying an earlier pair. The two
         // owners must not overwrite one another's vertices or attachments.
         let mut replay_pixels = vec![0; pixels.len()];
@@ -1346,10 +1347,17 @@ mod tests {
         assert!(gpu.readback_color(fb_key, &mut pixels, true));
         assert_eq!(pixels[20 * 480 + 130], 0xff00_ff00);
         assert_eq!(pixels[20 * 480 + 330], 0xff00_00ff);
-        let pixels = replay_pixels;
+        let mut pixels = replay_pixels;
         assert_eq!(pixels[20 * 480 + 55], 0xff00_ff00);
         assert_eq!(pixels[20 * 480 + 115], 0xff00_ff00);
         assert_eq!(pixels[20 * 480 + 20], 0xff00_0000);
         assert_eq!(pixels[20 * 480 + 330], 0xffff_0000);
+
+        // Reusing the retired CPU buffer must still upload the new pair.
+        assert!(presenter.match_frames(&mut new, &later, Some(old)));
+        assert!(presenter.render(&new, 0.5, 1, &mut pixels));
+        assert_eq!(pixels[20 * 480 + 55], 0xff00_0000);
+        assert_eq!(pixels[20 * 480 + 125], 0xff00_ff00);
+        assert_eq!(pixels[20 * 480 + 330], 0xff00_00ff);
     }
 }

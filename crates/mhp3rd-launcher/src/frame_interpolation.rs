@@ -187,6 +187,7 @@ impl FrameInterpolation {
             size: image.size(),
             picture,
         });
+        let retired = self.pair.take();
         self.pair = self
             .source
             .take()
@@ -200,8 +201,13 @@ impl FrameInterpolation {
                 }
                 let motion = match (old.picture, &new.picture) {
                     (SourcePicture::Geometry(mut previous), SourcePicture::Geometry(next)) => {
-                        previous
-                            .match_next(next)
+                        let recycled = match retired.map(|pair| pair.motion) {
+                            Some(Motion::Geometry(frame)) => Some(*frame),
+                            _ => None,
+                        };
+                        self.renderer
+                            .as_mut()?
+                            .match_frames(&mut previous, next, recycled)
                             .then_some(Motion::Geometry(previous))
                     }
                     (SourcePicture::Image(old), SourcePicture::Image(new)) => {
