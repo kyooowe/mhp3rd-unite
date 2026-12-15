@@ -27,10 +27,11 @@ pub(super) fn lock_gpu() -> std::sync::MutexGuard<'static, ()> {
 }
 
 const COLOR: gpu::TextureFormat = gpu::TextureFormat::Rgba8Unorm;
+const COVERAGE: gpu::TextureFormat = gpu::TextureFormat::R8Unorm;
 const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth16Unorm;
 const VERTEX_ATTRIBUTES: [gpu::VertexAttribute; 5] = gpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Unorm8x4, 3 => Uint32, 4 => Uint32];
 const MOTION_ATTRIBUTES: [gpu::VertexAttribute; 3] =
-    gpu::vertex_attr_array![5 => Float32x4, 6 => Float32x2, 7 => Float32x4];
+    gpu::vertex_attr_array![5 => Float32x4, 6 => Float32x2, 7 => Unorm8x4];
 
 pub(super) type FbKey = (u32, u32, u32);
 pub(super) type ZKey = (u32, u32);
@@ -97,7 +98,7 @@ pub(super) struct VulkanRaster {
     live_ids: HashSet<u64>,
     tex_by_id: HashMap<u64, usize>,
     vertices: Vec<u32>,
-    vertex_buffer: gpu::Buffer,
+    vertex_buffers: Vec<Arc<gpu::Buffer>>,
     draws: Vec<(Draw, u32)>,
     color_targets: HashMap<FbKey, ColorTarget>,
     depth_targets: HashMap<ZKey, DepthTarget>,
@@ -219,7 +220,6 @@ impl VulkanRaster {
                 ..Default::default()
             })
         });
-        let vertex_buffer = make_vertex_buffer(&device, 64 * 1024);
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             return Err(error.to_string());
         }
@@ -236,7 +236,7 @@ impl VulkanRaster {
             layout,
             image_layout,
             samplers,
-            vertex_buffer,
+            vertex_buffers: Vec::new(),
             failed,
             pipelines: HashMap::new(),
             images: HashMap::new(),
@@ -641,11 +641,26 @@ impl VulkanRaster {
         }
 
         let vertex_data: &[u8] = bytemuck::cast_slice(&self.vertices);
-        if vertex_data.len() as u64 > self.vertex_buffer.size() {
-            self.vertex_buffer =
-                make_vertex_buffer(&self.device, vertex_data.len().next_power_of_two() as u64);
+        // Only the worker can issue new leases. Once it is the sole owner,
+        // queue ordering puts this write after all earlier uses of the slot.
+        // Keep one extra unleased slot for bursts of retained guest frames.
+        const MAX_LEASED: usize = 4;
+        let slot = self
+            .vertex_buffers
+            .iter()
+            .position(|buffer| Arc::strong_count(buffer) == 1)
+            .unwrap_or(self.vertex_buffers.len());
+        let bytes = vertex_data.len() as u64;
+        if slot == self.vertex_buffers.len() {
+            let size = bytes.next_power_of_two().max(64 * 1024);
+            self.vertex_buffers
+                .push(Arc::new(make_vertex_buffer(&self.device, size)));
+        } else if self.vertex_buffers[slot].size() < bytes {
+            self.vertex_buffers[slot] =
+                Arc::new(make_vertex_buffer(&self.device, bytes.next_power_of_two()));
         }
-        self.queue.write_buffer(&self.vertex_buffer, 0, vertex_data);
+        let vertex_buffer = &self.vertex_buffers[slot];
+        self.queue.write_buffer(vertex_buffer, 0, vertex_data);
 
         let color_target = ensure_color_target(&self.device, &mut self.color_targets, fb_key, size);
         let color_load = if let Some(color) = color_target.pending_clear.take() {
@@ -708,7 +723,7 @@ impl VulkanRaster {
                 }),
                 ..Default::default()
             });
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(0, vertex_buffer.slice(..));
             let mut first = 0;
             let mut previous: Option<Draw> = None;
             for &(draw, end) in &self.draws {
@@ -758,7 +773,8 @@ impl VulkanRaster {
                 self.recorded.remove(&fb_key)
             };
             if let Some(mut frame) = recorded {
-                if frame.record(z_key, color_load, depth_load, self, triangles) {
+                let resident = (slot < MAX_LEASED).then(|| Arc::clone(vertex_buffer));
+                if frame.record(z_key, color_load, depth_load, self, triangles, resident) {
                     self.recorded.insert(fb_key, frame);
                 }
             }
@@ -951,10 +967,30 @@ fn make_pipeline(
             attributes: &VERTEX_ATTRIBUTES,
         },
         gpu::VertexBufferLayout {
-            array_stride: 40,
+            array_stride: std::mem::size_of::<geometry_interpolation::MotionVertex>() as u64,
             step_mode: gpu::VertexStepMode::Vertex,
             attributes: &MOTION_ATTRIBUTES,
         },
+    ];
+    let write_mask = if key.color_write {
+        gpu::ColorWrites::ALL
+    } else {
+        gpu::ColorWrites::empty()
+    };
+    let targets = [
+        Some(gpu::ColorTargetState {
+            format: COLOR,
+            write_mask,
+            blend: key.blend.map(|color| gpu::BlendState {
+                color,
+                alpha: gpu::BlendComponent::OVER,
+            }),
+        }),
+        Some(gpu::ColorTargetState {
+            format: COVERAGE,
+            write_mask: write_mask & gpu::ColorWrites::RED,
+            blend: None,
+        }),
     ];
     device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
         label: None,
@@ -971,20 +1007,13 @@ fn make_pipeline(
         },
         fragment: Some(gpu::FragmentState {
             module: shader,
-            entry_point: Some("fragment_main"),
+            entry_point: Some(if interpolated {
+                "fragment_replay"
+            } else {
+                "fragment_main"
+            }),
             compilation_options: Default::default(),
-            targets: &[Some(gpu::ColorTargetState {
-                format: COLOR,
-                write_mask: if key.color_write {
-                    gpu::ColorWrites::ALL
-                } else {
-                    gpu::ColorWrites::empty()
-                },
-                blend: key.blend.map(|color| gpu::BlendState {
-                    color,
-                    alpha: gpu::BlendComponent::OVER,
-                }),
-            })],
+            targets: &targets[..if interpolated { 2 } else { 1 }],
         }),
         depth_stencil: Some(gpu::DepthStencilState {
             format: DEPTH,
@@ -1297,6 +1326,56 @@ mod tests {
         }
 
         gpu.capture_geometry(true);
+        // Each edge receives geometry from outside the previous viewport.
+        // Reversing the pair must also move it out instead of freezing it.
+        {
+            let mut presenter = gpu.geometry_presenter();
+            let mut poses = Vec::new();
+            for (left, right) in [(-90.0, 490.0), (-10.0, 410.0)] {
+                gpu.set_color_clear(fb_key, 1, 0xff00_0000);
+                gpu.set_depth_clear(z_key, 1, u16::MAX);
+                let mut a = triangle(left, 100.0, 0xff00_ff00);
+                let mut b = triangle(right, 100.0, 0xff00_00ff);
+                a.motion_key = Some(MotionKey::World(1));
+                b.motion_key = Some(MotionKey::World(2));
+                assert!(gpu.draw(1, fb_key, z_key, &[a, b], &[state], &[], &pixels, &depth));
+                poses.push(gpu.take_geometry_frame(fb_key).unwrap());
+            }
+            let mut inside = poses.pop().unwrap();
+            let mut outside = poses.pop().unwrap();
+            assert!(outside.match_next(&inside));
+            assert!(inside.match_next(&outside));
+            for pose in [&outside, &inside] {
+                assert!(presenter.render(pose, 0.5, 1, &mut pixels));
+                assert_eq!(pixels[20 * 480], 0xff00_ff00);
+                assert_eq!(pixels[20 * 480 + 479], 0xff00_00ff);
+                assert_eq!(pixels[20 * 480 + 40], 0xff00_0000);
+                assert_eq!(pixels[20 * 480 + 430], 0xff00_0000);
+            }
+        }
+        // Hold more frames than the pool can lend. The fifth and sixth
+        // batches share a worker slot, so the fifth needs its CPU copy.
+        {
+            let mut frames = Vec::new();
+            for i in 0..6 {
+                gpu.set_color_clear(fb_key, 1, 0xff00_0000);
+                gpu.set_depth_clear(z_key, 1, u16::MAX);
+                let color = if i % 2 == 0 { 0xff80_4020 } else { 0xff40_2080 };
+                let mut tri = triangle(10.0 + 40.0 * i as f32, 100.0, color);
+                tri.motion_key = Some(MotionKey::World(1));
+                assert!(gpu.draw(1, fb_key, z_key, &[tri], &[state], &[], &pixels, &depth));
+                frames.push(gpu.take_geometry_frame(fb_key).unwrap());
+            }
+            assert_eq!(gpu.vertex_buffers.len(), 5);
+            let mut presenter = gpu.geometry_presenter();
+            for i in [4, 0, 2] {
+                let (before, after) = frames.split_at_mut(i + 1);
+                assert!(before[i].match_next(&after[0]));
+                assert!(presenter.render(&before[i], 0.5, 1, &mut pixels));
+                assert_eq!(pixels[20 * 480 + 40 + 40 * i], 0xff60_3050);
+                assert_eq!(pixels[20 * 480 + 20 + 40 * i], 0xff00_0000);
+            }
+        }
         let record = |gpu: &mut VulkanRaster, x, overlay_color| {
             gpu.set_color_clear(fb_key, 1, 0xff00_0000);
             gpu.set_depth_clear(z_key, 1, u16::MAX);
@@ -1326,9 +1405,10 @@ mod tests {
             gpu.take_geometry_frame(fb_key).unwrap()
         };
         let mut old = record(&mut gpu, 10.0, 0xffff_0000);
-        let new = record(&mut gpu, 90.0, 0xff00_00ff);
-        assert!(old.match_next(&new));
+        let mut new = record(&mut gpu, 90.0, 0xff00_00ff);
+        let later = record(&mut gpu, 150.0, 0xff00_00ff);
         let mut presenter = gpu.geometry_presenter();
+        assert!(presenter.match_frames(&mut old, &new, None));
         // Submit new guest draws while replaying an earlier pair. The two
         // owners must not overwrite one another's vertices or attachments.
         let mut replay_pixels = vec![0; pixels.len()];
@@ -1346,10 +1426,17 @@ mod tests {
         assert!(gpu.readback_color(fb_key, &mut pixels, true));
         assert_eq!(pixels[20 * 480 + 130], 0xff00_ff00);
         assert_eq!(pixels[20 * 480 + 330], 0xff00_00ff);
-        let pixels = replay_pixels;
+        let mut pixels = replay_pixels;
         assert_eq!(pixels[20 * 480 + 55], 0xff00_ff00);
         assert_eq!(pixels[20 * 480 + 115], 0xff00_ff00);
         assert_eq!(pixels[20 * 480 + 20], 0xff00_0000);
         assert_eq!(pixels[20 * 480 + 330], 0xffff_0000);
+
+        // Reusing the retired CPU buffer must still upload the new pair.
+        assert!(presenter.match_frames(&mut new, &later, Some(old)));
+        assert!(presenter.render(&new, 0.5, 1, &mut pixels));
+        assert_eq!(pixels[20 * 480 + 55], 0xff00_0000);
+        assert_eq!(pixels[20 * 480 + 125], 0xff00_ff00);
+        assert_eq!(pixels[20 * 480 + 330], 0xff00_00ff);
     }
 }

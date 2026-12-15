@@ -123,6 +123,38 @@ mod tests {
     }
 
     #[test]
+    fn volatile_memory_returns_writable_space_for_monster_motion_data() {
+        let mut cpu = CpuState::new();
+        let mut mem = PspMemory::new();
+        let out = 0x0880_0100;
+        let heap = cpu.heap_next;
+        for _ in 0..2 {
+            mem.write_u32(out, 0);
+            mem.write_u32(out + 4, 0);
+            cpu.gpr[4] = 0;
+            cpu.gpr[5] = out;
+            cpu.gpr[6] = out + 4;
+            cpu.dispatch_nid(nid::NID_SCE_KERNEL_VOLATILE_MEM_LOCK, &mut mem);
+            assert_eq!(cpu.gpr[2], 0);
+            let base = mem.read_u32(out);
+            let size = mem.read_u32(out + 4);
+            assert_eq!((base, size), (0x0840_0000, 0x0040_0000));
+            assert!(cpu.gpr[29] < base);
+            // Two 1.5 MiB slots followed by a 1 MiB shared area.
+            let offsets = [0, 0x18_0000, 0x30_0000, size - 4];
+            for offset in offsets {
+                mem.write_u32(base + offset, offset + 1);
+            }
+            for offset in offsets {
+                assert_eq!(mem.read_u32(base + offset), offset + 1);
+            }
+            cpu.dispatch_nid(nid::NID_SCE_KERNEL_VOLATILE_MEM_UNLOCK, &mut mem);
+            assert_eq!(cpu.gpr[2], 0);
+            assert_eq!(cpu.heap_next, heap);
+        }
+    }
+
+    #[test]
     fn sysmem_allocates_model_heap_and_writes_its_address() {
         let mut cpu = CpuState::new();
         let mut mem = PspMemory::new();

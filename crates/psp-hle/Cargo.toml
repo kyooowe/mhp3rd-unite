@@ -11,7 +11,8 @@ thiserror.workspace = true
 
 ab_glyph = "0.2"
 rayon = "1"
-bytemuck = "1"
+rustc-hash = "2"
+bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 wgpu = { version = "24", default-features = false, features = ["wgsl"] }
 

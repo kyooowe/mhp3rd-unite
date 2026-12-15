@@ -5,6 +5,7 @@ use wgpu as gpu;
 const COPY_SHADER: &str = r#"
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var fallback: texture_2d<f32>;
+@group(0) @binding(2) var coverage: texture_2d<f32>;
 
 struct BlitVertex {
     @builtin(position) position: vec4<f32>,
@@ -15,48 +16,14 @@ struct BlitVertex {
 fn vertex_main(@builtin(vertex_index) index: u32, @builtin(instance_index) guard: u32) -> BlitVertex {
     let corner = vec2(f32((index << 1u) & 2u), f32(index & 2u));
     let position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
-    if guard == 0u {
-        return BlitVertex(position, 0u);
-    }
-    // A replay can be entirely clear while the guest is transitioning.
-    let size = textureDimensions(source);
-    var blank = true;
-    for (var y = 1u; y < 10u && blank; y += 2u) {
-        for (var x = 1u; x < 10u; x += 2u) {
-            let point = vec2<i32>(size * vec2(x, y) / 10u);
-            if any(textureLoad(source, point, 0).rgb > vec3(1.0 / 255.0)) {
-                blank = false;
-                break;
-            }
-        }
-    }
-    return BlitVertex(position, select(1u, 2u, blank));
-}
-
-fn cleared_region(point: vec2<i32>, color: vec3<f32>) -> bool {
-    if any(color > vec3(1.0 / 255.0)) {
-        return false;
-    }
-    let size = vec2<i32>(textureDimensions(source));
-    let step = max(1, size.x / 240);
-    // Leave fine black details in the replay. Clear gaps in the scene span
-    // several guest pixels and can use the corresponding native framebuffer.
-    for (var i = 0u; i < 4u; i += 1u) {
-        let axis = select(vec2(1, 0), vec2(0, 1), i >= 2u);
-        let offset = axis * select(-step, step, (i & 1u) != 0u);
-        let neighbor = clamp(point + offset, vec2(0), size - vec2(1));
-        if any(textureLoad(source, neighbor, 0).rgb > vec3(1.0 / 255.0)) {
-            return false;
-        }
-    }
-    return true;
+    return BlitVertex(position, guard);
 }
 
 @fragment
 fn fragment_main(input: BlitVertex) -> @location(0) vec4<f32> {
     let point = vec2<i32>(input.position.xy);
     let color = textureLoad(source, point, 0).rgb;
-    if input.fallback_mode == 2u || (input.fallback_mode == 1u && cleared_region(point, color)) {
+    if input.fallback_mode != 0u && textureLoad(coverage, point, 0).r == 0.0 {
         let fallback_point = vec2<i32>(
             input.position.xy * vec2<f32>(textureDimensions(fallback)) / vec2<f32>(textureDimensions(source))
         );
@@ -92,9 +59,9 @@ impl PresentationBlitter {
     pub(super) fn new(device: &gpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
             label: Some("PSP presentation source"),
-            entries: &[0, 1].map(|binding| gpu::BindGroupLayoutEntry {
+            entries: &[0, 1, 2].map(|binding| gpu::BindGroupLayoutEntry {
                 binding,
-                visibility: gpu::ShaderStages::VERTEX_FRAGMENT,
+                visibility: gpu::ShaderStages::FRAGMENT,
                 ty: gpu::BindingType::Texture {
                     sample_type: gpu::TextureSampleType::Float { filterable: false },
                     view_dimension: gpu::TextureViewDimension::D2,
@@ -146,7 +113,7 @@ impl PresentationBlitter {
         encoder: &mut gpu::CommandEncoder,
         source: &gpu::TextureView,
         size: gpu::Extent3d,
-        fallback: Option<&VulkanFrame>,
+        fallback: Option<(&VulkanFrame, &gpu::TextureView)>,
     ) -> Arc<VulkanFrame> {
         self.frames.retain(|frame| frame.size == size);
         // The renderer can overwrite the guest framebuffer on the next flip.
@@ -196,7 +163,13 @@ impl PresentationBlitter {
                 gpu::BindGroupEntry {
                     binding: 1,
                     resource: gpu::BindingResource::TextureView(
-                        fallback.map_or(source, |frame| &frame.target),
+                        fallback.map_or(source, |(frame, _)| &frame.target),
+                    ),
+                },
+                gpu::BindGroupEntry {
+                    binding: 2,
+                    resource: gpu::BindingResource::TextureView(
+                        fallback.map_or(source, |(_, coverage)| coverage),
                     ),
                 },
             ],
@@ -241,33 +214,60 @@ mod tests {
             gpu::TextureUsages::COPY_DST | gpu::TextureUsages::TEXTURE_BINDING,
         );
         let view = source.create_view(&Default::default());
+        let mask = make_texture(
+            &device,
+            size,
+            gpu::TextureFormat::R8Unorm,
+            gpu::TextureUsages::COPY_DST | gpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let coverage = mask.create_view(&Default::default());
         let mut blitter = PresentationBlitter::new(&device);
-        let mut capture = |pixels: &[[u8; 4]; 64], fallback: Option<&VulkanFrame>| {
-            queue.write_texture(
-                copy_texture(&source, gpu::TextureAspect::All),
-                bytemuck::cast_slice(pixels),
-                layout(32, 0),
-                size,
-            );
-            let mut encoder = device.create_command_encoder(&Default::default());
-            let frame = blitter.encode(&device, &mut encoder, &view, size, fallback);
-            queue.submit([encoder.finish()]);
-            frame
-        };
+        let mut capture =
+            |pixels: &[[u8; 4]; 64], fallback: Option<&VulkanFrame>, drawn: &[u8; 64]| {
+                queue.write_texture(
+                    copy_texture(&mask, gpu::TextureAspect::All),
+                    drawn,
+                    layout(8, 0),
+                    size,
+                );
+                queue.write_texture(
+                    copy_texture(&source, gpu::TextureAspect::All),
+                    bytemuck::cast_slice(pixels),
+                    layout(32, 0),
+                    size,
+                );
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let frame = blitter.encode(
+                    &device,
+                    &mut encoder,
+                    &view,
+                    size,
+                    fallback.map(|frame| (frame, &coverage)),
+                );
+                queue.submit([encoder.finish()]);
+                frame
+            };
         let first_color = [24, 91, 147, 0];
         let second_color = [195, 25, 82, 86];
-        let first = capture(&[first_color; 64], None);
-        let second = capture(&[second_color; 64], None);
-        let guarded = capture(&[[0; 4]; 64], Some(&first));
+        let first = capture(&[first_color; 64], None, &[0; 64]);
+        let second = capture(&[second_color; 64], None, &[0; 64]);
+        let guarded = capture(&[[0; 4]; 64], Some(&first), &[0; 64]);
         let mut partial = [[0; 4]; 64];
         partial[..8].fill(second_color);
-        let patched = capture(&partial, Some(&first));
+        let mut drawn = [0; 64];
+        drawn[..8].fill(255);
+        let patched = capture(&partial, Some(&first), &drawn);
+        // Keep the black artwork and repair only a one-pixel gap.
+        let mut slit = [255; 64];
+        slit[0] = 0;
+        let black = capture(&[[0; 4]; 64], Some(&first), &slit);
         assert!(!Arc::ptr_eq(&first, &second));
         for (frame, top, center) in [
             (&first, first_color, first_color),
             (&second, second_color, second_color),
             (&guarded, first_color, first_color),
             (&patched, second_color, first_color),
+            (&black, first_color, [0; 4]),
         ] {
             let readback = device.create_buffer(&gpu::BufferDescriptor {
                 label: None,
