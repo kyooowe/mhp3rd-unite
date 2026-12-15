@@ -28,7 +28,8 @@ pub struct GeometryFrame {
     passes: Vec<ReplayPass>,
     vertices: Vec<u32>,
     keys: Vec<Option<MotionKey>>,
-    destinations: Vec<[f32; 10]>,
+    resident: Option<Arc<gpu::Buffer>>,
+    destinations: Vec<MotionVertex>,
     pair_id: u64,
     known_depth: bool,
 }
@@ -61,6 +62,7 @@ impl GeometryFrame {
             passes: Vec::new(),
             vertices: Vec::new(),
             keys: Vec::new(),
+            resident: None,
             destinations: Vec::new(),
             pair_id: 0,
             known_depth: false,
@@ -74,6 +76,7 @@ impl GeometryFrame {
         depth_load: gpu::LoadOp<f32>,
         source: &VulkanRaster,
         triangles: &[QueuedTriangle],
+        resident: Option<Arc<gpu::Buffer>>,
     ) -> bool {
         if self.depth_key != depth_key
             || self.vertices.len() + source.vertices.len() > MAX_FRAME_WORDS
@@ -90,6 +93,9 @@ impl GeometryFrame {
             return false;
         }
         let start_vertex = (self.vertices.len() / WORDS_PER_VERTEX) as u32;
+        // Multiple guest batches have separate GPU buffers. Replay those
+        // frames from the combined CPU copy used for geometry matching.
+        self.resident = if start_vertex == 0 { resident } else { None };
         self.vertices.extend_from_slice(&source.vertices);
         self.keys.extend(triangles.iter().map(|tri| tri.motion_key));
         let color_clear = match color_load {
@@ -354,8 +360,8 @@ mod tests {
         let mut scratch = MatchScratch::default();
         assert!(prev.match_with(&next, &mut scratch));
         assert_eq!(prev.destinations.len(), 6);
-        let first = prev.destinations[0][0];
-        let second = prev.destinations[3][0];
+        let first = prev.destinations[0].position[0];
+        let second = prev.destinations[3].position[0];
         assert!((first - (-0.48)).abs() < 1e-6);
         assert!((second - 0.42).abs() < 1e-6);
 
@@ -365,12 +371,12 @@ mod tests {
         next.vertices.truncate(WORDS_PER_TRIANGLE);
         next.passes[0].vertices_end = 3;
         assert!(prev.match_with(&next, &mut scratch));
-        assert_eq!(prev.destinations[0][0], -0.5);
-        assert_eq!(prev.destinations[3][0], 0.42);
+        assert_eq!(prev.destinations[0].position[0], -0.5);
+        assert_eq!(prev.destinations[3].position[0], 0.42);
 
         // The reverse direction has one old instance and two new ones.
         assert!(next.match_with(&prev, &mut scratch));
-        assert_eq!(next.destinations[0][0], 0.4);
+        assert_eq!(next.destinations[0].position[0], 0.4);
 
         // Reusing the same slots for a single instance must restore the
         // wider single-instance threshold and forget both duplicate chains.
@@ -381,7 +387,7 @@ mod tests {
             vertex[0] = 0.1f32.to_bits();
         }
         assert!(prev.match_with(&next, &mut scratch));
-        assert_eq!(prev.destinations[0][0], 0.42);
+        assert_eq!(prev.destinations[0].position[0], 0.42);
     }
 
     #[test]
@@ -415,8 +421,8 @@ mod tests {
         let mut frame = make_frame(0.0);
         assert!(frame.match_next(&make_frame(0.1)));
         assert_eq!(frame.destinations.len(), 6);
-        assert_eq!(frame.destinations[0][0], 0.5);
-        assert_eq!(frame.destinations[3][0], 0.1);
+        assert_eq!(frame.destinations[0].position[0], 0.5);
+        assert_eq!(frame.destinations[3].position[0], 0.1);
         assert!(!frame.match_next(&make_frame(0.9)));
         assert!(frame.destinations.is_empty());
 
@@ -435,20 +441,30 @@ mod tests {
         }
         let target = project_triangle(&words, 0).unwrap();
         let mut first = target;
-        first[0][4] = 0.1;
+        first[0].uv[0] = 0.1;
         assert!(!apply_motion(&mut first, target));
-        assert_eq!(first[0][4], 0.1);
+        assert_eq!(first[0].uv[0], 0.1);
         let mut second = target;
-        second[0][4] = 0.45;
+        second[0].uv[0] = 0.45;
         assert!(apply_motion(&mut second, target));
-        assert_eq!(second[0][4], 0.5);
+        assert_eq!(second[0].uv[0], 0.5);
 
         words[2 * WORDS_PER_VERTEX + 3] = 0;
         assert!(project_triangle(&words, 0).is_none());
     }
 }
 
-type ProjectedTriangle = [[f32; 10]; 3];
+// Match the guest vertex color format exactly. All 32 bits are color data,
+// including bit patterns that would be NaNs if treated as a float.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct MotionVertex {
+    position: [f32; 4],
+    uv: [f32; 2],
+    color: u32,
+}
+
+type ProjectedTriangle = [MotionVertex; 3];
 
 fn project_triangle(vertices: &[u32], index: usize) -> Option<ProjectedTriangle> {
     let offset = index * WORDS_PER_TRIANGLE;
@@ -458,22 +474,21 @@ fn project_triangle(vertices: &[u32], index: usize) -> Option<ProjectedTriangle>
     });
     points
         .iter()
-        .flatten()
-        .all(|v| v.is_finite())
+        .all(|v| v.position.iter().chain(&v.uv).all(|x| x.is_finite()))
         .then_some(points)
 }
 
 fn motion_score(
-    start: &[[f32; 10]],
+    start: &[MotionVertex],
     target: &ProjectedTriangle,
     max_xy: f32,
     max_z: f32,
 ) -> Option<f32> {
     let mut score = 0.0;
     for (a, b) in start.iter().zip(target) {
-        let dx = (b[0] - a[0]).abs();
-        let dy = (b[1] - a[1]).abs();
-        let dz = (b[2] - a[2]).abs();
+        let dx = (b.position[0] - a.position[0]).abs();
+        let dy = (b.position[1] - a.position[1]).abs();
+        let dz = (b.position[2] - a.position[2]).abs();
         if dx > max_xy || dy > max_xy || dz > max_z {
             return None;
         }
@@ -482,12 +497,12 @@ fn motion_score(
     Some(score)
 }
 
-fn apply_motion(start: &mut [[f32; 10]], target: ProjectedTriangle) -> bool {
+fn apply_motion(start: &mut [MotionVertex], target: ProjectedTriangle) -> bool {
     let mut moves = false;
     for (a, mut b) in start.iter_mut().zip(target) {
         // A jump within an atlas should change on a guest frame boundary.
-        if (b[4] - a[4]).abs() >= 0.10 || (b[5] - a[5]).abs() >= 0.10 {
-            b[4..6].copy_from_slice(&a[4..6]);
+        if (b.uv[0] - a.uv[0]).abs() >= 0.10 || (b.uv[1] - a.uv[1]).abs() >= 0.10 {
+            b.uv = a.uv;
         }
         moves |= b != *a;
         *a = b;
@@ -495,24 +510,22 @@ fn apply_motion(start: &mut [[f32; 10]], target: ProjectedTriangle) -> bool {
     moves
 }
 
-fn projected(words: &[u32]) -> [f32; 10] {
+fn projected(words: &[u32]) -> MotionVertex {
     let w = f32::from_bits(words[3]);
-    let [r, g, b, a] = words[6].to_le_bytes().map(|value| f32::from(value) / 255.0);
-    [
-        f32::from_bits(words[0]) / w,
-        f32::from_bits(words[1]) / w,
-        f32::from_bits(words[2]) / w,
-        w.recip(),
-        f32::from_bits(words[4]),
-        f32::from_bits(words[5]),
-        r,
-        g,
-        b,
-        a,
-    ]
+    MotionVertex {
+        position: [
+            f32::from_bits(words[0]) / w,
+            f32::from_bits(words[1]) / w,
+            f32::from_bits(words[2]) / w,
+            w.recip(),
+        ],
+        uv: [f32::from_bits(words[4]), f32::from_bits(words[5])],
+        color: words[6],
+    }
 }
 
 struct PresentationTarget {
+    coverage: gpu::TextureView,
     size: gpu::Extent3d,
     texture: gpu::Texture,
     color: gpu::TextureView,
@@ -607,12 +620,14 @@ impl GeometryPresenter {
     }
 
     fn upload_pair(&mut self, frame: &GeometryFrame) {
-        let vertices = bytemuck::cast_slice(&frame.vertices);
-        if vertices.len() as u64 > self.vertex_buffer.size() {
-            self.vertex_buffer =
-                make_vertex_buffer(&self.device, vertices.len().next_power_of_two() as u64);
+        if frame.resident.is_none() {
+            let vertices = bytemuck::cast_slice(&frame.vertices);
+            if vertices.len() as u64 > self.vertex_buffer.size() {
+                self.vertex_buffer =
+                    make_vertex_buffer(&self.device, vertices.len().next_power_of_two() as u64);
+            }
+            self.queue.write_buffer(&self.vertex_buffer, 0, vertices);
         }
-        self.queue.write_buffer(&self.vertex_buffer, 0, vertices);
 
         let endpoints = bytemuck::cast_slice(&frame.destinations);
         if endpoints.len() as u64 > self.motion_buffer.size() {
@@ -675,7 +690,14 @@ impl GeometryPresenter {
                 DEPTH,
                 gpu::TextureUsages::RENDER_ATTACHMENT,
             );
+            let coverage = make_texture(
+                &self.device,
+                size,
+                COVERAGE,
+                gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING,
+            );
             self.target = Some(PresentationTarget {
+                coverage: coverage.create_view(&Default::default()),
                 size,
                 color: texture.create_view(&Default::default()),
                 depth: depth.create_view(&Default::default()),
@@ -687,16 +709,35 @@ impl GeometryPresenter {
         let mut start = 0;
         for recorded in &frame.passes {
             let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
-                color_attachments: &[Some(gpu::RenderPassColorAttachment {
-                    view: &target.color,
-                    resolve_target: None,
-                    ops: gpu::Operations {
-                        load: recorded
-                            .color_clear
-                            .map_or(gpu::LoadOp::Load, gpu::LoadOp::Clear),
-                        store: gpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    Some(gpu::RenderPassColorAttachment {
+                        view: &target.color,
+                        resolve_target: None,
+                        ops: gpu::Operations {
+                            load: recorded
+                                .color_clear
+                                .map_or(gpu::LoadOp::Load, gpu::LoadOp::Clear),
+                            store: gpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(gpu::RenderPassColorAttachment {
+                        view: &target.coverage,
+                        resolve_target: None,
+                        ops: gpu::Operations {
+                            load: recorded.color_clear.map_or(gpu::LoadOp::Load, |clear| {
+                                // Keep deliberate background fills. Only an untouched
+                                // black clear can be a hole in the interpolated scene.
+                                let black = clear.r == 0.0 && clear.g == 0.0 && clear.b == 0.0;
+                                gpu::LoadOp::Clear(if black {
+                                    gpu::Color::BLACK
+                                } else {
+                                    gpu::Color::WHITE
+                                })
+                            }),
+                            store: gpu::StoreOp::Store,
+                        },
+                    }),
+                ],
                 depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
                     view: &target.depth,
                     depth_ops: Some(gpu::Operations {
@@ -709,7 +750,8 @@ impl GeometryPresenter {
                 }),
                 ..Default::default()
             });
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            let vertices = frame.resident.as_deref().unwrap_or(&self.vertex_buffer);
+            pass.set_vertex_buffer(0, vertices.slice(..));
             pass.set_vertex_buffer(1, self.motion_buffer.slice(..));
             pass.set_bind_group(1, &self.uniform_binding, &[]);
             let mut previous: Option<&ReplayDraw> = None;
@@ -751,7 +793,7 @@ impl GeometryPresenter {
             &mut encoder,
             &target.color,
             target.size,
-            fallback,
+            fallback.map(|original| (original, &target.coverage)),
         );
         self.queue.submit([encoder.finish()]);
         Some(result)

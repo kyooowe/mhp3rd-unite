@@ -28,6 +28,8 @@ pub const NID_SCE_KERNEL_CREATE_EF: u32 = 0x55C2_0A00;
 pub const NID_SCE_KERNEL_SET_EF: u32 = 0x1FB1_5A32;
 pub const NID_SCE_KERNEL_WAIT_EF: u32 = 0x402F_CF22;
 pub const NID_SCE_KERNEL_ALLOC_PART_MEM: u32 = 0x237D_BD4F;
+pub const NID_SCE_KERNEL_VOLATILE_MEM_LOCK: u32 = 0x3E02_71D3;
+pub const NID_SCE_KERNEL_VOLATILE_MEM_UNLOCK: u32 = 0xA569_E425;
 pub const NID_SCE_KERNEL_GET_BLOCK_HEAD_ADDR: u32 = 0x9D9A_5BA1;
 pub const NID_SCE_KERNEL_FREE_PART_MEM: u32 = 0xB6D6_1D02;
 pub const NID_SCE_KERNEL_MAX_FREE_MEM_SIZE: u32 = 0xA291_F107;
@@ -203,6 +205,8 @@ pub fn nid_name(nid: u32) -> &'static str {
         NID_SCE_KERNEL_SET_EF => "sceKernelSetEventFlag",
         NID_SCE_KERNEL_WAIT_EF => "sceKernelWaitEventFlag",
         NID_SCE_KERNEL_ALLOC_PART_MEM => "sceKernelAllocPartitionMemory",
+        NID_SCE_KERNEL_VOLATILE_MEM_LOCK => "sceKernelVolatileMemLock",
+        NID_SCE_KERNEL_VOLATILE_MEM_UNLOCK => "sceKernelVolatileMemUnlock",
         NID_SCE_KERNEL_GET_BLOCK_HEAD_ADDR => "sceKernelGetBlockHeadAddr",
         NID_SCE_KERNEL_FREE_PART_MEM => "sceKernelFreePartitionMemory",
         NID_SCE_KERNEL_MAX_FREE_MEM_SIZE => "sceKernelMaxFreeMemSize",
@@ -471,6 +475,19 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             }
             cpu.gpr[2] = 0;
         }
+        NID_SCE_KERNEL_VOLATILE_MEM_LOCK => {
+            // MHP3rd loads large monster motion data into the PSP's volatile
+            // partition between the kernel stacks and user RAM. The game
+            // expects both outputs even though the call itself returns zero.
+            if cpu.gpr[5] != 0 {
+                mem.write_u32(cpu.gpr[5], 0x0840_0000);
+            }
+            if cpu.gpr[6] != 0 {
+                mem.write_u32(cpu.gpr[6], 0x0040_0000);
+            }
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_KERNEL_VOLATILE_MEM_UNLOCK => cpu.gpr[2] = 0,
         NID_SCE_KERNEL_ALLOC_PART_MEM | NID_SYSMEM_FE707FDF => {
             // The newer SysMem API takes size in a2, whereas the partition
             // API takes it in a3. Both must return a real block UID.

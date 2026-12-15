@@ -60,7 +60,7 @@ struct TextureCacheKey {
 impl TextureCacheKey {
     fn palette_matches(&self, cached: &[u32; 256], current: &[u32; 256]) -> bool {
         match self.format {
-            0..=3 => true,
+            0..=3 | 8..=10 => true,
             // A 4-bit index can only reach 16 palette slots. Other banks
             // often change between draws without changing this texture.
             4 => (0..16u32).all(|n| {
@@ -1676,7 +1676,9 @@ impl GeState {
                         if let Some(bytes) = texture_bytes {
                             if let Some(entry) = self.opaque_sprites.iter().find(|entry| {
                                 entry.key == sprite_key
-                                    && (self.tex_format < 4 || entry.palette == self.clut)
+                                    && (self.tex_format < 4
+                                        || self.tex_format >= 8
+                                        || entry.palette == self.clut)
                                     && if track_pages
                                         && entry.page_start == sprite_page_start
                                         && entry.page_versions.len() == sprite_page_count
@@ -2247,7 +2249,9 @@ impl GeState {
                         let max_x = (v0.sx.max(v1.sx).max(v2.sx).ceil() as i32).min(right);
                         let min_y = (v0.sy.min(v1.sy).min(v2.sy).floor() as i32).max(top);
                         let max_y = (v0.sy.max(v1.sy).max(v2.sy).ceil() as i32).min(bottom);
-                        if min_x > max_x || min_y > max_y {
+                        if min_y > max_y
+                            || !keep_horizontal_span(min_x, max_x, left, right, motion_key.is_some())
+                        {
                             continue;
                         }
                         let area = edge(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
@@ -2802,23 +2806,34 @@ impl GeState {
     // Only RAM textures can use the cache. Validate their bytes on every hit,
     // including guest writes that reuse the same texture address.
     fn sprite_texture_bytes<'a>(&self, mem: &'a PspMemory) -> Option<&'a [u8]> {
-        let bits = match self.tex_format {
-            0..=2 => 16,
-            3 => 32,
-            4 => 4,
-            5 => 8,
-            _ => return None,
-        };
-        let u = self.tex_width.checked_sub(1)?;
-        let v = self.tex_height.checked_sub(1)?;
-        let last = if self.tex_swizzle {
-            swizzle_byte_offset(self.tex_buf_width, bits, u, v)
-        } else {
-            (v * self.tex_buf_width + u) * bits / 8
-        };
         let start = (self.tex_addr & 0x1fff_ffff).checked_sub(crate::memory::RAM_BASE)? as usize;
-        let len = last as usize + (bits as usize).div_ceil(8);
-        mem.ram.get(start..start + len)
+        let len = if matches!(self.tex_format, 8..=10) {
+            let block_bytes = if self.tex_format == 8 { 8usize } else { 16usize };
+            let blocks_x = (self.tex_width.checked_sub(1)? / 4 + 1) as usize;
+            let blocks_y = (self.tex_height.checked_sub(1)? / 4 + 1) as usize;
+            let stride_blocks = self.tex_buf_width.max(self.tex_width).div_ceil(4) as usize;
+            let total_blocks = (blocks_y - 1)
+                .checked_mul(stride_blocks)?
+                .checked_add(blocks_x)?;
+            total_blocks.checked_mul(block_bytes)?
+        } else {
+            let bits = match self.tex_format {
+                0..=2 => 16,
+                3 => 32,
+                4 => 4,
+                5 => 8,
+                _ => return None,
+            };
+            let u = self.tex_width.checked_sub(1)?;
+            let v = self.tex_height.checked_sub(1)?;
+            let last = if self.tex_swizzle {
+                swizzle_byte_offset(self.tex_buf_width, bits, u, v)
+            } else {
+                (v * self.tex_buf_width + u) * bits / 8
+            };
+            last as usize + (bits as usize).div_ceil(8)
+        };
+        mem.ram.get(start..start.checked_add(len)?)
     }
 
     #[inline(always)]
@@ -3005,6 +3020,32 @@ impl GeState {
                 }
                 decoded_fast = true;
             }
+        } else if matches!(self.tex_format, 8..=10) {
+            let block_bytes = if self.tex_format == 8 { 8 } else { 16 };
+            let stride_blocks = self.tex_buf_width.max(self.tex_width).div_ceil(4) as usize;
+            let blocks_x = w.div_ceil(4);
+            let blocks_y = h.div_ceil(4);
+            let mut block_texels = [0u32; 16];
+            for by in 0..blocks_y {
+                for bx in 0..blocks_x {
+                    let off = (by * stride_blocks + bx) * block_bytes;
+                    decode_dxt_block(
+                        &bytes[off..off + block_bytes],
+                        self.tex_format,
+                        &mut block_texels,
+                    );
+                    let row_end = (by * 4 + 4).min(h);
+                    let col_end = (bx * 4 + 4).min(w);
+                    for y in by * 4..row_end {
+                        let dst_row = &mut base[y * w..y * w + w];
+                        let src_row = (y - by * 4) * 4;
+                        for x in bx * 4..col_end {
+                            dst_row[x] = block_texels[src_row + (x - bx * 4)];
+                        }
+                    }
+                }
+            }
+            decoded_fast = true;
         } else if self.tex_swizzle
             && self.tex_format == 5
             && (w & 15) == 0
@@ -3037,6 +3078,32 @@ impl GeState {
                 }
                 decoded_fast = true;
             }
+        } else if matches!(self.tex_format, 8..=10) {
+            let block_bytes = if self.tex_format == 8 { 8 } else { 16 };
+            let stride_blocks = self.tex_buf_width.max(self.tex_width).div_ceil(4) as usize;
+            let blocks_x = w.div_ceil(4);
+            let blocks_y = h.div_ceil(4);
+            let mut block_texels = [0u32; 16];
+            for by in 0..blocks_y {
+                for bx in 0..blocks_x {
+                    let off = (by * stride_blocks + bx) * block_bytes;
+                    decode_dxt_block(
+                        &bytes[off..off + block_bytes],
+                        self.tex_format,
+                        &mut block_texels,
+                    );
+                    let row_end = (by * 4 + 4).min(h);
+                    let col_end = (bx * 4 + 4).min(w);
+                    for y in by * 4..row_end {
+                        let dst_row = &mut base[y * w..y * w + w];
+                        let src_row = (y - by * 4) * 4;
+                        for x in bx * 4..col_end {
+                            dst_row[x] = block_texels[src_row + (x - bx * 4)];
+                        }
+                    }
+                }
+            }
+            decoded_fast = true;
         }
         if !decoded_fast {
             for v in 0..self.tex_height {
@@ -3215,6 +3282,8 @@ impl GeState {
             }
             gpu.readback_color(fb_key, &mut surface.pixels, false);
             gpu.readback_depth(z_key, &mut depth, false);
+            // Offscreen motion references have no software raster span.
+            self.queued_tris.retain(|tri| tri.min_x <= tri.max_x);
         }
         let est_px: u64 = self
             .queued_tris
@@ -4405,6 +4474,109 @@ fn swizzle_byte_offset(stride: u32, bpp_bits: u32, u: u32, v: u32) -> u32 {
     tile_idx * 128 + (v & 7) * 16 + (byte_x & 15)
 }
 
+fn expand_dxt_565(value: u16) -> u32 {
+    // DXT endpoints store red in the top 5 bits, unlike GE 5650 texels.
+    let r = (((value >> 11) & 0x1F) as u32 * 255) / 31;
+    let g = (((value >> 5) & 0x3F) as u32 * 255) / 63;
+    let b = ((value & 0x1F) as u32 * 255) / 31;
+    (b << 16) | (g << 8) | r
+}
+
+fn dxt_lerp_rgb(a: u32, b: u32, num: u32, den: u32) -> u32 {
+    let mut out = 0u32;
+    for shift in [0u32, 8, 16] {
+        let ca = (a >> shift) & 0xFF;
+        let cb = (b >> shift) & 0xFF;
+        out |= ((ca * (den - num) + cb * num) / den) << shift;
+    }
+    out
+}
+
+/// Decodes one texel (or full 4x4 block) in PSP GE's DXT layout: 4 bytes of
+/// 2-bit indices followed by two RGB565 endpoints, then 8 alpha bytes for DXT3/5.
+fn dxt_palette(block: &[u8], fmt: u32) -> ([u32; 4], bool) {
+    let c0 = u16::from_le_bytes([block[4], block[5]]);
+    let c1 = u16::from_le_bytes([block[6], block[7]]);
+    let p0 = expand_dxt_565(c0);
+    let p1 = expand_dxt_565(c1);
+    let one_bit_alpha = fmt == 8 && c0 <= c1;
+    let p2 = if one_bit_alpha {
+        dxt_lerp_rgb(p0, p1, 1, 2)
+    } else {
+        dxt_lerp_rgb(p0, p1, 1, 3)
+    };
+    let p3 = if one_bit_alpha {
+        0
+    } else {
+        dxt_lerp_rgb(p0, p1, 2, 3)
+    };
+    ([p0, p1, p2, p3], one_bit_alpha)
+}
+
+fn dxt_alpha(block: &[u8], fmt: u32, one_bit_alpha: bool, selector: usize, idx: usize) -> u32 {
+    match fmt {
+        8 => {
+            if one_bit_alpha && selector == 3 {
+                0
+            } else {
+                0xFF
+            }
+        }
+        9 => {
+            let byte = block[8 + idx / 2];
+            let nibble = if idx & 1 != 0 { byte >> 4 } else { byte & 0xF };
+            (nibble as u32) * 17
+        }
+        10 => {
+            let a0 = block[14] as u32;
+            let a1 = block[15] as u32;
+            let mut codes = 0u64;
+            for i in 0..6 {
+                codes |= (block[8 + i] as u64) << (i * 8);
+            }
+            let code = ((codes >> (idx * 3)) & 7) as u32;
+            match code {
+                0 => a0,
+                1 => a1,
+                _ if a0 > a1 => ((8 - code) * a0 + (code - 1) * a1) / 7,
+                2..=5 => ((6 - code) * a0 + (code - 1) * a1) / 5,
+                6 => 0,
+                _ => 255,
+            }
+        }
+        _ => 0xFF,
+    }
+}
+
+fn decode_dxt_block(block: &[u8], fmt: u32, out: &mut [u32; 16]) {
+    let (palette, one_bit_alpha) = dxt_palette(block, fmt);
+    for row in 0..4usize {
+        let bits = block[row];
+        for col in 0..4usize {
+            let selector = ((bits >> (col * 2)) & 3) as usize;
+            let idx = row * 4 + col;
+            let alpha = dxt_alpha(block, fmt, one_bit_alpha, selector, idx);
+            out[idx] = (palette[selector] & 0x00FF_FFFF) | (alpha << 24);
+        }
+    }
+}
+
+fn sample_dxt_texel(mem: &PspMemory, base: u32, stride: u32, fmt: u32, u: u32, v: u32) -> u32 {
+    let block_bytes = if fmt == 8 { 8u32 } else { 16u32 };
+    let stride_blocks = stride.max(u + 1).div_ceil(4);
+    let block_addr = base.wrapping_add(((v / 4) * stride_blocks + (u / 4)) * block_bytes);
+    let mut block = [0u8; 16];
+    for (i, dst) in block[..block_bytes as usize].iter_mut().enumerate() {
+        *dst = mem.read_u8(block_addr.wrapping_add(i as u32));
+    }
+    let (palette, one_bit_alpha) = dxt_palette(&block, fmt);
+    let col = (u & 3) as usize;
+    let row = (v & 3) as usize;
+    let selector = ((block[row] >> (col * 2)) & 3) as usize;
+    let alpha = dxt_alpha(&block, fmt, one_bit_alpha, selector, row * 4 + col);
+    (palette[selector] & 0x00FF_FFFF) | (alpha << 24)
+}
+
 fn sample_texel(
     mem: &PspMemory,
     clut: &[u32; 256],
@@ -4418,6 +4590,9 @@ fn sample_texel(
     u: u32,
     v: u32,
 ) -> u32 {
+    if matches!(fmt, 8..=10) {
+        return sample_dxt_texel(mem, base, stride, fmt, u, v);
+    }
     let bpp_bits = match fmt {
         4 => 4,
         5 => 8,
@@ -4489,6 +4664,17 @@ fn loading_glyph_slot(vertices: &[Vertex3D]) -> Option<(u64, bool)> {
     } else {
         None
     }
+}
+
+// A triangle can cross either screen edge between guest frames. Keep both
+// endpoints for matching, but let Vulkan clip each pose to the original
+// scissor. The 0.45 NDC motion limit spans 108 pixels on a 480px screen.
+fn keep_horizontal_span(min_x: i32, max_x: i32, left: i32, right: i32, world: bool) -> bool {
+    min_x <= max_x
+        || (world
+            && left <= right
+            && ((left == 0 && (-108..0).contains(&max_x))
+                || (right == 479 && (480..=587).contains(&min_x))))
 }
 
 fn screen_motion_key(texture: u32, [x0, y0, x1, y1]: [f32; 4], uv: [f32; 4]) -> u64 {
@@ -4755,6 +4941,18 @@ mod tests {
 
     use super::*;
     use crate::memory::RAM_BASE;
+
+    #[test]
+    fn horizontal_motion_only_extends_world_geometry_at_screen_edges() {
+        assert!(keep_horizontal_span(0, -12, 0, 479, true));
+        assert!(keep_horizontal_span(503, 479, 0, 479, true));
+        assert!(!keep_horizontal_span(0, -109, 0, 479, true));
+        assert!(!keep_horizontal_span(588, 479, 0, 479, true));
+        assert!(!keep_horizontal_span(0, -12, 0, 479, false));
+        assert!(!keep_horizontal_span(32, 28, 32, 447, true));
+        assert!(!keep_horizontal_span(451, 447, 32, 447, true));
+        assert!(keep_horizontal_span(12, 13, 0, 479, false));
+    }
 
     #[test]
     fn scaled_triangle_and_guest_framebuffer_writes_remain_consistent() {
@@ -5042,6 +5240,76 @@ mod tests {
 
         ge.tex_width = 2048;
         assert!(ge.prepare_texture(&mem, 1).is_none());
+    }
+
+    #[test]
+    fn dxt_textures_decode_psp_block_layout_and_bypass_clut_checks() {
+        let mut mem = PspMemory::new();
+        let mut ge = GeState::new();
+        ge.tex_addr = RAM_BASE + 512;
+        ge.tex_width = 4;
+        ge.tex_height = 4;
+        ge.tex_buf_width = 4;
+
+        // DXT1 (format 8): c0=0x0000 <= c1=0xFFFF enables 1-bit alpha on selector 3.
+        ge.tex_format = 8;
+        let dxt1 = [0b11_10_01_00u8, 0, 0, 0, 0x00, 0x00, 0xFF, 0xFF];
+        mem.write_bytes(ge.tex_addr, &dxt1);
+        let idx = ge.prepare_texture(&mem, 1).unwrap();
+        let tex = &ge.upscaled_textures[idx];
+        assert_eq!(tex.pixels[0], 0xFF00_0000);
+        assert_eq!(tex.pixels[1], 0xFFFF_FFFF);
+        assert_eq!(tex.pixels[2], 0xFF7F_7F7F);
+        assert_eq!(tex.pixels[3], 0x0000_0000);
+        for x in 0..4 {
+            assert_eq!(tex.pixels[x], ge.sample_texel_uv(&mem, x as i32, 0));
+        }
+        ge.clut[0] ^= 0x0011_2233;
+        assert_eq!(ge.prepare_texture(&mem, 1), Some(idx));
+
+        // DXT3 (format 9): always 4-color RGB interpolation + 4-bit alpha nibbles.
+        ge.tex_format = 9;
+        let dxt3 = [
+            0b11_10_01_00u8,
+            0,
+            0,
+            0,
+            0x00,
+            0x00,
+            0x00,
+            0xF8, // pure red (top 5 bits = 31)
+            0xA5,
+            0x0F,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        mem.write_bytes(ge.tex_addr + 64, &dxt3);
+        ge.tex_addr += 64;
+        let idx3 = ge.prepare_texture(&mem, 1).unwrap();
+        let tex3 = &ge.upscaled_textures[idx3];
+        assert_eq!(tex3.pixels[0], (5 * 17) << 24);
+        assert_eq!(tex3.pixels[1], ((10 * 17) << 24) | 0x0000_00FF);
+        assert_eq!(tex3.pixels[2], ((15 * 17) << 24) | 0x0000_0055);
+        assert_eq!(tex3.pixels[3], 0x0000_00AA);
+
+        // DXT5 (format 10): 3-bit alpha codes with alpha0=200 > alpha1=60.
+        ge.tex_format = 10;
+        let dxt5 = [
+            0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+            0b00_010_001 | (0b011 << 6), // idx0=1 (60), idx1=2 ((6*200+60)/7=180), idx2=3 ((5*200+2*60)/7=160)
+            0, 0, 0, 0, 0, 200, 60,
+        ];
+        mem.write_bytes(ge.tex_addr + 64, &dxt5);
+        ge.tex_addr += 64;
+        let idx5 = ge.prepare_texture(&mem, 1).unwrap();
+        let tex5 = &ge.upscaled_textures[idx5];
+        assert_eq!(tex5.pixels[0] >> 24, 60);
+        assert_eq!(tex5.pixels[1] >> 24, 180);
+        assert_eq!(tex5.pixels[2] >> 24, 160);
     }
 
     #[test]

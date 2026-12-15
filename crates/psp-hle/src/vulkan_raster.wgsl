@@ -49,8 +49,7 @@ fn alpha_pass(alpha: u32, reference: u32, condition: u32) -> bool {
     }
 }
 
-@fragment
-fn fragment_main(input: FragmentInput) -> @location(0) vec4<f32> {
+fn shade(input: FragmentInput) -> vec4<f32> {
     var color = input.color;
     if (input.flags & 1u) != 0u {
         let texel = textureSampleLevel(image, image_sampler, input.uv, 0.0);
@@ -71,4 +70,20 @@ fn fragment_main(input: FragmentInput) -> @location(0) vec4<f32> {
         color = vec4(color.rgb * min(2.0 * color.a, 1.0), color.a);
     }
     return color;
+}
+
+@fragment
+fn fragment_main(input: FragmentInput) -> @location(0) vec4<f32> {
+    return shade(input);
+}
+
+struct ReplayOutput {
+    @location(0) color: vec4<f32>,
+    @location(1) coverage: f32,
+}
+
+@fragment
+fn fragment_replay(input: FragmentInput) -> ReplayOutput {
+    // Discarded fragments and failed depth tests leave coverage untouched.
+    return ReplayOutput(shade(input), 1.0);
 }
