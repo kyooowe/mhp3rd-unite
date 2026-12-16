@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -55,13 +55,53 @@ struct PipelineKey {
 struct Draw {
     pipeline: PipelineKey,
     texture: u64,
+    texture_slot: Option<usize>,
     sampler: usize,
     scissor: [u32; 4],
 }
 
 struct Image {
+    texture: gpu::Texture,
     view: gpu::TextureView,
-    bindings: [Option<gpu::BindGroup>; 8],
+    bindings: [Option<Arc<gpu::BindGroup>>; 8],
+}
+
+impl Image {
+    fn bytes(&self) -> u32 {
+        self.texture.width() * self.texture.height() * 4
+    }
+}
+
+#[derive(Default)]
+struct ImagePool {
+    free: Vec<Image>,
+    bytes: u32,
+}
+
+impl ImagePool {
+    fn recycle(&mut self, image: Image) {
+        const LIMIT: u32 = 16 * 1024 * 1024;
+        if image.bytes() > LIMIT {
+            return;
+        }
+        while self.free.len() >= 64 || image.bytes() > LIMIT - self.bytes {
+            self.bytes -= self.free.remove(0).bytes();
+        }
+        self.bytes += image.bytes();
+        self.free.push(image);
+    }
+
+    fn take(&mut self, size: gpu::Extent3d) -> Option<Image> {
+        // A replay can retain any sampler. Once all references are gone,
+        // queue ordering protects draws that have already been submitted.
+        let index = self.free.iter().rposition(|i| {
+            i.texture.size() == size
+                && i.bindings.iter().flatten().all(|b| Arc::strong_count(b) == 1)
+        })?;
+        let image = self.free.swap_remove(index);
+        self.bytes -= image.bytes();
+        Some(image)
+    }
 }
 
 struct ColorTarget {
@@ -95,8 +135,7 @@ pub(super) struct VulkanRaster {
     samplers: [gpu::Sampler; 8],
     pipelines: HashMap<PipelineKey, gpu::RenderPipeline>,
     images: HashMap<u64, Image>,
-    live_ids: HashSet<u64>,
-    tex_by_id: HashMap<u64, usize>,
+    image_pool: ImagePool,
     vertices: Vec<u32>,
     vertex_buffers: Vec<Arc<gpu::Buffer>>,
     draws: Vec<(Draw, u32)>,
@@ -240,8 +279,7 @@ impl VulkanRaster {
             failed,
             pipelines: HashMap::new(),
             images: HashMap::new(),
-            live_ids: HashSet::new(),
-            tex_by_id: HashMap::new(),
+            image_pool: ImagePool::default(),
             vertices: Vec::new(),
             draws: Vec::new(),
             color_targets: HashMap::new(),
@@ -473,53 +511,62 @@ impl VulkanRaster {
         )
     }
 
+    pub(super) fn retire_image(&mut self, id: u64) {
+        if let Some(image) = self.images.remove(&id) {
+            self.image_pool.recycle(image);
+        }
+    }
+
     fn upload_image(&mut self, id: u64, width: u32, height: u32, pixels: &[u32]) {
         let size = extent(width, height);
-        let image = make_texture(
-            &self.device,
-            size,
-            COLOR,
-            gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_DST,
-        );
+        let image = self.image_pool.take(size).unwrap_or_else(|| {
+            let texture = make_texture(
+                &self.device,
+                size,
+                COLOR,
+                gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_DST,
+            );
+            Image {
+                view: texture.create_view(&Default::default()),
+                texture,
+                bindings: std::array::from_fn(|_| None),
+            }
+        });
         self.queue.write_texture(
-            copy_texture(&image, gpu::TextureAspect::All),
+            copy_texture(&image.texture, gpu::TextureAspect::All),
             bytemuck::cast_slice(pixels),
             layout(width * 4, 0),
             size,
         );
-        let view = image.create_view(&Default::default());
-        self.images.insert(
-            id,
-            Image {
-                view,
-                bindings: std::array::from_fn(|_| None),
-            },
-        );
+        self.images.insert(id, image);
     }
 
-    fn ensure_image_binding(&mut self, id: u64, sampler: usize) {
-        let layout = &self.image_layout;
-        let sampler_obj = &self.samplers[sampler];
-        let device = &self.device;
-        if let Some(image) = self.images.get_mut(&id) {
-            if image.bindings[sampler].is_none() {
-                image.bindings[sampler] = Some(device.create_bind_group(
-                    &gpu::BindGroupDescriptor {
-                        label: None,
-                        layout,
-                        entries: &[
-                            gpu::BindGroupEntry {
-                                binding: 0,
-                                resource: gpu::BindingResource::TextureView(&image.view),
-                            },
-                            gpu::BindGroupEntry {
-                                binding: 1,
-                                resource: gpu::BindingResource::Sampler(sampler_obj),
-                            },
-                        ],
-                    },
-                ));
+    fn ensure_image_binding(&mut self, draw: Draw, textures: &[UpscaledTexture]) {
+        let image = match self.images.get_mut(&draw.texture) {
+            Some(image) => image,
+            None => {
+                let tex = &textures[draw.texture_slot.expect("default image is always resident")];
+                self.upload_image(tex.id, tex.width, tex.height, &tex.pixels);
+                self.images.get_mut(&draw.texture).unwrap()
             }
+        };
+        let sampler = draw.sampler;
+        if image.bindings[sampler].is_none() {
+            let binding = self.device.create_bind_group(&gpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.image_layout,
+                entries: &[
+                    gpu::BindGroupEntry {
+                        binding: 0,
+                        resource: gpu::BindingResource::TextureView(&image.view),
+                    },
+                    gpu::BindGroupEntry {
+                        binding: 1,
+                        resource: gpu::BindingResource::Sampler(&self.samplers[sampler]),
+                    },
+                ],
+            });
+            image.bindings[sampler] = Some(Arc::new(binding));
         }
     }
 
@@ -560,6 +607,7 @@ impl VulkanRaster {
             let draw = Draw {
                 pipeline: pipelines[tri.batch_idx],
                 texture: texture.map_or(0, |tex| tex.id),
+                texture_slot: state.upscaled_idx,
                 sampler: usize::from(state.clamp_u)
                     | usize::from(state.clamp_v) << 1
                     | usize::from(linear) << 2,
@@ -604,35 +652,10 @@ impl VulkanRaster {
             }
         }
 
-        let guard = lock_gpu();
-        if self.failed.load(Ordering::Relaxed) {
-            return false;
-        }
-        if self.images.len() > textures.len() + 64 {
-            self.live_ids.clear();
-            self.live_ids.extend(textures.iter().map(|t| t.id));
-            let live = &self.live_ids;
-            self.images.retain(|id, _| *id == 0 || live.contains(id));
-        }
-        let missing_any_tex = self.draws.iter().any(|(d, _)| !self.images.contains_key(&d.texture));
-        if missing_any_tex {
-            self.tex_by_id.clear();
-            for (idx, tex) in textures.iter().enumerate() {
-                self.tex_by_id.insert(tex.id, idx);
-            }
-            for i in 0..self.draws.len() {
-                let tex_id = self.draws[i].0.texture;
-                if !self.images.contains_key(&tex_id) {
-                    if let Some(&idx) = self.tex_by_id.get(&tex_id) {
-                        let tex = &textures[idx];
-                        self.upload_image(tex.id, tex.width, tex.height, &tex.pixels);
-                    }
-                }
-            }
-        }
+        // These images are worker-owned until the frame is recorded. Prepare
+        // them without blocking presentation of the previous frame.
         for i in 0..self.draws.len() {
-            let d = self.draws[i].0;
-            self.ensure_image_binding(d.texture, d.sampler);
+            self.ensure_image_binding(self.draws[i].0, textures);
         }
         for key in pipelines {
             self.pipelines.entry(key).or_insert_with(|| {
@@ -660,6 +683,10 @@ impl VulkanRaster {
                 Arc::new(make_vertex_buffer(&self.device, bytes.next_power_of_two()));
         }
         let vertex_buffer = &self.vertex_buffers[slot];
+        let guard = lock_gpu();
+        if self.failed.load(Ordering::Relaxed) {
+            return false;
+        }
         self.queue.write_buffer(vertex_buffer, 0, vertex_data);
 
         let color_target = ensure_color_target(&self.device, &mut self.color_targets, fb_key, size);
@@ -736,7 +763,7 @@ impl VulkanRaster {
                     pass.set_bind_group(
                         0,
                         self.images[&draw.texture].bindings[draw.sampler]
-                            .as_ref()
+                            .as_deref()
                             .expect("draw sampler binding was prepared"),
                         &[],
                     );
@@ -1115,6 +1142,53 @@ fn uniform_value<T: Copy + Eq>(values: &[T]) -> Option<T> {
 mod tests {
     use super::*;
     use crate::ge::Vertex3D;
+
+    #[test]
+    #[ignore = "requires a hardware Vulkan adapter"]
+    fn image_reuse_requires_the_same_size_and_no_replay_references() {
+        let (mut gpu, _) = VulkanRaster::new().expect("hardware Vulkan adapter");
+        let draw = Draw {
+            pipeline: PipelineKey {
+                color_write: true,
+                depth_func: 1,
+                depth_write: false,
+                blend: None,
+            },
+            texture: 1,
+            texture_slot: Some(0),
+            sampler: 3,
+            scissor: [0, 0, 480, 272],
+        };
+        gpu.upload_image(1, 8, 4, &[u32::MAX; 32]);
+        gpu.ensure_image_binding(draw, &[]);
+        gpu.draws.push((draw, 3));
+        let mut frame = GeometryFrame::new(extent(480, 272), (0, 512));
+        assert!(frame.record(
+            (0, 512),
+            gpu::LoadOp::Clear(gpu::Color::BLACK),
+            gpu::LoadOp::Clear(1.0),
+            &gpu,
+            &[],
+            None,
+        ));
+        gpu.retire_image(1);
+        assert!(gpu.image_pool.take(extent(8, 4)).is_none());
+        drop(frame);
+
+        gpu.upload_image(2, 8, 4, &[0; 32]);
+        gpu.ensure_image_binding(Draw { texture: 2, ..draw }, &[]);
+        let binding = Arc::downgrade(gpu.images[&2].bindings[3].as_ref().unwrap());
+        gpu.retire_image(2);
+        assert_eq!(gpu.image_pool.bytes, 128);
+        gpu.upload_image(3, 4, 8, &[0; 32]);
+        assert_eq!(gpu.image_pool.bytes, 128);
+        gpu.upload_image(4, 8, 4, &[0xff00_ff00; 32]);
+        assert_eq!(gpu.image_pool.bytes, 0);
+        assert!(Arc::ptr_eq(
+            &binding.upgrade().unwrap(),
+            gpu.images[&4].bindings[3].as_ref().unwrap(),
+        ));
+    }
 
     #[test]
     #[ignore = "requires a hardware Vulkan adapter"]

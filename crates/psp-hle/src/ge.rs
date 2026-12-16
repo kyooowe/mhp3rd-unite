@@ -87,6 +87,7 @@ struct UpscaledTexture {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
 struct Draw3DState {
     use_tex: bool,
     upscaled_idx: Option<usize>,
@@ -384,6 +385,11 @@ impl GeState {
 
     pub fn set_keyboard_prompts(&mut self, prompts: KeyboardPrompts) {
         self.flush_queued_3d();
+        if let Some(gpu) = self.vulkan.as_mut() {
+            for texture in &self.upscaled_textures {
+                gpu.retire_image(texture.id);
+            }
+        }
         self.upscaled_textures.clear();
         self.tex_bytes_used = 0;
         self.tex_addr_index.clear();
@@ -2941,6 +2947,7 @@ impl GeState {
         let page_count = ((page_end - page_start) / 4096) as usize + 1;
 
         let mut refresh_page_versions = false;
+        let mut stale_slot = None;
         let mut saw_same_key = false;
         let hit_pos = self.tex_addr_index.get(&self.tex_addr).and_then(|slots| {
             slots.iter().copied().find(|&pos| {
@@ -2956,6 +2963,9 @@ impl GeState {
                         version == mem.page_generation(page_start + i as u32 * 4096)
                     });
                 refresh_page_versions = track_pages && !pages_match;
+                if refresh_page_versions && entry.texture_bytes.is_empty() {
+                    stale_slot = Some(pos);
+                }
                 pages_match || entry.texture_bytes == bytes
             })
         });
@@ -3141,8 +3151,14 @@ impl GeState {
         }
 
         let entry_bytes = pixels.len() * 4 + if track_pages { 0 } else { bytes.len() };
-        while (self.tex_bytes_used + entry_bytes > 256 * 1024 * 1024
-            || self.upscaled_textures.len() >= 2048)
+        // Tracked generations never revert. The same key has the same size,
+        // but queued batches must keep their original pixels until submission.
+        let replace = stale_slot.filter(|&idx| {
+            !self.queued_batches.iter().any(|b| b.upscaled_idx == Some(idx))
+        });
+        while replace.is_none()
+            && (self.tex_bytes_used + entry_bytes > 256 * 1024 * 1024
+                || self.upscaled_textures.len() >= 2048)
             && !self.upscaled_textures.is_empty()
         {
             // Mark queued textures once per eviction instead of scanning
@@ -3176,6 +3192,9 @@ impl GeState {
             };
             let last_idx = self.upscaled_textures.len() - 1;
             let old = self.upscaled_textures.swap_remove(lru_idx);
+            if let Some(gpu) = self.vulkan.as_mut() {
+                gpu.retire_image(old.id);
+            }
             self.tex_bytes_used = self
                 .tex_bytes_used
                 .saturating_sub(old.pixels.len() * 4 + old.texture_bytes.len());
@@ -3213,8 +3232,7 @@ impl GeState {
         };
         self.upscale_lru_tick += 1;
         let tick = self.upscale_lru_tick;
-        self.tex_bytes_used += entry_bytes;
-        self.upscaled_textures.push(UpscaledTexture {
+        let entry = UpscaledTexture {
             id: tick,
             key: key.clone(),
             palette: self.clut,
@@ -3230,9 +3248,22 @@ impl GeState {
             height: up_h as u32,
             pixels,
             last_used: tick,
-        });
-        let idx = self.upscaled_textures.len() - 1;
-        self.tex_addr_index.entry(key.addr).or_default().push(idx);
+        };
+        let idx = if let Some(idx) = replace {
+            let old = &mut self.upscaled_textures[idx];
+            debug_assert_eq!(old.pixels.len(), entry.pixels.len());
+            if let Some(gpu) = self.vulkan.as_mut() {
+                gpu.retire_image(old.id);
+            }
+            *old = entry;
+            idx
+        } else {
+            self.tex_bytes_used += entry_bytes;
+            let idx = self.upscaled_textures.len();
+            self.upscaled_textures.push(entry);
+            self.tex_addr_index.entry(key.addr).or_default().push(idx);
+            idx
+        };
         if self.in_execute_list {
             self.list_tex_cache.insert(key, Some(idx));
         }
@@ -5204,6 +5235,38 @@ mod tests {
         let changed = ge.prepare_texture(&mem, 2).unwrap();
         assert_ne!(changed, wide);
         assert_eq!(ge.upscaled_textures[changed].pixels[0], 0xffaa_bbcc);
+    }
+
+    #[test]
+    fn tracked_rewrites_preserve_queued_pixels_and_reuse_unqueued_slots() {
+        let mut mem = PspMemory::new();
+        mem.set_scaled_tracking(true);
+        let mut ge = GeState::new();
+        ge.tex_addr = RAM_BASE;
+        ge.tex_format = 3;
+        ge.tex_width = 4;
+        ge.tex_buf_width = 4;
+        ge.tex_height = 4;
+        mem.write_u32(RAM_BASE, 0xff00_0000);
+        let original = ge.prepare_texture(&mem, 1).unwrap();
+        ge.queued_batches.push(Draw3DState {
+            use_tex: true,
+            upscaled_idx: Some(original),
+            ..Default::default()
+        });
+        let mut last_id = ge.upscaled_textures[original].id;
+        for color in 0xff00_0001..=0xff00_0080 {
+            mem.write_u32(RAM_BASE, color);
+            let idx = ge.prepare_texture(&mem, 1).unwrap();
+            assert_ne!(idx, original);
+            let entry = &ge.upscaled_textures[idx];
+            assert_eq!(entry.pixels[0], color);
+            assert!(entry.id > last_id);
+            last_id = entry.id;
+            assert_eq!(ge.upscaled_textures[original].pixels[0], 0xff00_0000);
+            assert_eq!(ge.upscaled_textures.len(), 2);
+            assert_eq!(ge.tex_bytes_used, 2 * 4 * 4 * 4);
+        }
     }
 
     #[test]

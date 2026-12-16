@@ -277,6 +277,54 @@ fn sleep_until_precise(deadline: Instant) {
     }
 }
 
+const GUEST_VBLANK: Duration = Duration::from_micros(16_667);
+
+#[derive(Default)]
+struct WorkerPacing {
+    deferred: u8,
+    published_3d: bool,
+    lead: Duration,
+}
+
+impl WorkerPacing {
+    // A transition can clear the display one guest frame before the loading
+    // artwork arrives. Preserve the clock if ordinary gameplay resumes.
+    fn defer_clear(&mut self, hidden_clear: bool) -> bool {
+        if hidden_clear && self.deferred < 2 {
+            self.published_3d = false;
+            self.lead = Duration::ZERO;
+            self.deferred += 1;
+            true
+        } else {
+            self.deferred = 0;
+            false
+        }
+    }
+
+    // A 30 Hz frame normally alternates with one idle 60 Hz VBlank. Borrow
+    // up to 3 ms from that idle wait without advancing the guest clock.
+    fn wake_at(&mut self, now: Instant, deadline: Instant, idle: bool, rendered: bool) -> Instant {
+        self.lead = if self.published_3d && idle {
+            Duration::from_millis(3).min(deadline.saturating_duration_since(now))
+        } else {
+            Duration::ZERO
+        };
+        self.published_3d = rendered;
+        deadline - self.lead
+    }
+
+    fn publish_at(&self, ready: Instant, last: Instant, clock: Instant) -> Instant {
+        // Return only the borrowed time. Never wait past the next VBlank.
+        (last + GUEST_VBLANK * 2)
+            .min(ready + self.lead)
+            .min(clock + GUEST_VBLANK)
+    }
+
+    fn resume_deadline(&self, hidden_clear: bool, loading: bool, clock: Instant) -> Option<Instant> {
+        (self.deferred != 0 && !hidden_clear && !loading).then_some(clock)
+    }
+}
+
 fn spawn_emulation_worker(
     mut cpu: CpuState,
     mut mem: PspMemory,
@@ -290,6 +338,7 @@ fn spawn_emulation_worker(
             let mut scratch_pixels: Vec<egui::Color32> = Vec::new();
             let mut previous_movie_picture = Vec::new();
             let mut last_vblank_at = Instant::now();
+            let mut pacing = WorkerPacing::default();
             let mut last_publish_at = Instant::now();
             let mut last_list_count = u64::MAX;
             let mut last_fb_state: Option<(u32, u32, u32, usize)> = None;
@@ -413,7 +462,6 @@ fn spawn_emulation_worker(
                     menu_fast_forward_frames -= 1;
                 }
 
-                let now = Instant::now();
                 let list_changed = cpu.ge.list_count != last_list_count;
                 let stride = cpu.display_buf_width.max(480);
                 let fb = cpu.display_fb_addr;
@@ -478,6 +526,30 @@ fn spawn_emulation_worker(
                 if !in_movie_now {
                     previous_movie_picture.clear();
                 }
+                let paced = interpolation_enabled
+                    && Duration::from_micros(selected_interval_us) == GUEST_VBLANK
+                    && !memory_stick_screen
+                    && cpu.osk.request.is_none()
+                    && !on_title_menu
+                    && !cpu.ge.skip_render;
+                let gameplay = paced
+                    && matches!(frame_status, VulkanFrameStatus::Ready(_))
+                    && !loading_screen;
+                let hidden_clear = paced
+                    && frame_status == VulkanFrameStatus::Clearing
+                    && last_vulkan_revision.is_some()
+                    && list_changed
+                    && !draws_3d
+                    && last_publish_at.elapsed() < Duration::from_millis(50);
+                let ready = Instant::now();
+                if gameplay && cpu.vblank_wait && draws_3d && !pacing.lead.is_zero() {
+                    sleep_until_precise(pacing.publish_at(ready, last_publish_at, last_vblank_at));
+                } else if let Some(deadline) =
+                    pacing.resume_deadline(hidden_clear, loading_screen, last_vblank_at)
+                {
+                    sleep_until_precise(deadline);
+                }
+                let now = Instant::now();
                 let publish_due = if in_movie_now {
                     cpu.vblank_wait && !skipping_movie
                 } else {
@@ -599,7 +671,9 @@ fn spawn_emulation_worker(
                         selected_interval_us
                     };
                     resolution.observe(
-                        work_started.elapsed(),
+                        work_started
+                            .elapsed()
+                            .saturating_sub(now.duration_since(ready)),
                         Duration::from_micros(budget_us),
                         draws_3d,
                     );
@@ -622,7 +696,14 @@ fn spawn_emulation_worker(
                         && (in_movie_now || (menu_fast_forward_frames == 0 && !speed_up_save))
                     {
                         let iv = Duration::from_micros(interval_us);
-                        sleep_until_precise(last_vblank_at + iv);
+                        if pacing.defer_clear(hidden_clear && !publish_due) {
+                            last_vblank_at += iv;
+                            continue;
+                        }
+                        let idle = gameplay && !publish_due && !list_changed && !fb_dirty;
+                        let rendered = gameplay && draws_3d && publish_due;
+                        let wake = pacing.wake_at(Instant::now(), last_vblank_at + iv, idle, rendered);
+                        sleep_until_precise(wake);
                         let now = Instant::now();
                         last_vblank_at = if now.duration_since(last_vblank_at) >= iv * 2 {
                             now
@@ -630,6 +711,7 @@ fn spawn_emulation_worker(
                             last_vblank_at + iv
                         };
                     } else {
+                        pacing = WorkerPacing::default();
                         last_vblank_at = Instant::now();
                     }
                 }
@@ -3023,6 +3105,45 @@ mod tests {
         poll_input_to_cpu, BoundKey, KeyBindings, KeyboardTaps, ResolvedKeyBindings, RuntimeShared,
     };
     use eframe::egui;
+
+    #[test]
+    fn only_idle_vblanks_after_a_render_can_lend_time() {
+        use super::{WorkerPacing, GUEST_VBLANK};
+        use std::time::{Duration, Instant};
+        let mut pacing = WorkerPacing::default();
+        let start = Instant::now();
+        let due = start + GUEST_VBLANK;
+        assert_eq!(pacing.wake_at(start, due, true, false), due);
+        assert_eq!(pacing.wake_at(start, due, false, true), due);
+        let early = pacing.wake_at(start, due, true, false);
+        assert_eq!(due - early, Duration::from_millis(3));
+        let ready = due + Duration::from_millis(5);
+        assert_eq!(pacing.publish_at(ready, start, due), ready + (due - early));
+        let target = due + GUEST_VBLANK;
+        assert_eq!(pacing.publish_at(target - Duration::from_millis(1), start, due), target);
+        assert!(pacing.publish_at(target + GUEST_VBLANK, start, due) <= target);
+        assert_eq!(pacing.wake_at(start, due, true, false), due);
+        pacing.wake_at(start, due, false, true);
+        assert_eq!(pacing.wake_at(due, due, true, false), due);
+    }
+
+    #[test]
+    fn hidden_clear_lookahead_is_bounded_and_preserves_the_game_clock() {
+        use std::time::{Duration, Instant};
+        let mut pacing = super::WorkerPacing::default();
+        let tick = Duration::from_micros(16_667);
+        let start = Instant::now();
+        assert!(!pacing.defer_clear(false));
+        assert_eq!(pacing.resume_deadline(false, false, start), None);
+        assert!(pacing.defer_clear(true));
+        assert_eq!(pacing.resume_deadline(true, false, start + tick), None);
+        assert!(pacing.defer_clear(true));
+        let due = start + tick * 2;
+        assert_eq!(pacing.resume_deadline(false, false, due), Some(due));
+        assert_eq!(pacing.resume_deadline(false, true, due), None);
+        assert!(!pacing.defer_clear(true));
+        assert_eq!(pacing.resume_deadline(false, false, due), None);
+    }
 
     #[test]
     fn gpu_publication_holds_clear_only_buffers_and_skips_duplicate_targets() {

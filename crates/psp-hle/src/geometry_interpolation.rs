@@ -9,7 +9,7 @@ const MAX_MULTI_INSTANCES: usize = 32;
 
 struct ReplayDraw {
     pipeline: PipelineKey,
-    texture: gpu::BindGroup,
+    texture: Arc<gpu::BindGroup>,
     scissor: [u32; 4],
     end: u32,
 }
@@ -760,7 +760,7 @@ impl GeometryPresenter {
                     pass.set_pipeline(&self.pipelines[&draw.pipeline]);
                 }
                 if previous.is_none_or(|last| last.texture != draw.texture) {
-                    pass.set_bind_group(0, &draw.texture, &[]);
+                    pass.set_bind_group(0, draw.texture.as_ref(), &[]);
                 }
                 if previous.is_none_or(|last| last.scissor != draw.scissor) {
                     let [x, y, w, h] = draw.scissor;

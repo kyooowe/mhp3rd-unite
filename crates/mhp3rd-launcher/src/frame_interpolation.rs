@@ -132,6 +132,30 @@ enum SourcePicture {
 enum Motion {
     Image(Vec<Vec2>),
     Geometry(Box<GeometryFrame>),
+    Cut {
+        delay: Duration,
+        switch: Option<Instant>,
+    },
+}
+
+// Finish a moving sequence on its real endpoint before switching scenes.
+// Never hold the old image on startup, repeated failures or long stalls.
+fn cut_delay(was_moving: bool, duration: Duration) -> Option<Duration> {
+    (was_moving && (Duration::from_millis(25)..=Duration::from_millis(40)).contains(&duration))
+        .then_some(duration / 2)
+}
+
+fn cut_switch(start: Instant, delay: Duration, slot: Instant, interval: Duration) -> Instant {
+    // At 120 Hz, split a normal four-slot source frame evenly. A fractional
+    // millisecond of capture jitter must not turn a 2/2 split into 3/1.
+    // Keep the original deadline if the first paint already missed a slot.
+    if (Duration::from_millis(8)..=Duration::from_millis(9)).contains(&interval)
+        && slot.saturating_duration_since(start) < interval
+    {
+        slot + interval * 2
+    } else {
+        start + delay
+    }
 }
 
 struct Pair {
@@ -205,10 +229,19 @@ impl FrameInterpolation {
                             Some(Motion::Geometry(frame)) => Some(*frame),
                             _ => None,
                         };
-                        self.renderer
+                        let was_moving = recycled.is_some();
+                        if self
+                            .renderer
                             .as_mut()?
                             .match_frames(&mut previous, next, recycled)
-                            .then_some(Motion::Geometry(previous))
+                        {
+                            Some(Motion::Geometry(previous))
+                        } else {
+                            cut_delay(was_moving, duration).map(|delay| Motion::Cut {
+                                delay,
+                                switch: None,
+                            })
+                        }
                     }
                     (SourcePicture::Image(old), SourcePicture::Image(new)) => {
                         estimate_motion(&old, new).map(Motion::Image)
@@ -245,7 +278,7 @@ impl FrameInterpolation {
         let fullscreen_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let Some((pair, previous, interval)) = self
             .pair
-            .as_ref()
+            .as_mut()
             .zip(self.previous.as_ref())
             .zip(interval)
             .map(|((pair, previous), interval)| (pair, previous, interval))
@@ -268,6 +301,16 @@ impl FrameInterpolation {
         };
         let (sample, next) = presentation_slot(origin, now, interval);
         self.last_presented_at = Some(sample);
+        if let Motion::Cut { delay, switch } = &mut pair.motion {
+            let deadline =
+                *switch.get_or_insert_with(|| cut_switch(pair.start, *delay, sample, interval));
+            if now < deadline {
+                painter.image(previous.id(), rect, fullscreen_uv, Color32::WHITE);
+                return Some(next);
+            }
+            painter.image(current.id(), rect, fullscreen_uv, Color32::WHITE);
+            return None;
+        }
         // Evaluate motion at the actual presentation instant so VSync jitter
         // or a higher display refresh rate never snaps time backwards.
         let fraction = pair.fraction_at(now);
@@ -501,6 +544,75 @@ fn warped_mesh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_delay_requires_recent_motion_and_a_regular_source_interval() {
+        let frame = Duration::from_micros(33_334);
+        assert_eq!(cut_delay(true, frame), Some(frame / 2));
+        assert_eq!(cut_delay(false, frame), None);
+        assert_eq!(cut_delay(true, Duration::from_millis(16)), None);
+        assert_eq!(cut_delay(true, Duration::from_millis(67)), None);
+    }
+
+    #[test]
+    fn cut_stays_on_cadence_without_delaying_late_frames() {
+        let start = Instant::now();
+        let tick = Duration::from_micros(8_333);
+        let delay = Duration::from_micros(16_950);
+        let slot = start + Duration::from_millis(1);
+        assert_eq!(cut_switch(start, delay, slot, tick), slot + tick * 2);
+        assert_eq!(cut_switch(start, delay, slot + tick, tick), start + delay);
+        assert_eq!(cut_switch(start, delay, slot, tick * 2), start + delay);
+    }
+
+    #[test]
+    fn cut_paints_only_the_two_real_endpoints() {
+        let ctx = egui::Context::default();
+        let mut presentation = FrameInterpolation::default();
+        let start = Instant::now();
+        let tick = Duration::from_micros(8_333);
+        for color in [Color32::BLACK, Color32::WHITE] {
+            presentation.upload(
+                &ctx,
+                FrameImage::Cpu(ColorImage::new([SAMPLE_WIDTH, SAMPLE_HEIGHT], color)),
+                start,
+                true,
+                None,
+            );
+        }
+        let old = presentation.previous.as_ref().unwrap().id();
+        let new = presentation.current.as_ref().unwrap().id();
+        assert_ne!(old, new);
+        presentation.pair = Some(Pair {
+            start,
+            duration: tick * 4,
+            motion: Motion::Cut {
+                delay: tick * 2 + Duration::from_micros(300),
+                switch: None,
+            },
+        });
+        for (i, expected) in [old, old, new, new].into_iter().enumerate() {
+            let output = ctx.run(Default::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let next = presentation.paint(
+                    &painter,
+                    Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0)),
+                    Some(tick),
+                    false,
+                    start + tick * i as u32,
+                );
+                assert_eq!(next, (i < 2).then_some(tick));
+            });
+            let ids: Vec<_> = output.shapes.iter().filter_map(|shape| {
+                if let egui::Shape::Mesh(mesh) = &shape.shape {
+                    Some(mesh.texture_id)
+                } else {
+                    None
+                }
+            }).collect();
+            assert_eq!(ids, [expected]);
+        }
+    }
 
     #[test]
     fn new_guest_source_waits_for_the_next_presentation_slot() {
