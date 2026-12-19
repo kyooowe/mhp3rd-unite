@@ -97,6 +97,7 @@ pub struct CpuState {
     pub display_flip_count: u64,
     pub ctrl_buttons: u32,
     pub(crate) opening_movie_skip: OpeningMovieSkip,
+    portable_3rd_hd: bool,
     pub ctrl_lx: u8,
     pub ctrl_ly: u8,
     pub functions: HashMap<u32, RecompiledFn>,
@@ -124,6 +125,7 @@ pub struct CpuState {
     pub open_files: HashMap<u32, OpenFile>,
     pub next_fd: u32,
     pub ge: GeState,
+    pub mouse_camera: crate::mouse_camera::MouseCamera,
     pub hle_logs: Vec<String>,
     pub logging_enabled: bool,
     pub insn_cache: Vec<(u32, u32, allegrex::decode::Insn)>,
@@ -161,6 +163,7 @@ impl Default for CpuState {
             display_pixel_format: 3,
             ctrl_buttons: 0,
             opening_movie_skip: OpeningMovieSkip::Disabled,
+            portable_3rd_hd: false,
             ctrl_lx: 128,
             ctrl_ly: 128,
             functions: HashMap::new(),
@@ -188,6 +191,7 @@ impl Default for CpuState {
             open_files: HashMap::new(),
             next_fd: 10,
             ge: GeState::new(),
+            mouse_camera: Default::default(),
             hle_logs: Vec::new(),
             logging_enabled: true,
             insn_cache: vec![(0, 0, allegrex::decode::Insn::Nop); 65_536],
@@ -203,6 +207,7 @@ impl CpuState {
 
     pub fn configure_disc(&mut self, disc_id: &str) {
         let portable_3rd_hd = disc_id.eq_ignore_ascii_case("NPJB40001");
+        self.portable_3rd_hd = portable_3rd_hd;
         self.character_save_flow = Default::default();
         self.ge.confirmation_cues = portable_3rd_hd.then(Default::default);
         self.opening_movie_skip = if portable_3rd_hd {
@@ -210,6 +215,14 @@ impl CpuState {
         } else {
             OpeningMovieSkip::Disabled
         };
+    }
+
+    pub fn is_portable_3rd_hd(&self) -> bool {
+        self.portable_3rd_hd
+    }
+
+    pub fn disarm_opening_movie_skip(&mut self) {
+        self.opening_movie_skip = OpeningMovieSkip::Disabled;
     }
 
     pub fn can_speed_up_character_save(&self) -> bool {

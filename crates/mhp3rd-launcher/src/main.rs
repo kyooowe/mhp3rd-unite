@@ -1,7 +1,10 @@
 mod config;
 mod frame_interpolation;
 mod mods;
+mod mouse;
+mod navigation;
 mod saves;
+mod weapon_hud;
 
 use std::fs;
 use std::path::PathBuf;
@@ -53,6 +56,7 @@ enum ExtractProgress {
 }
 
 struct SharedFramebuffer {
+    combat: Option<psp_hle::weapon::Combat>,
     size: [usize; 2],
     pixels: Vec<egui::Color32>,
     vulkan: Option<Arc<psp_hle::ge::VulkanFrame>>,
@@ -63,6 +67,7 @@ struct SharedFramebuffer {
 }
 
 struct RuntimeShared {
+    prompt_device: AtomicU8,
     direct_vulkan: bool,
     stop: AtomicBool,
     running: AtomicBool,
@@ -70,8 +75,13 @@ struct RuntimeShared {
     ctrl_buttons: AtomicU32,
     ctrl_lx: AtomicU8,
     ctrl_ly: AtomicU8,
+    mouse: Mutex<mouse::MouseInput>,
     keyboard_prompts: Mutex<Option<psp_hle::ge::KeyboardPrompts>>,
     resolution_scale: AtomicU32,
+    item_hud_percent: AtomicU8,
+    status_hud_percent: AtomicU8,
+    map_hud_percent: AtomicU8,
+    select_box_hud_percent: AtomicU8,
     adaptive_resolution: AtomicBool,
     frame_interval_us: AtomicU64,
     capture_geometry: AtomicBool,
@@ -85,6 +95,7 @@ struct RuntimeShared {
 impl RuntimeShared {
     fn new(running: bool, resolution_scale: u32, frame_interval_us: u64) -> Self {
         Self {
+            prompt_device: AtomicU8::new(weapon_hud::KEYBOARD),
             direct_vulkan: false,
             stop: AtomicBool::new(false),
             running: AtomicBool::new(running),
@@ -92,13 +103,19 @@ impl RuntimeShared {
             ctrl_buttons: AtomicU32::new(0),
             ctrl_lx: AtomicU8::new(128),
             ctrl_ly: AtomicU8::new(128),
+            mouse: Mutex::default(),
             keyboard_prompts: Mutex::new(None),
             resolution_scale: AtomicU32::new(resolution_scale),
+            item_hud_percent: AtomicU8::new(100),
+            status_hud_percent: AtomicU8::new(100),
+            map_hud_percent: AtomicU8::new(100),
+            select_box_hud_percent: AtomicU8::new(100),
             adaptive_resolution: AtomicBool::new(false),
             frame_interval_us: AtomicU64::new(frame_interval_us),
             capture_geometry: AtomicBool::new(false),
             frame_seq: AtomicU64::new(0),
             fb: Mutex::new(SharedFramebuffer {
+                combat: None,
                 size: [480, 272],
                 pixels: vec![egui::Color32::from_rgb(10, 12, 16); 480 * 272],
                 vulkan: None,
@@ -141,6 +158,7 @@ struct RuntimeSession {
     presentation: frame_interpolation::FrameInterpolation,
     gilrs: Option<Gilrs>,
     last_presented_seq: u64,
+    combat: Option<psp_hle::weapon::Combat>,
     window_mode_applied: Option<WindowMode>,
     window_aspect_applied: Option<AspectRatio>,
     window_resolution_applied: Option<Option<[u32; 2]>>,
@@ -278,6 +296,124 @@ fn sleep_until_precise(deadline: Instant) {
 }
 
 const GUEST_VBLANK: Duration = Duration::from_micros(16_667);
+const DEMO_SPLASH_FLAG_ADDR: u32 = 0x09F4_FB7C;
+const GUEST_TASK_NAME_ADDR: u32 = 0x0A05_E620;
+const FAST_BOOT_MAX_FRAMES: u16 = 1800;
+const FAST_BOOT_MENU_FADE_FRAMES: u8 = 28;
+const PSP_START_BUTTON: u32 = 0x0008;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastBootStep {
+    SkippingSplash { saw_splash_flag: bool },
+    SettlingMenu { remaining: u8 },
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FastBoot {
+    step: FastBootStep,
+    frames: u16,
+}
+
+impl FastBoot {
+    fn new(enabled: bool) -> Self {
+        Self {
+            step: if enabled {
+                FastBootStep::SkippingSplash {
+                    saw_splash_flag: false,
+                }
+            } else {
+                FastBootStep::Done
+            },
+            frames: 0,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.step != FastBootStep::Done
+    }
+
+    /// Advances fast-boot by one guest frame before emulation runs.
+    /// Returns `(skip_render, suppress_publish, injected_buttons, just_finished)`.
+    fn begin_frame(
+        &mut self,
+        mem: &PspMemory,
+        in_movie: bool,
+        blocked: bool,
+        manual_buttons: u32,
+    ) -> (bool, bool, u32, bool) {
+        if !self.is_active() {
+            return (false, false, 0, false);
+        }
+
+        if blocked || self.frames >= FAST_BOOT_MAX_FRAMES {
+            self.step = FastBootStep::Done;
+            return (false, false, 0, true);
+        }
+
+        let in_demo = b"demo_task.ovl\0"
+            .iter()
+            .enumerate()
+            .all(|(i, &byte)| mem.read_u8(GUEST_TASK_NAME_ADDR + i as u32) == byte);
+        let splash_flag = mem.read_u32(DEMO_SPLASH_FLAG_ADDR);
+
+        match &mut self.step {
+            FastBootStep::SkippingSplash { saw_splash_flag } => {
+                self.frames += 1;
+                if in_demo && splash_flag != 0 {
+                    *saw_splash_flag = true;
+                }
+                if *saw_splash_flag && !in_demo {
+                    self.step = FastBootStep::Done;
+                    return (false, false, 0, true);
+                }
+                if *saw_splash_flag && in_demo && splash_flag == 0 {
+                    self.step = FastBootStep::SettlingMenu {
+                        remaining: FAST_BOOT_MENU_FADE_FRAMES,
+                    };
+                    return self.step_settling_menu();
+                }
+
+                let inject_start = *saw_splash_flag
+                    && in_demo
+                    && splash_flag == 1
+                    && !in_movie
+                    && manual_buttons == 0
+                    && self.frames > 60
+                    && (self.frames % 16) < 4;
+                (
+                    true,
+                    true,
+                    if inject_start { PSP_START_BUTTON } else { 0 },
+                    false,
+                )
+            }
+            FastBootStep::SettlingMenu { .. } => {
+                self.frames += 1;
+                if !in_demo {
+                    self.step = FastBootStep::Done;
+                    return (false, false, 0, true);
+                }
+                self.step_settling_menu()
+            }
+            FastBootStep::Done => (false, false, 0, false),
+        }
+    }
+
+    fn step_settling_menu(&mut self) -> (bool, bool, u32, bool) {
+        if let FastBootStep::SettlingMenu { remaining } = &mut self.step {
+            if *remaining > 0 {
+                *remaining -= 1;
+                // Render the final two frames so both PSP double buffers draw
+                // the settled Game Menu before the first frame is published.
+                return (*remaining > 1, true, 0, false);
+            }
+            self.step = FastBootStep::Done;
+            return (false, false, 0, true);
+        }
+        (false, false, 0, false)
+    }
+}
 
 #[derive(Default)]
 struct WorkerPacing {
@@ -354,6 +490,7 @@ fn spawn_emulation_worker(
             let mut rendered_title_menu_row = 0;
             let mut keyboard_taps = KeyboardTaps::default();
             let mut resolution = RenderResolution::default();
+            let mut fast_boot = FastBoot::new(cpu.is_portable_3rd_hd());
 
             while !shared.stop.load(Ordering::Relaxed) && cpu.running {
                 if let Some(prompts) = shared
@@ -365,15 +502,42 @@ fn spawn_emulation_worker(
                     cpu.ge.set_keyboard_prompts(prompts);
                     menu_render_cooldown = 0;
                 }
-                let buttons = keyboard_taps.buttons_for_frame(&shared, cpu.osk.request.is_some());
+                let mut buttons = keyboard_taps.buttons_for_frame(&shared, cpu.osk.request.is_some());
+                let interactive = cpu.osk.request.is_none() && !cpu.is_playing_movie();
+                let menu = interactive.then(|| psp_hle::mouse_menu::active(&mem)).flatten();
+                let playing = interactive && menu.is_none() && psp_hle::mouse_camera::gameplay(&mem);
+                let (motion, attack) = {
+                    let mut mouse = shared.mouse.lock().unwrap();
+                    buttons |= mouse.navigation.advance(
+                        menu, cpu.ge.menu_cues, buttons != 0, Some(&mut mem),
+                    );
+                    mouse.frame(playing)
+                };
+                cpu.mouse_camera.update(motion);
+                buttons |= attack;
                 if let Some((id, response)) =
                     shared.text_response.lock().ok().and_then(|mut r| r.take())
                 {
                     cpu.osk.complete(&mut mem, id, response);
                 }
+                let in_movie = cpu.is_playing_movie();
+                let (
+                    fast_boot_skip_render,
+                    fast_boot_suppress_publish,
+                    fast_boot_buttons,
+                    fast_boot_finished,
+                ) = fast_boot.begin_frame(
+                    &mem,
+                    in_movie,
+                    cpu.osk.request.is_some(),
+                    buttons,
+                );
+                if fast_boot_finished {
+                    cpu.disarm_opening_movie_skip();
+                }
                 cpu.ctrl_lx = shared.ctrl_lx.load(Ordering::Relaxed);
                 cpu.ctrl_ly = shared.ctrl_ly.load(Ordering::Relaxed);
-                cpu.ctrl_buttons = buttons;
+                cpu.ctrl_buttons = buttons | fast_boot_buttons;
 
                 let action_bits = buttons & 0x0000_6008; // PSP_CIRCLE | PSP_CROSS | PSP_START
                 let rising_action = action_bits & !prev_menu_action_buttons;
@@ -384,12 +548,22 @@ fn spawn_emulation_worker(
                     on_title_menu = false;
                 }
 
-                let in_movie = cpu.is_playing_movie();
                 cpu.ge.capture_geometry(
-                    interpolation_enabled && !in_movie && cpu.osk.request.is_none(),
+                    interpolation_enabled
+                        && !in_movie
+                        && cpu.osk.request.is_none()
+                        && !fast_boot.is_active(),
                 );
                 let selected_interval_us = shared.frame_interval_us.load(Ordering::Relaxed);
                 let requested_scale = shared.resolution_scale.load(Ordering::Relaxed).clamp(1, 8);
+                cpu.ge
+                    .set_item_hud_percent(shared.item_hud_percent.load(Ordering::Relaxed));
+                cpu.ge
+                    .set_status_hud_percent(shared.status_hud_percent.load(Ordering::Relaxed));
+                cpu.ge
+                    .set_map_hud_percent(shared.map_hud_percent.load(Ordering::Relaxed));
+                cpu.ge
+                    .set_select_box_hud_percent(shared.select_box_hud_percent.load(Ordering::Relaxed));
                 let adaptive_resolution = shared.adaptive_resolution.load(Ordering::Relaxed);
                 let scene_scale = if adaptive_resolution {
                     resolution.scale(requested_scale)
@@ -415,7 +589,8 @@ fn spawn_emulation_worker(
                     && mem.read_u32(TITLE_MENU_ROW_ADDR) == rendered_title_menu_row;
                 let speed_up_save = !in_movie && buttons == 0 && cpu.can_speed_up_character_save();
                 let skip_save_frame = speed_up_save && save_render_cooldown > 0;
-                cpu.ge.skip_render = (in_movie && cpu.mpeg.skip_requested())
+                cpu.ge.skip_render = fast_boot_skip_render
+                    || (in_movie && cpu.mpeg.skip_requested())
                     || (!in_movie
                         && (menu_fast_forward_frames > 0 || skip_static_menu || skip_save_frame));
                 save_render_cooldown = if skip_save_frame {
@@ -531,7 +706,8 @@ fn spawn_emulation_worker(
                     && !memory_stick_screen
                     && cpu.osk.request.is_none()
                     && !on_title_menu
-                    && !cpu.ge.skip_render;
+                    && !cpu.ge.skip_render
+                    && !fast_boot.is_active();
                 let gameplay = paced
                     && matches!(frame_status, VulkanFrameStatus::Ready(_))
                     && !loading_screen;
@@ -550,7 +726,9 @@ fn spawn_emulation_worker(
                     sleep_until_precise(deadline);
                 }
                 let now = Instant::now();
-                let publish_due = if in_movie_now {
+                let publish_due = if fast_boot_suppress_publish {
+                    false
+                } else if in_movie_now {
                     cpu.vblank_wait && !skipping_movie
                 } else {
                     menu_fast_forward_frames == 0
@@ -642,6 +820,14 @@ fn spawn_emulation_worker(
                     }
                     if let Ok(mut guard) = shared.fb.lock() {
                         std::mem::swap(&mut guard.pixels, &mut scratch_pixels);
+                        guard.combat = if !in_movie && !in_movie_now && !loading_screen
+                            && cpu.osk.request.is_none() && cpu.ge.quest_hud_visible()
+                        {
+                            let moving = cpu.ctrl_lx.abs_diff(128) > 24 || cpu.ctrl_ly.abs_diff(128) > 24;
+                            psp_hle::weapon::sample(&mem, buttons, moving)
+                        } else {
+                            None
+                        };
                         guard.vulkan = vulkan;
                         guard.size = size;
                         guard.captured = now;
@@ -664,7 +850,12 @@ fn spawn_emulation_worker(
                     last_publish_at = now;
                 }
 
-                if adaptive_resolution && !in_movie && !in_movie_now && !cpu.ge.skip_render {
+                if adaptive_resolution
+                    && !in_movie
+                    && !in_movie_now
+                    && !cpu.ge.skip_render
+                    && !fast_boot.is_active()
+                {
                     let budget_us = if selected_interval_us == 0 {
                         16_667
                     } else {
@@ -693,6 +884,7 @@ fn spawn_emulation_worker(
                     };
                     if interval_us > 0
                         && !skipping_movie
+                        && !fast_boot.is_active()
                         && (in_movie_now || (menu_fast_forward_frames == 0 && !speed_up_save))
                     {
                         let iv = Duration::from_micros(interval_us);
@@ -772,6 +964,7 @@ struct LauncherApp {
     config: LauncherConfig,
     wgpu_display: Option<egui_wgpu::RenderState>,
     resolved_bindings: ResolvedKeyBindings,
+    weapon_keys: psp_hle::ge::KeyboardPrompts,
     tab: Tab,
     disc: Option<PspDiscSummary>,
     iso_entries: Vec<IsoEntry>,
@@ -820,6 +1013,7 @@ impl LauncherApp {
         let mut app = Self {
             config,
             wgpu_display: cc.wgpu_render_state.clone(),
+            weapon_keys: resolved_bindings.keyboard_prompts(),
             resolved_bindings,
             tab: Tab::Home,
             disc: None,
@@ -1180,6 +1374,18 @@ impl LauncherApp {
                         let mut shared = RuntimeShared::new(cpu.running, scale, frame_interval_us);
                         shared.direct_vulkan = display.is_some();
                         shared
+                            .item_hud_percent
+                            .store(self.config.item_hud_percent, Ordering::Relaxed);
+                        shared
+                            .status_hud_percent
+                            .store(self.config.status_hud_percent, Ordering::Relaxed);
+                        shared
+                            .map_hud_percent
+                            .store(self.config.map_hud_percent, Ordering::Relaxed);
+                        shared
+                            .select_box_hud_percent
+                            .store(self.config.select_box_hud_percent, Ordering::Relaxed);
+                        shared
                             .adaptive_resolution
                             .store(self.config.adaptive_resolution, Ordering::Relaxed);
                         let shared = Arc::new(shared);
@@ -1197,6 +1403,7 @@ impl LauncherApp {
                             presentation,
                             gilrs: Gilrs::new().ok(),
                             last_presented_seq: u64::MAX,
+                            combat: None,
                             window_mode_applied: None,
                             window_aspect_applied: None,
                             window_resolution_applied: None,
@@ -1267,6 +1474,7 @@ impl LauncherApp {
 
     fn refresh_keyboard_bindings(&mut self) {
         self.resolved_bindings = ResolvedKeyBindings::from_config(&self.config.controls);
+        self.weapon_keys = self.resolved_bindings.keyboard_prompts();
         if let Some(runtime) = &self.runtime {
             if let Ok(mut pending) = runtime.shared.keyboard_prompts.lock() {
                 *pending = Some(self.resolved_bindings.keyboard_prompts());
@@ -1351,6 +1559,18 @@ impl LauncherApp {
 
         let scale = self.config.resolution_scale.clamp(1, 8);
         rt.shared.resolution_scale.store(scale, Ordering::Relaxed);
+        rt.shared
+            .item_hud_percent
+            .store(self.config.item_hud_percent, Ordering::Relaxed);
+        rt.shared
+            .status_hud_percent
+            .store(self.config.status_hud_percent, Ordering::Relaxed);
+        rt.shared
+            .map_hud_percent
+            .store(self.config.map_hud_percent, Ordering::Relaxed);
+        rt.shared
+            .select_box_hud_percent
+            .store(self.config.select_box_hud_percent, Ordering::Relaxed);
         rt.shared
             .adaptive_resolution
             .store(self.config.adaptive_resolution, Ordering::Relaxed);
@@ -1520,6 +1740,7 @@ impl LauncherApp {
                                 guard.interpolate,
                                 guard.geometry.take(),
                             ));
+                            rt.combat = guard.combat;
                             rt.last_presented_seq = guard.seq;
                         }
                         if let Some((img, captured, interpolate, geometry)) = upload {
@@ -1547,6 +1768,13 @@ impl LauncherApp {
                         }
                     };
                     let rect = egui::Rect::from_center_size(ui.max_rect().center(), size);
+                    mouse::viewport(
+                        ctx,
+                        &self.config,
+                        &rt.shared.mouse,
+                        text_request.is_some() || close_requested,
+                        rect,
+                    );
                     if let Some(next) = rt.presentation.paint(
                         ui.painter(),
                         rect,
@@ -1555,6 +1783,14 @@ impl LauncherApp {
                         now,
                     ) {
                         ctx.request_repaint_after(next);
+                    }
+                    if let Some(combat) = rt.combat.filter(|_| self.config.weapon_hud && text_request.is_none()) {
+                        let input = weapon_hud::Input {
+                            keys: &self.weapon_keys,
+                            device: rt.shared.prompt_device.load(Ordering::Relaxed),
+                            mouse: rt.shared.mouse.lock().unwrap().captured(),
+                        };
+                        weapon_hud::paint(ui.painter(), rect, &self.config, combat, input);
                     }
                 });
 
@@ -2026,6 +2262,41 @@ impl LauncherApp {
                         });
                         ui.end_row();
 
+                        for (label, percent) in [
+                            ("Item HUD Size", &mut self.config.item_hud_percent),
+                            ("Status HUD Size", &mut self.config.status_hud_percent),
+                            ("Map HUD Size", &mut self.config.map_hud_percent),
+                            ("Select Box HUD Size", &mut self.config.select_box_hud_percent),
+                        ] {
+                            ui.label(label);
+                            changed |= ui
+                                .add(egui::Slider::new(percent, 50..=100).suffix("%"))
+                                .on_hover_text("100% restores the original size.")
+                                .changed();
+                            ui.end_row();
+                        }
+
+                        ui.label("Weapon Controls HUD");
+                        changed |= ui.checkbox(&mut self.config.weapon_hud, "Show weapon HUD during quests").changed();
+                        ui.end_row();
+                        ui.label("Weapon HUD Details");
+                        ui.add_enabled_ui(self.config.weapon_hud, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                changed |= ui.checkbox(&mut self.config.weapon_hints, "Move hints").changed();
+                                changed |= ui.checkbox(&mut self.config.weapon_gauges, "Weapon gauges").changed();
+                                changed |= ui.checkbox(&mut self.config.weapon_ammo, "Ammo counters").changed();
+                            });
+                        });
+                        ui.end_row();
+                        ui.label("Weapon HUD Size");
+                        changed |= ui.add_enabled(self.config.weapon_hud,
+                            egui::Slider::new(&mut self.config.weapon_hud_percent, 60..=150).suffix("%")).changed();
+                        ui.end_row();
+                        ui.label("Weapon HUD Opacity");
+                        changed |= ui.add_enabled(self.config.weapon_hud,
+                            egui::Slider::new(&mut self.config.weapon_hud_opacity, 20..=100).suffix("%")).changed();
+                        ui.end_row();
+
                         ui.label("Window Mode");
                         ui.horizontal(|ui| {
                             let mut mode = self.config.window_mode();
@@ -2090,6 +2361,24 @@ impl LauncherApp {
                     .spacing([24.0, 10.0])
                     .min_col_width(220.0)
                     .show(ui, |ui| {
+                        ui.label("Mouse Controls");
+                        changed |= ui
+                            .checkbox(&mut self.config.mouse_camera, "Mouse look, attack and menu clicks")
+                            .changed();
+                        ui.end_row();
+                        ui.label("Mouse Sensitivity");
+                        changed |= ui
+                            .add(egui::Slider::new(&mut self.config.mouse_sensitivity, 0.01..=0.5)
+                                .fixed_decimals(2))
+                            .changed();
+                        ui.end_row();
+                        ui.label("During gameplay");
+                        ui.label("Click to capture. Press Esc to release.");
+                        ui.end_row();
+                        ui.label("In menus");
+                        ui.label("Left-click to select, right-click to go back.");
+                        ui.end_row();
+
                         ui.label("Analog Camera");
                         changed |= ui
                             .checkbox(
@@ -2924,8 +3213,29 @@ fn poll_input_to_cpu(
 
     // 2. Gamepad / Controller input via gilrs (Xbox / PlayStation / Switch)
     if let Some(g) = gilrs {
-        while g.next_event().is_some() {}
+        let keyboard = ctx.input(|i| i.events.iter().any(|e| matches!(e,
+            egui::Event::Key { pressed: true, .. } | egui::Event::PointerButton { pressed: true, .. }
+        )));
+        let mut pad_used = false;
+        while let Some(event) = g.next_event() {
+            pad_used |= match event.event {
+                gilrs::EventType::ButtonPressed(..) => true,
+                gilrs::EventType::AxisChanged(_, v, _) => v.abs() > 0.35,
+                _ => false,
+            };
+        }
+        if keyboard || g.gamepads().next().is_none() {
+            shared.prompt_device.store(weapon_hud::KEYBOARD, Ordering::Relaxed);
+        }
         if let Some((_id, pad)) = g.gamepads().next() {
+            if pad_used && !keyboard {
+                let family = match pad.vendor_id() {
+                    Some(0x054c) => weapon_hud::PLAYSTATION,
+                    Some(0x057e) => weapon_hud::NINTENDO,
+                    _ => weapon_hud::XBOX,
+                };
+                shared.prompt_device.store(family, Ordering::Relaxed);
+            }
             if pad.is_pressed(Button::South) {
                 buttons |= PSP_CROSS;
             }
@@ -3372,5 +3682,152 @@ mod tests {
         assert!(resolved.start.unwrap().is_down(&input));
         assert!(resolved.dpad_up.unwrap().is_down(&input));
         assert!(!resolved.cross.unwrap().is_down(&input));
+    }
+
+    fn write_demo_state(
+        mem: &mut psp_hle::memory::PspMemory,
+        in_demo: bool,
+        splash_flag: u32,
+        menu_row: u32,
+    ) {
+        let task: &[u8; 14] = if in_demo {
+            b"demo_task.ovl\0"
+        } else {
+            b"boot_task.ovl\0"
+        };
+        for (i, &byte) in task.iter().enumerate() {
+            mem.write_u8(super::GUEST_TASK_NAME_ADDR + i as u32, byte);
+        }
+        mem.write_u32(super::DEMO_SPLASH_FLAG_ADDR, splash_flag);
+        mem.write_u32(super::TITLE_MENU_ROW_ADDR, menu_row);
+    }
+
+    #[test]
+    fn fast_boot_skips_splash_and_renders_two_menu_frames_before_publish() {
+        for menu_row in [0u32, 1u32] {
+            let mut mem = psp_hle::memory::PspMemory::new();
+            let mut fast_boot = super::FastBoot::new(true);
+
+            // Initial boot before demo_task.ovl starts: no Start injected.
+            for _ in 0..8 {
+                let (skip, suppress, btn, done) = fast_boot.begin_frame(&mem, false, false, 0);
+                assert_eq!((skip, suppress, btn, done), (true, true, 0, false));
+            }
+
+            // Splash/logo/Press Start active in demo_task.ovl.
+            write_demo_state(&mut mem, true, 1, menu_row);
+            // Frames 9..60: skip without Start injection.
+            for _ in 8..60 {
+                let (skip, suppress, btn, done) = fast_boot.begin_frame(&mem, false, false, 0);
+                assert_eq!((skip, suppress, btn, done), (true, true, 0, false));
+            }
+
+            // Manual button suppresses Start injection.
+            assert_eq!(
+                fast_boot.begin_frame(&mem, false, false, 0x4000),
+                (true, true, 0, false)
+            );
+            // Playing movie suppresses Start injection.
+            assert_eq!(
+                fast_boot.begin_frame(&mem, true, false, 0),
+                (true, true, 0, false)
+            );
+
+            // Pulses Start cleanly once frames > 60 and (frames % 16) < 4.
+            let mut saw_start = false;
+            for _ in 0..16 {
+                let (skip, suppress, btn, done) = fast_boot.begin_frame(&mem, false, false, 0);
+                assert!(skip && suppress && !done);
+                if btn == super::PSP_START_BUTTON {
+                    saw_start = true;
+                    break;
+                }
+            }
+            assert!(saw_start);
+
+            // Start transitions demo_task.ovl onto the Game Menu (`splash_flag == 0`).
+            write_demo_state(&mut mem, true, 0, menu_row);
+            let mut rendered_during_settle = 0;
+            loop {
+                let (skip, suppress, btn, done) = fast_boot.begin_frame(&mem, false, false, 0);
+                assert_eq!(btn, 0);
+                if done {
+                    assert!(!skip && !suppress);
+                    break;
+                }
+                assert!(suppress);
+                if !skip {
+                    rendered_during_settle += 1;
+                }
+            }
+            assert_eq!(rendered_during_settle, 2);
+            assert!(!fast_boot.is_active());
+            assert_eq!(mem.read_u32(super::TITLE_MENU_ROW_ADDR), menu_row);
+            assert_eq!(
+                fast_boot.begin_frame(&mem, false, false, 0),
+                (false, false, 0, false)
+            );
+        }
+    }
+
+    #[test]
+    fn fast_boot_exits_safely_on_blocked_unexpected_task_or_timeout() {
+        let mut mem = psp_hle::memory::PspMemory::new();
+
+        // Disabled fast-boot is immediately inactive.
+        let mut disabled = super::FastBoot::new(false);
+        assert!(!disabled.is_active());
+        assert_eq!(
+            disabled.begin_frame(&mem, false, false, 0),
+            (false, false, 0, false)
+        );
+
+        // Blocked by Memory Stick dialog or OSK exits safely.
+        let mut blocked = super::FastBoot::new(true);
+        assert_eq!(
+            blocked.begin_frame(&mem, false, true, 0),
+            (false, false, 0, true)
+        );
+        assert!(!blocked.is_active());
+
+        // Unexpected exit from demo_task.ovl after seeing splash exits safely.
+        write_demo_state(&mut mem, true, 1, 0);
+        let mut left_demo = super::FastBoot::new(true);
+        assert_eq!(
+            left_demo.begin_frame(&mem, false, false, 0),
+            (true, true, 0, false)
+        );
+        write_demo_state(&mut mem, false, 1, 0);
+        assert_eq!(
+            left_demo.begin_frame(&mem, false, false, 0),
+            (false, false, 0, true)
+        );
+        assert!(!left_demo.is_active());
+
+        // Frame timeout exits safely.
+        write_demo_state(&mut mem, true, 1, 0);
+        let mut timed_out = super::FastBoot::new(true);
+        for _ in 0..super::FAST_BOOT_MAX_FRAMES {
+            assert_eq!(timed_out.begin_frame(&mem, false, false, 0).3, false);
+        }
+        assert_eq!(
+            timed_out.begin_frame(&mem, false, false, 0),
+            (false, false, 0, true)
+        );
+        assert!(!timed_out.is_active());
+    }
+
+    #[test]
+    fn cpu_portable_3rd_hd_tracks_disc_and_disarms_movie_skip() {
+        let mut cpu = psp_hle::cpu::CpuState::default();
+        assert!(!cpu.is_portable_3rd_hd());
+
+        cpu.configure_disc("NPJB40001");
+        assert!(cpu.is_portable_3rd_hd());
+        cpu.disarm_opening_movie_skip();
+        assert!(cpu.is_portable_3rd_hd());
+
+        cpu.configure_disc("ULJM05800");
+        assert!(!cpu.is_portable_3rd_hd());
     }
 }

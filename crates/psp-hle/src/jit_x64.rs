@@ -1951,7 +1951,8 @@ mod x64_impl {
             };
         };
         let first_insn = decode(first_word, entry_pc);
-        if is_block_stopper(entry_pc, first_insn) {
+        // Interpret the entry instruction so the follow camera can consume mouse input.
+        if entry_pc == crate::mouse_camera::ROTATION_HELPER || is_block_stopper(entry_pc, first_insn) {
             return BlockEntry {
                 pc: entry_pc,
                 code_epoch: epoch,

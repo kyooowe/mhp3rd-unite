@@ -218,6 +218,7 @@ pub struct GeState {
     pub vp_zoffset: f32,
     pub offset_x: f32,
     pub offset_y: f32,
+    pub menu_cues: crate::mouse_menu::MenuCues,
     pub list_count: u64,
     pub prim_count: u64,
     pub non_through_prim_count: u64,
@@ -232,6 +233,14 @@ pub struct GeState {
     opaque_sprites: Vec<CachedSprite>,
     pub(crate) confirmation_cues: Option<crate::character_save::ConfirmationCues>,
     keyboard_prompts: Option<KeyboardPrompts>,
+    item_hud_percent: u8,
+    item_hud_active: bool,
+    status_hud_percent: u8,
+    status_hud_active: bool,
+    map_hud_percent: u8,
+    select_box_hud_percent: u8,
+    quest_hud_context: bool,
+    select_box_anchor: Option<(f32, f32)>,
     upscaled_textures: Vec<UpscaledTexture>,
     upscale_lru_tick: u64,
     tex_bytes_used: usize,
@@ -351,6 +360,7 @@ impl GeState {
             vp_zoffset: 0.0,
             offset_x: 0.0,
             offset_y: 0.0,
+            menu_cues: Default::default(),
             list_count: 0,
             prim_count: 0,
             non_through_prim_count: 0,
@@ -366,6 +376,14 @@ impl GeState {
             opaque_sprites: Vec::new(),
             confirmation_cues: None,
             keyboard_prompts: None,
+            item_hud_percent: 100,
+            item_hud_active: false,
+            status_hud_percent: 100,
+            status_hud_active: false,
+            map_hud_percent: 100,
+            select_box_hud_percent: 100,
+            quest_hud_context: true,
+            select_box_anchor: None,
             upscaled_textures: Vec::new(),
             upscale_lru_tick: 0,
             tex_bytes_used: 0,
@@ -381,6 +399,272 @@ impl GeState {
             queued_batches: Vec::new(),
             queued_tris: Vec::new(),
         }
+    }
+
+    pub fn set_item_hud_percent(&mut self, percent: u8) {
+        self.item_hud_percent = percent.clamp(50, 100);
+    }
+
+    pub fn set_status_hud_percent(&mut self, percent: u8) {
+        self.status_hud_percent = percent.clamp(50, 100);
+    }
+
+    pub fn set_map_hud_percent(&mut self, percent: u8) {
+        self.map_hud_percent = percent.clamp(50, 100);
+    }
+
+    pub fn set_select_box_hud_percent(&mut self, percent: u8) {
+        self.select_box_hud_percent = percent.clamp(50, 100);
+    }
+
+    fn scale_point_around(x: f32, y: f32, anchor: (f32, f32), percent: u8) -> (f32, f32) {
+        let scale = percent as f32 / 100.0;
+        (anchor.0 + (x - anchor.0) * scale, anchor.1 + (y - anchor.1) * scale)
+    }
+
+    fn in_quest_gameplay(mem: &PspMemory) -> bool {
+        mem.read_slice(0x0a05_e620, 14) == Some(b"game_task.ovl\0")
+            && crate::mouse_camera::gameplay(mem)
+    }
+
+    fn status_hud_point(&self, x: f32, y: f32) -> (f32, f32) {
+        Self::scale_point_around(x, y, (2.0, 4.0), self.status_hud_percent)
+    }
+
+    pub fn quest_hud_visible(&self) -> bool {
+        self.status_hud_active
+    }
+
+    fn scale_status_hud(&mut self, prim: u32, vertices: &mut [Vertex3D]) {
+        let [a, _, _, d] = vertices else { return };
+        if prim != 4 || self.vtype != 0x80011e {
+            return;
+        }
+        // Sharpness is drawn before the clock, with the minimap in between.
+        // Recognize it independently so neither the map nor menus move.
+        if !self.status_hud_active {
+            if (self.tex_width, self.tex_height) != (256, 256) {
+                return;
+            }
+            self.status_hud_active = (a.sx, a.sy, a.u, a.v) == (2.0, 4.0, 0.0, 17.0)
+                && (d.sx, d.sy, d.u, d.v) == (69.0, 50.0, 67.0, 63.0);
+            let sharpness = (a.sx, a.sy, a.u, a.v) == (73.0, 19.0, 63.0, 0.0)
+                || (a.sx, a.sy, a.u, a.v) == (66.0, 22.0, 68.0, 17.0);
+            if !self.status_hud_active && !sharpness {
+                return;
+            }
+        }
+        if self.status_hud_percent == 100 {
+            return;
+        }
+        if vertices.iter().all(|v| {
+            v.sz == 0.0
+                && v.sx >= 0.0
+                && v.sy >= 0.0
+                && ((v.sx <= 350.0 && v.sy <= 50.0) || (v.sx <= 112.0 && v.sy <= 152.0))
+        }) {
+            for v in vertices {
+                (v.sx, v.sy) = self.status_hud_point(v.sx, v.sy);
+            }
+        }
+    }
+
+    fn hud_sprite_rect(&mut self, rect: [f32; 4], textured: bool) -> [f32; 4] {
+        let [x0, y0, x1, y1] = rect;
+        // Party icons and queued name glyphs use sprites instead of strips.
+        if self.status_hud_percent < 100
+            && self.status_hud_active
+            && textured
+            && !self.clear_mode
+            && self.vtype == 0x80011e
+            && x0 >= 2.0
+            && x1 <= 112.0
+            && y0 >= 50.0
+            && y1 <= 152.0
+            && (1.0..=16.0).contains(&(x1 - x0))
+            && (1.0..=18.0).contains(&(y1 - y0))
+        {
+            let (x0, y0) = self.status_hud_point(x0, y0);
+            let (x1, y1) = self.status_hud_point(x1, y1);
+            return [x0, y0, x1, y1];
+        }
+        if let Some(scaled) = self.map_sprite_rect(rect, textured) {
+            return scaled;
+        }
+        if let Some(scaled) = self.select_box_sprite_rect(rect, textured) {
+            return scaled;
+        }
+        self.item_label_rect(rect, textured)
+    }
+
+    fn is_map_hud_candidate(&self) -> bool {
+        self.map_hud_percent < 100
+            && self.quest_hud_context
+            && !self.status_hud_active
+            && !self.item_hud_active
+            && self.vtype == 0x80011e
+            && (self.tex_width, self.tex_height) == (256, 256)
+    }
+
+    fn map_hud_point(&self, x: f32, y: f32) -> (f32, f32) {
+        Self::scale_point_around(x, y, (476.0, 40.0), self.map_hud_percent)
+    }
+
+    fn scale_map_hud(&self, prim: u32, vertices: &mut [Vertex3D]) {
+        if prim != 4 || !self.is_map_hud_candidate() {
+            return;
+        }
+        if vertices.iter().all(|v| {
+            v.sz == 0.0 && (348.0..=480.0).contains(&v.sx) && (0.0..=150.0).contains(&v.sy)
+        }) {
+            for v in vertices {
+                (v.sx, v.sy) = self.map_hud_point(v.sx, v.sy);
+            }
+        }
+    }
+
+    fn map_sprite_rect(&self, rect: [f32; 4], textured: bool) -> Option<[f32; 4]> {
+        if !textured || self.clear_mode || !self.is_map_hud_candidate() {
+            return None;
+        }
+        let [x0, y0, x1, y1] = rect;
+        if (348.0..=480.0).contains(&x0)
+            && (348.0..=480.0).contains(&x1)
+            && (0.0..=150.0).contains(&y0)
+            && (0.0..=150.0).contains(&y1)
+        {
+            let (sx0, sy0) = self.map_hud_point(x0, y0);
+            let (sx1, sy1) = self.map_hud_point(x1, y1);
+            Some([sx0, sy0, sx1, sy1])
+        } else {
+            None
+        }
+    }
+
+    fn is_select_box_hud_candidate(&self) -> bool {
+        self.select_box_hud_percent < 100
+            && self.quest_hud_context
+            && self.vtype == 0x80011e
+            && (self.tex_width, self.tex_height) == (256, 256)
+    }
+
+    fn select_box_anchor_for_bounds(&mut self, min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Option<(f32, f32)> {
+        let w = max_x - min_x;
+        let h = max_y - min_y;
+        if w > 44.0
+            || h > 44.0
+            || min_x < 185.0
+            || max_x > 295.0
+            || min_y < 85.0
+            || max_y > 190.0
+        {
+            return None;
+        }
+        let cx = (min_x + max_x) * 0.5;
+        let cy = (min_y + max_y) * 0.5;
+        match self.select_box_anchor {
+            None => {
+                if w.max(h) >= 20.0 {
+                    let anchor = (cx, cy);
+                    self.select_box_anchor = Some(anchor);
+                    Some(anchor)
+                } else {
+                    None
+                }
+            }
+            Some(anchor) if (cx - anchor.0).abs() <= 36.0 && (cy - anchor.1).abs() <= 36.0 => {
+                Some(anchor)
+            }
+            _ => None,
+        }
+    }
+
+    fn scale_select_box_hud(&mut self, prim: u32, vertices: &mut [Vertex3D]) {
+        if prim != 4 || !self.is_select_box_hud_candidate() || vertices.is_empty() {
+            return;
+        }
+        let (mut min_x, mut max_x, mut min_y, mut max_y) =
+            (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+        for v in vertices.iter() {
+            if v.sz != 0.0 {
+                return;
+            }
+            min_x = min_x.min(v.sx);
+            max_x = max_x.max(v.sx);
+            min_y = min_y.min(v.sy);
+            max_y = max_y.max(v.sy);
+        }
+        if let Some(anchor) = self.select_box_anchor_for_bounds(min_x, min_y, max_x, max_y) {
+            for v in vertices {
+                (v.sx, v.sy) =
+                    Self::scale_point_around(v.sx, v.sy, anchor, self.select_box_hud_percent);
+            }
+        }
+    }
+
+    fn select_box_sprite_rect(&mut self, rect: [f32; 4], textured: bool) -> Option<[f32; 4]> {
+        if !textured || self.clear_mode || !self.is_select_box_hud_candidate() {
+            return None;
+        }
+        let [x0, y0, x1, y1] = rect;
+        let anchor = self.select_box_anchor_for_bounds(
+            x0.min(x1),
+            y0.min(y1),
+            x0.max(x1),
+            y0.max(y1),
+        )?;
+        let (sx0, sy0) = Self::scale_point_around(x0, y0, anchor, self.select_box_hud_percent);
+        let (sx1, sy1) = Self::scale_point_around(x1, y1, anchor, self.select_box_hud_percent);
+        Some([sx0, sy0, sx1, sy1])
+    }
+
+    fn scale_item_hud(&mut self, prim: u32, vertices: &mut [Vertex3D]) {
+        // The quest selector starts with the left cap of its three-piece
+        // nameplate. Check both screen and atlas coordinates so other menus
+        // in the same corner cannot start a selector.
+        let [a, _, _, d] = vertices else { return };
+        if prim != 4 || self.vtype != 0x80011e {
+            return;
+        }
+        if !self.item_hud_active {
+            self.item_hud_active = (self.tex_width, self.tex_height) == (256, 256)
+                && (a.sx, a.sy, a.u, a.v) == (321.0, 252.0, 224.0, 68.0)
+                && (d.sx, d.sy, d.u, d.v) == (329.0, 270.0, 232.0, 86.0);
+        }
+        if self.item_hud_active
+            && vertices.iter().all(|v| {
+                (304.0..=480.0).contains(&v.sx) && (168.0..=272.0).contains(&v.sy) && v.sz == 0.0
+            })
+        {
+            for v in vertices {
+                (v.sx, v.sy) = self.item_hud_point(v.sx, v.sy);
+            }
+        }
+    }
+
+    fn item_hud_point(&self, x: f32, y: f32) -> (f32, f32) {
+        // Keep the original right and bottom margins of the nameplate.
+        let scale = self.item_hud_percent as f32 / 100.0;
+        (465.0 + (x - 465.0) * scale, 270.0 + (y - 270.0) * scale)
+    }
+
+    fn item_label_rect(&self, rect: [f32; 4], textured: bool) -> [f32; 4] {
+        let [x0, y0, x1, y1] = rect;
+        if self.item_hud_active
+            && textured
+            && !self.clear_mode
+            && x0 >= 321.0
+            && x1 <= 465.0
+            && y0 >= 251.0
+            && y1 <= 271.0
+            && (1.0..=16.0).contains(&(x1 - x0))
+            && (1.0..=18.0).contains(&(y1 - y0))
+        {
+            let (x0, y0) = self.item_hud_point(x0, y0);
+            let (x1, y1) = self.item_hud_point(x1, y1);
+            return [x0.round(), y0.round(), x1.round(), y1.round()];
+        }
+        rect
     }
 
     pub fn set_keyboard_prompts(&mut self, prompts: KeyboardPrompts) {
@@ -610,6 +894,11 @@ impl GeState {
         self.synced_surfaces.clear();
         self.list_tex_cache.clear();
         self.in_execute_list = true;
+        self.item_hud_active = false;
+        self.status_hud_active = false;
+        self.quest_hud_context = Self::in_quest_gameplay(mem);
+        self.select_box_anchor = None;
+        self.menu_cues = Default::default();
         self.list_count += 1;
         let mut call_stack: Vec<(u32, u32)> = Vec::new();
         let mut cmds = 0usize;
@@ -1221,9 +1510,13 @@ impl GeState {
                         let cy1 = max_y.min(sy2);
                         if cx0 < cx1 && cy0 < cy1 {
                             self.pixels_written += ((cx1 - cx0) * (cy1 - cy0)) as u64;
+                            let rect = self.hud_sprite_rect(
+                                [min_x as f32, min_y as f32, max_x as f32, max_y as f32],
+                                textured,
+                            );
                             self.push_queued_quad(
                                 state,
-                                [min_x as f32, min_y as f32, max_x as f32, max_y as f32],
+                                rect,
                                 [lu0, lv0, lu1, lv1],
                                 0.0,
                                 color,
@@ -1231,12 +1524,7 @@ impl GeState {
                                     .then(|| {
                                         screen_motion_key(
                                             self.tex_addr,
-                                            [
-                                                min_x as f32,
-                                                min_y as f32,
-                                                max_x as f32,
-                                                max_y as f32,
-                                            ],
+                                            rect,
                                             [lu0, lv0, lu1, lv1],
                                         )
                                     })
@@ -1354,7 +1642,8 @@ impl GeState {
                     [y0, y1]
                 };
                 let prompt_moved = aligned_y != [y0, y1];
-                let [y0, y1] = aligned_y;
+                let [x0, y0, x1, y1] =
+                    self.hud_sprite_rect([x0, aligned_y[0], x1, aligned_y[1]], textured);
                 let (min_x, max_x, lu0, lu1) = if x0 <= x1 {
                     ((x0 as i32).clamp(0, 480), (x1 as i32).clamp(0, 480), u0, u1)
                 } else {
@@ -2121,6 +2410,22 @@ impl GeState {
                 });
             }
 
+            if through && textured && !self.clear_mode {
+                if prim_type == 4 && verts.len() == 4 {
+                    let (a, b) = (verts[0], verts[3]);
+                    self.menu_cues.observe(
+                        [a.sx, a.sy, b.sx, b.sy].map(|n| n as i32),
+                        [a.u, a.v, b.u, b.v].map(|n| n as i32),
+                    );
+                }
+                self.scale_status_hud(prim_type, &mut verts);
+                self.scale_map_hud(prim_type, &mut verts);
+                self.scale_select_box_hud(prim_type, &mut verts);
+                if self.item_hud_percent < 100 {
+                    self.scale_item_hud(prim_type, &mut verts);
+                }
+            }
+
             let tri_count = match prim_type {
                 3 => count / 3,
                 4 | 5 => count - 2,
@@ -2255,8 +2560,9 @@ impl GeState {
                         let max_x = (v0.sx.max(v1.sx).max(v2.sx).ceil() as i32).min(right);
                         let min_y = (v0.sy.min(v1.sy).min(v2.sy).floor() as i32).max(top);
                         let max_y = (v0.sy.max(v1.sy).max(v2.sy).ceil() as i32).min(bottom);
-                        if min_y > max_y
-                            || !keep_horizontal_span(min_x, max_x, left, right, motion_key.is_some())
+                        let world = motion_key.is_some();
+                        if !keep_motion_span(min_y, max_y, top, bottom, 272, world)
+                            || !keep_motion_span(min_x, max_x, left, right, 480, world)
                         {
                             continue;
                         }
@@ -3314,7 +3620,8 @@ impl GeState {
             gpu.readback_color(fb_key, &mut surface.pixels, false);
             gpu.readback_depth(z_key, &mut depth, false);
             // Offscreen motion references have no software raster span.
-            self.queued_tris.retain(|tri| tri.min_x <= tri.max_x);
+            self.queued_tris
+                .retain(|tri| tri.min_x <= tri.max_x && tri.sy0 <= tri.sy1);
         }
         let est_px: u64 = self
             .queued_tris
@@ -4697,15 +5004,16 @@ fn loading_glyph_slot(vertices: &[Vertex3D]) -> Option<(u64, bool)> {
     }
 }
 
-// A triangle can cross either screen edge between guest frames. Keep both
-// endpoints for matching, but let Vulkan clip each pose to the original
-// scissor. The 0.45 NDC motion limit spans 108 pixels on a 480px screen.
-fn keep_horizontal_span(min_x: i32, max_x: i32, left: i32, right: i32, world: bool) -> bool {
-    min_x <= max_x
+// Keep both endpoints of a moving triangle across all four viewport edges.
+// The matcher accepts 0.45 NDC (22.5% of the axis). Vulkan still applies the
+// original scissor, and partial scissors such as HUD panels stay unchanged.
+fn keep_motion_span(min: i32, max: i32, start: i32, end: i32, size: i32, world: bool) -> bool {
+    let margin = (size * 225 + 999) / 1000;
+    min <= max
         || (world
-            && left <= right
-            && ((left == 0 && (-108..0).contains(&max_x))
-                || (right == 479 && (480..=587).contains(&min_x))))
+            && start <= end
+            && ((start == 0 && (-margin..0).contains(&max))
+                || (end == size - 1 && (size..size + margin).contains(&min))))
 }
 
 fn screen_motion_key(texture: u32, [x0, y0, x1, y1]: [f32; 4], uv: [f32; 4]) -> u64 {
@@ -4855,6 +5163,97 @@ fn read_color(mem: &PspMemory, addr: u32, col_fmt: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn status_hud_halves_gauges_and_name_without_scaling_the_map() {
+        let mut ge = GeState::new();
+        ge.set_status_hud_percent(50);
+        ge.vtype = 0x80011e;
+        ge.tex_width = 256;
+        ge.tex_height = 256;
+        let point = |sx, sy, u, v| Vertex3D {
+            sx,
+            sy,
+            sz: 0.0,
+            inv_w: 1.0,
+            u,
+            v,
+            col: u32::MAX,
+        };
+        let mut gauge = [point(73.0, 19.0, 63.0, 0.0); 4];
+        ge.scale_status_hud(4, &mut gauge);
+        assert_eq!((gauge[0].sx, gauge[0].sy), (37.5, 11.5));
+        let name = [19.0, 52.0, 24.0, 65.0];
+        assert_eq!(ge.hud_sprite_rect(name, true), name);
+        let mut clock = [point(2.0, 4.0, 0.0, 17.0); 4];
+        clock[3] = point(69.0, 50.0, 67.0, 63.0);
+        ge.scale_status_hud(4, &mut clock);
+        assert_eq!((clock[3].sx, clock[3].sy), (35.5, 27.0));
+        assert_eq!(ge.hud_sprite_rect(name, true), [10.5, 28.0, 13.0, 34.5]);
+        let mut bar = [point(346.0, 19.0, 48.0, 15.0); 4];
+        ge.scale_status_hud(4, &mut bar);
+        assert_eq!((bar[0].sx, bar[0].sy), (174.0, 11.5));
+        let map = [455.0, 104.0, 477.0, 128.0];
+        assert_eq!(ge.hud_sprite_rect(map, true), map);
+        let mut arrow = [point(464.0, 117.0, 99.0, 205.0); 4];
+        ge.scale_status_hud(4, &mut arrow);
+        assert_eq!((arrow[0].sx, arrow[0].sy), (464.0, 117.0));
+        let mut mem = PspMemory::new();
+        mem.write_u32(RAM_BASE, 0x0c00_0000);
+        ge.execute_list_quiet(&mut mem, RAM_BASE, 0);
+        assert_eq!(ge.hud_sprite_rect(name, true), name);
+    }
+
+    #[test]
+    fn item_hud_scales_only_after_the_nameplate_and_resets_each_list() {
+        let mut ge = GeState::new();
+        ge.set_item_hud_percent(70);
+        ge.vtype = 0x80011e;
+        ge.tex_width = 256;
+        ge.tex_height = 256;
+        let vertex = |sx, sy, u, v| Vertex3D {
+            sx,
+            sy,
+            sz: 0.0,
+            inv_w: 1.0,
+            u,
+            v,
+            col: u32::MAX,
+        };
+        let mut cap = [
+            vertex(321.0, 252.0, 224.0, 68.0),
+            vertex(329.0, 252.0, 232.0, 68.0),
+            vertex(321.0, 270.0, 224.0, 86.0),
+            vertex(329.0, 270.0, 232.0, 86.0),
+        ];
+        let mut menu = cap;
+        menu[0].u = 0.0;
+        ge.scale_item_hud(4, &mut menu);
+        assert_eq!(menu[0].sx, 321.0);
+        ge.scale_item_hud(4, &mut cap);
+        assert_eq!((cap[0].sx, cap[0].sy), (364.2, 257.4));
+        assert_eq!((cap[3].u, cap[3].v), (232.0, 86.0));
+        assert_eq!(ge.item_hud_point(465.0, 270.0), (465.0, 270.0));
+        let mut expanded = [vertex(474.0, 240.0, 128.0, 32.0); 4];
+        ge.scale_item_hud(4, &mut expanded);
+        assert_eq!((expanded[0].sx, expanded[0].sy), (471.3, 249.0));
+        for (x, y) in [(50.0, 20.0), (452.0, 54.0), (240.0, 136.0)] {
+            let mut other = [vertex(x, y, 0.0, 0.0); 4];
+            ge.scale_item_hud(4, &mut other);
+            assert_eq!((other[0].sx, other[0].sy), (x, y));
+        }
+        let glyph = [390.0, 255.0, 400.0, 268.0];
+        assert_eq!(
+            ge.item_label_rect(glyph, true),
+            [413.0, 260.0, 420.0, 269.0]
+        );
+        let mut mem = PspMemory::new();
+        mem.write_u32(RAM_BASE, 0x0c00_0000);
+        ge.execute_list_quiet(&mut mem, RAM_BASE, 0);
+        assert_eq!(ge.item_label_rect(glyph, true), glyph);
+        ge.scale_item_hud(4, &mut menu);
+        assert_eq!(menu[0].sx, 321.0);
+    }
+
+    #[test]
     fn loading_diamond_keeps_its_slot_as_it_rotates() {
         let vertex = |sx, sy, u, v| Vertex3D {
             sx,
@@ -4883,6 +5282,102 @@ mod tests {
         assert_eq!(loading_glyph_slot(&vertices), Some((0, true)));
         vertices[0].u += 1.0;
         assert_eq!(loading_glyph_slot(&vertices), None);
+    }
+
+    #[test]
+    fn map_hud_scales_top_right_sprites_and_markers_only_during_quest_gameplay() {
+        let mut ge = GeState::new();
+        ge.set_map_hud_percent(50);
+        ge.vtype = 0x80011e;
+        ge.tex_width = 256;
+        ge.tex_height = 256;
+
+        let map_tile = [449.0, 78.0, 475.0, 104.0];
+        assert_eq!(
+            ge.hud_sprite_rect(map_tile, true),
+            [462.5, 59.0, 475.5, 72.0]
+        );
+        let area_num = [465.0, 114.0, 473.0, 121.0];
+        assert_eq!(
+            ge.hud_sprite_rect(area_num, true),
+            [470.5, 77.0, 474.5, 80.5]
+        );
+
+        let point = |sx, sy, u, v| Vertex3D {
+            sx,
+            sy,
+            sz: 0.0,
+            inv_w: 1.0,
+            u,
+            v,
+            col: u32::MAX,
+        };
+        let mut arrow = [
+            point(466.0, 97.0, 99.0, 205.0),
+            point(466.0, 89.0, 99.0, 217.0),
+            point(458.0, 97.0, 111.0, 205.0),
+            point(458.0, 89.0, 111.0, 217.0),
+        ];
+        ge.scale_map_hud(4, &mut arrow);
+        assert_eq!((arrow[0].sx, arrow[0].sy), (471.0, 68.5));
+        assert_eq!((arrow[3].sx, arrow[3].sy), (467.0, 64.5));
+
+        // Status HUD bar outside the map region stays unchanged.
+        let mut status_bar = [point(66.0, 4.0, 0.0, 0.0); 4];
+        ge.scale_map_hud(4, &mut status_bar);
+        assert_eq!((status_bar[0].sx, status_bar[0].sy), (66.0, 4.0));
+
+        // Non-quest lists reset quest_hud_context and leave top-right sprites unscaled.
+        let mut mem = PspMemory::new();
+        mem.write_u32(RAM_BASE, 0x0c00_0000);
+        ge.execute_list_quiet(&mut mem, RAM_BASE, 0);
+        assert_eq!(ge.hud_sprite_rect(map_tile, true), map_tile);
+    }
+
+    #[test]
+    fn select_box_hud_scales_prompt_diamond_and_button_without_touching_text_or_menus() {
+        let mut ge = GeState::new();
+        ge.set_select_box_hud_percent(50);
+        ge.vtype = 0x80011e;
+        ge.tex_width = 256;
+        ge.tex_height = 256;
+
+        // Floating small glyph alone does not establish a select box anchor.
+        let small_glyph = [228.0, 132.0, 235.0, 145.0];
+        assert_eq!(ge.hud_sprite_rect(small_glyph, true), small_glyph);
+
+        let point = |sx, sy| Vertex3D {
+            sx,
+            sy,
+            sz: 0.0,
+            inv_w: 1.0,
+            u: 0.0,
+            v: 0.0,
+            col: u32::MAX,
+        };
+        // 32x32 diamond backdrop centered at (251.0, 137.0) sets anchor and scales to 16x16.
+        let mut diamond = [
+            point(235.0, 121.0),
+            point(267.0, 121.0),
+            point(235.0, 153.0),
+            point(267.0, 153.0),
+        ];
+        ge.scale_select_box_hud(4, &mut diamond);
+        assert_eq!((diamond[0].sx, diamond[0].sy), (243.0, 129.0));
+        assert_eq!((diamond[3].sx, diamond[3].sy), (259.0, 145.0));
+
+        // Accompanying [E] button sprite scales toward the diamond center.
+        let keycap = [259.0, 137.0, 275.0, 153.0];
+        assert_eq!(
+            ge.hud_sprite_rect(keycap, true),
+            [255.0, 137.0, 263.0, 145.0]
+        );
+
+        // Non-quest/menu context disables select box scaling.
+        let mut mem = PspMemory::new();
+        mem.write_u32(RAM_BASE, 0x0c00_0000);
+        ge.execute_list_quiet(&mut mem, RAM_BASE, 0);
+        assert_eq!(ge.hud_sprite_rect(keycap, true), keycap);
     }
 
     #[test]
@@ -4974,15 +5469,18 @@ mod tests {
     use crate::memory::RAM_BASE;
 
     #[test]
-    fn horizontal_motion_only_extends_world_geometry_at_screen_edges() {
-        assert!(keep_horizontal_span(0, -12, 0, 479, true));
-        assert!(keep_horizontal_span(503, 479, 0, 479, true));
-        assert!(!keep_horizontal_span(0, -109, 0, 479, true));
-        assert!(!keep_horizontal_span(588, 479, 0, 479, true));
-        assert!(!keep_horizontal_span(0, -12, 0, 479, false));
-        assert!(!keep_horizontal_span(32, 28, 32, 447, true));
-        assert!(!keep_horizontal_span(451, 447, 32, 447, true));
-        assert!(keep_horizontal_span(12, 13, 0, 479, false));
+    fn motion_only_extends_world_geometry_at_viewport_edges() {
+        for (size, margin) in [(480, 108), (272, 62)] {
+            let last = size - 1;
+            assert!(keep_motion_span(0, -margin, 0, last, size, true));
+            assert!(keep_motion_span(last + margin, last, 0, last, size, true));
+            assert!(!keep_motion_span(0, -margin - 1, 0, last, size, true));
+            assert!(!keep_motion_span(size + margin, last, 0, last, size, true));
+            assert!(!keep_motion_span(0, -12, 0, last, size, false));
+            assert!(!keep_motion_span(32, 28, 32, last, size, true));
+            assert!(!keep_motion_span(251, 247, 0, 247, size, true));
+            assert!(keep_motion_span(12, 13, 0, last, size, false));
+        }
     }
 
     #[test]

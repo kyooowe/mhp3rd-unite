@@ -200,6 +200,9 @@ pub fn step(cpu: &mut CpuState, mem: &mut PspMemory) {
     }
 
     let word = u32::from_le_bytes(mem.ram[ram_off..ram_off + 4].try_into().unwrap());
+    if pc == crate::mouse_camera::ROTATION_HELPER {
+        cpu.mouse_camera.apply(mem, &cpu.gpr);
+    }
     let insn = decode_cached(cpu, pc, word);
     cpu.insn_count += 1;
 

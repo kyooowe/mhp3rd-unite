@@ -1,0 +1,877 @@
+use crate::config::LauncherConfig;
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Painter, Rect, Stroke, StrokeKind};
+use psp_hle::{
+    ge::KeyboardPrompts,
+    weapon::{Combat, Weapon::*, WeaponState},
+};
+
+const T: u32 = 0x1000;
+const O: u32 = 0x2000;
+const X: u32 = 0x4000;
+const S: u32 = 0x8000;
+const R: u32 = 0x200;
+const SELECT: u32 = 1;
+type Hint = (&'static str, u32);
+
+// PSP commands only. A weapon mode that cannot be distinguished from the
+// current actor snapshot gets a combined label instead of a guessed mode.
+fn moves(c: Combat) -> [Hint; 4] {
+    if !c.drawn {
+        let draw = match c.weapon {
+            GreatSword => "Draw Great Sword",
+            SwordShield => "Draw Sword & Shield",
+            Hammer => "Draw Hammer",
+            Lance => "Draw Lance",
+            HeavyBowgun => "Draw Heavy Bowgun",
+            LightBowgun => "Draw Light Bowgun",
+            LongSword => "Draw Long Sword",
+            SwitchAxe => "Draw Switch Axe",
+            Gunlance => "Draw Gunlance",
+            Bow => "Draw Bow",
+            DualBlades => "Draw Dual Blades",
+            HuntingHorn => "Draw Hunting Horn",
+        };
+        return [(draw, T), ("Use Item", S), ("Sprint", R), ("Evade", X)];
+    }
+    if let WeaponState::Charging { level } = c.state {
+        let release = match level {
+            0 => "Release Slash",
+            1 => "Release Lv. 1",
+            2 => "Release Lv. 2",
+            3 => "Release Lv. 3",
+            _ => "Release Lv. 4",
+        };
+        match c.weapon {
+            Bow => {
+                return [
+                    (release, T),
+                    ("Arc Shot", if level >= 3 { T | O } else { 0 }),
+                    ("Aim", R),
+                    ("Cancel", X),
+                ]
+            }
+            GreatSword if c.buttons & T != 0 => return [(release, T), ("", 0), ("", 0), ("", 0)],
+            Hammer => return [(release, R), ("Cancel Charge", X), ("", 0), ("", 0)],
+            _ => {}
+        }
+    }
+    if let Some(hints) = timed_moves(c) {
+        return hints;
+    }
+    let r = c.buttons & R != 0;
+    let empty = matches!(c.state, WeaponState::Magazine { loaded: 0, .. });
+    let can_reload = !matches!(
+        c.state,
+        WeaponState::Magazine {
+            can_reload: false,
+            ..
+        }
+    );
+    match c.weapon {
+        GreatSword if r => [("Kick", R | T), ("Guard", R), ("Evade", X), ("Sheathe", S)],
+        GreatSword => [
+            ("Charged Slash (hold)", T),
+            ("Wide Slash", O),
+            ("Rising Slash", T | O),
+            ("Guard", R),
+        ],
+        SwordShield if r => [
+            ("Rising Slash", R | T),
+            ("Guard Slash", R | O),
+            ("Use Item", R | S),
+            ("Guard", R),
+        ],
+        SwordShield => [
+            ("Chop", T),
+            ("Side Slash", O),
+            ("Jumping Slash", T | O),
+            ("Guard", R),
+        ],
+        Hammer if r => [
+            ("Release Charge", R),
+            ("Cancel Charge", X),
+            ("", 0),
+            ("", 0),
+        ],
+        Hammer => [
+            ("Overhead Smash", T),
+            ("Side Smash", O),
+            ("Charge (hold)", R),
+            ("Evade", X),
+        ],
+        Lance if r => [
+            ("Guard Thrust", R | T),
+            ("Counter Thrust", R | O),
+            ("Dash Attack", R | T | O),
+            ("Guard", R),
+        ],
+        Lance => [
+            ("Mid Thrust", T),
+            ("High Thrust", O),
+            ("Wide Sweep", T | O),
+            ("Guard", R),
+        ],
+        HeavyBowgun => [
+            ("Fire", if empty { 0 } else { O }),
+            ("Reload", if can_reload { T } else { 0 }),
+            ("Aim (hold)", R),
+            ("Crouching Fire", T | O),
+        ],
+        LightBowgun => [
+            ("Fire", if empty { 0 } else { O }),
+            ("Reload", if can_reload { T } else { 0 }),
+            ("Aim (hold)", R),
+            ("Melee Attack", SELECT),
+        ],
+        LongSword => [
+            ("Step Slash", T),
+            ("Thrust", O),
+            ("Fade Slash", T | O),
+            ("Spirit Blade", R),
+        ],
+        SwitchAxe => [
+            ("Overhead Slash", T),
+            ("Side Slash", O),
+            (axe_special(c.state), T | O),
+            (axe_morph(c.state), R),
+        ],
+        Gunlance if r => [
+            ("Guard Thrust", R | T),
+            ("Reload", if can_reload { R | O } else { 0 }),
+            ("Wyvern's Fire", R | T | O),
+            ("Guard", R),
+        ],
+        Gunlance => [
+            (
+                if c.moving {
+                    "Lunging Thrust"
+                } else {
+                    "Forward Thrust"
+                },
+                T,
+            ),
+            if empty {
+                ("Reload", R | O)
+            } else {
+                ("Shell", O)
+            },
+            ("Rising Slash", T | O),
+            ("Guard", R),
+        ],
+        Bow if c.buttons & T != 0 => [
+            ("Release to Fire", T),
+            ("Arc Shot (charged)", T | O),
+            ("Aim", R),
+            ("Cancel", X),
+        ],
+        Bow => [
+            ("Draw String (hold)", T),
+            ("Melee Attack", O),
+            ("Apply Coating", T | O),
+            ("Aim", R),
+        ],
+        DualBlades => [
+            ("Double Slash", T),
+            ("Spin Slash", O),
+            (
+                match c.state {
+                    WeaponState::Blades { demon: true, .. } => "Demon Dance",
+                    WeaponState::Blades {
+                        archdemon: true, ..
+                    } => "Demon Flurry",
+                    WeaponState::Blades { .. } => "Lunge",
+                    _ => "Lunge / Demon Dance",
+                },
+                T | O,
+            ),
+            (demon_toggle(c.state), R),
+        ],
+        HuntingHorn => [
+            (
+                if c.moving {
+                    "Forward Smash"
+                } else {
+                    "Left Swing"
+                },
+                T,
+            ),
+            ("Right Swing", O),
+            (
+                if c.moving {
+                    "Smash"
+                } else {
+                    "Backwards Strike"
+                },
+                T | O,
+            ),
+            ("Perform", R),
+        ],
+    }
+}
+
+fn demon_toggle(state: WeaponState) -> &'static str {
+    match state {
+        WeaponState::Blades { demon: true, .. } => "Exit Demon Mode",
+        _ => "Demon Mode",
+    }
+}
+
+fn axe_special(state: WeaponState) -> &'static str {
+    match state {
+        WeaponState::Axe { sword: true, .. } => "Element Discharge",
+        WeaponState::Axe { sword: false, .. } => "Rising Slash",
+        _ => "Rise / Discharge",
+    }
+}
+
+fn axe_morph(state: WeaponState) -> &'static str {
+    match state {
+        WeaponState::Axe { sword: true, .. } => "Morph to Axe",
+        WeaponState::Axe { gauge: 0..=41, .. } => "Reload",
+        WeaponState::Axe { .. } => "Morph to Sword",
+        _ => "Morph / Reload",
+    }
+}
+
+// Command IDs come from the hunter's per-weapon input flags. A motion can
+// accept several IDs for one button (direction, stance or combo stage).
+// Keep the normal guide for motions with no recognized attack windows.
+fn timed_moves(c: Combat) -> Option<[Hint; 4]> {
+    let f = c.followups?;
+    let mut hints = [("", 0); 4];
+    let mut recognized = false;
+    let mut slots = hints.iter_mut();
+    let mut offer = |name: &'static str, buttons, ids: &[u8]| {
+        recognized |= ids.iter().any(|id| f.listed & (1u64 << id) != 0);
+        let blocked = match c.state {
+            WeaponState::Magazine { loaded: 0, .. } if buttons == O => true,
+            WeaponState::Magazine {
+                can_reload: false, ..
+            } if buttons == T && matches!(c.weapon, LightBowgun | HeavyBowgun) => true,
+            _ => false,
+        };
+        if !blocked && f.available(ids) {
+            if let Some(slot) = slots.next() {
+                *slot = (name, buttons);
+            }
+        }
+    };
+    match c.weapon {
+        GreatSword => {
+            offer("Side Slap", T, &[12]);
+            offer("Slash", T, &[3, 6]);
+            offer("Wide Slash", O, &[9]);
+            offer("Rising Slash", T | O, &[8]);
+        }
+        SwordShield => {
+            offer("Slash", T, &[5, 6, 13, 14]);
+            offer("Side Slash", O, &[2, 11, 12, 24]);
+            offer("Roundslash", T | O, &[25]);
+            offer("Follow-up Slash", T, &[17, 18]);
+        }
+        Hammer => {
+            offer("Overhead Smash", T, &[2]);
+            offer("Side Smash", O, &[3]);
+        }
+        Lance => {
+            offer("Mid Thrust", T, &[1]);
+            offer("High Thrust", O, &[6]);
+            offer("Wide Sweep", T | O, &[13]);
+            offer("Counter Thrust", R | O, &[10]);
+        }
+        LongSword => {
+            offer("Slash", T, &[0, 3, 8]);
+            offer("Thrust", O, &[2, 5, 14]);
+            offer("Fade Slash", T | O, &[1, 4, 17, 18]);
+            offer("Spirit Blade", R, &[6, 9]);
+        }
+        SwitchAxe => {
+            offer("Slash", T, &[10, 14, 15, 16, 19, 20, 21, 23, 27, 28]);
+            offer("Side Slash", O, &[11, 12, 17, 18, 22, 24]);
+            offer(axe_special(c.state), T | O, &[3, 4, 6, 25]);
+            offer(axe_morph(c.state), R, &[0, 5]);
+        }
+        HuntingHorn => {
+            offer("Left Swing", T, &[1, 9, 10]);
+            offer("Right Swing", O, &[3, 11]);
+            offer("Smash / Back Strike", T | O, &[5, 13, 14]);
+            offer("Perform", R, &[6, 8]);
+        }
+        Gunlance => {
+            offer("Thrust", T, &[1, 8]);
+            offer("Overhead Smash", T, &[16]);
+            offer("Shell", O, &[2, 12]);
+            offer("Rising Slash", T | O, &[6]);
+        }
+        DualBlades => {
+            offer("Slash", T, &[0, 4, 6, 9]);
+            offer("Spin Slash", O, &[1, 10]);
+            offer(
+                if matches!(
+                    c.state,
+                    WeaponState::Blades {
+                        demon: false,
+                        archdemon: true
+                    }
+                ) {
+                    "Demon Flurry"
+                } else {
+                    "Demon Dance"
+                },
+                T | O,
+                &[7],
+            );
+            offer(demon_toggle(c.state), R, &[5]);
+        }
+        Bow if c.buttons & T != 0 => return None,
+        Bow => {
+            offer("Draw String (hold)", T, &[0]);
+            offer("Melee Attack", O, &[1]);
+        }
+        LightBowgun | HeavyBowgun => {
+            // During recovery the gun may have no attack input at all.
+            if f.listed == 0 {
+                return Some([("", 0); 4]);
+            }
+            offer("Fire", O, &[4, 16]);
+            offer("Reload", T, &[5]);
+            if c.weapon == HeavyBowgun {
+                offer("Crouching Fire", T | O, &[9]);
+            }
+        }
+    }
+    recognized.then_some(hints)
+}
+
+pub const KEYBOARD: u8 = 0;
+pub const XBOX: u8 = 1;
+pub const PLAYSTATION: u8 = 2;
+pub const NINTENDO: u8 = 3;
+
+pub struct Input<'a> {
+    pub keys: &'a KeyboardPrompts,
+    pub device: u8,
+    pub mouse: bool,
+}
+
+impl Input<'_> {
+    fn label(&self, button: u32) -> &str {
+        let k = self.keys;
+        let (key, xbox, ps, nintendo) = match button {
+            T => (
+                if self.mouse { "LMB" } else { &k.triangle[..] },
+                "Y",
+                "Tri",
+                "X",
+            ),
+            O => (k.circle.as_str(), "B", "O", "A"),
+            X => (k.cross.as_str(), "A", "X", "B"),
+            S => (k.square.as_str(), "X", "Sq", "Y"),
+            R => (k.right_trigger.as_str(), "RB", "R1", "R"),
+            _ => (k.select.as_str(), "View", "Share", "-"),
+        };
+        match self.device {
+            PLAYSTATION => ps,
+            XBOX => xbox,
+            NINTENDO => nintendo,
+            _ => key,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Readout {
+    Gauge(&'static str, u8),
+    Charge(u8),
+    Ammo(&'static str, u8, u8),
+}
+
+fn readout(config: &LauncherConfig, c: Combat) -> Option<Readout> {
+    if !config.weapon_hud || !c.drawn {
+        return None;
+    }
+    match c.state {
+        WeaponState::Magazine {
+            loaded, capacity, ..
+        } if config.weapon_ammo => {
+            let name = if c.weapon == Gunlance {
+                "Shells"
+            } else {
+                "Ammo"
+            };
+            Some(Readout::Ammo(name, loaded, capacity))
+        }
+        WeaponState::Charging { level } if config.weapon_gauges => Some(Readout::Charge(level)),
+        _ if config.weapon_gauges => {
+            let name = match c.weapon {
+                LongSword => "Spirit",
+                DualBlades => "Demon",
+                SwitchAxe => "Switch",
+                _ => return None,
+            };
+            Some(Readout::Gauge(name, c.gauge?))
+        }
+        _ => None,
+    }
+}
+
+fn paint_readout(p: &Painter, status: Readout, end: egui::Pos2, line: f32, opacity: f32) {
+    let gold = Color32::from_rgb(255, 210, 112);
+    let mint = Color32::from_rgb(110, 234, 201);
+    let red = Color32::from_rgb(255, 140, 118);
+    let (name, value, fill, color) = match status {
+        Readout::Ammo(_, _, 0) => ("Ammo", "None".to_string(), None, red),
+        Readout::Ammo(label, loaded, capacity) => (
+            label,
+            format!("{loaded} / {capacity}"),
+            None,
+            if loaded == 0 { red } else { gold },
+        ),
+        Readout::Charge(level) => ("Charge", format!("Lv. {level}"), None, gold),
+        Readout::Gauge(label, percent) => (
+            label,
+            format!("{percent}%"),
+            Some(percent as f32 / 100.),
+            if percent == 100 { gold } else { mint },
+        ),
+    };
+    let tint = |c: Color32| c.gamma_multiply(opacity);
+    let width = line * if fill.is_some() { 10.4 } else { 6.8 };
+    let panel = Rect::from_min_size(end - vec2(width, line * 0.5), vec2(width, line));
+    p.rect_filled(panel, 3., tint(Color32::from_black_alpha(184)));
+    let font = FontId::proportional(line * 0.69);
+    p.text(
+        panel.left_center() + vec2(line * 0.35, 0.),
+        Align2::LEFT_CENTER,
+        name,
+        font.clone(),
+        tint(Color32::WHITE),
+    );
+    p.text(
+        end - vec2(line * 0.35, 0.),
+        Align2::RIGHT_CENTER,
+        value,
+        font,
+        tint(color),
+    );
+    if let Some(ratio) = fill {
+        let track =
+            Rect::from_center_size(end - vec2(line * 5., 0.), vec2(line * 4.5, line * 0.24));
+        p.rect_filled(track, 2., tint(Color32::from_gray(74)));
+        if ratio > 0. {
+            p.rect_filled(
+                Rect::from_min_size(track.min, vec2(track.width() * ratio, track.height())),
+                2.,
+                tint(color),
+            );
+        }
+    }
+}
+
+// Paint onto the final viewport, after interpolation. Keep the guide clear
+// of the native clock and the map on the right side of the quest HUD.
+pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input: Input<'_>) {
+    if !config.weapon_hud {
+        return;
+    }
+    let p = p.with_clip_rect(rect);
+    let unit = rect.height().min(rect.width() * 0.5625);
+    let line = unit * 0.0305 * config.weapon_hud_percent.clamp(60, 150) as f32 / 100.;
+    let font = FontId::proportional(line * 0.78);
+    let key_font = FontId::proportional(line * 0.66);
+    let opacity = config.weapon_hud_opacity.clamp(20, 100) as f32 / 100.;
+    let tint = |c: Color32| c.gamma_multiply(opacity);
+    let ink = tint(Color32::WHITE);
+    let shadow = tint(Color32::from_black_alpha(210));
+    let right = rect.right() - unit * if line * 4. > unit * 0.13 { 0.20 } else { 0.03 };
+    let mut y = rect.top() + unit * 0.014 + line * 0.5;
+    // Anchor the readout below all four slots so combo changes never
+    // move it. Inset just this row where it would meet the minimap.
+    if let Some(status) = readout(config, c) {
+        let cy = if config.weapon_hints {
+            y + line * 4.2
+        } else {
+            y
+        };
+        let x = if cy + line * 0.5 > rect.top() + unit * 0.15 {
+            rect.right() - unit * 0.20
+        } else {
+            right
+        };
+        paint_readout(&p, status, pos2(x, cy), line, opacity);
+    }
+    if !config.weapon_hints {
+        return;
+    }
+    for (name, mask) in moves(c) {
+        if mask == 0 {
+            continue;
+        }
+        let mut x = right;
+        let mut first = true;
+        for button in [O, T, X, S, R, SELECT] {
+            if mask & button == 0 {
+                continue;
+            }
+            if !first {
+                x -= line * 0.43;
+                p.text(
+                    pos2(x, y + 1.),
+                    Align2::CENTER_CENTER,
+                    "+",
+                    font.clone(),
+                    shadow,
+                );
+                p.text(pos2(x, y), Align2::CENTER_CENTER, "+", font.clone(), ink);
+                x -= line * 0.43;
+            }
+            first = false;
+            let label = input.label(button);
+            let held = c.buttons & button != 0;
+            let color = if held {
+                Color32::from_rgb(255, 213, 121)
+            } else {
+                match (input.device, button) {
+                    (XBOX, T) => Color32::from_rgb(255, 215, 90),
+                    (XBOX, O) | (PLAYSTATION, O) => Color32::from_rgb(255, 139, 119),
+                    (XBOX, X) | (PLAYSTATION, T) => Color32::from_rgb(118, 235, 185),
+                    (XBOX, S) | (PLAYSTATION, X) => Color32::from_rgb(132, 201, 255),
+                    (PLAYSTATION, S) => Color32::from_rgb(255, 160, 214),
+                    _ => Color32::from_rgb(237, 233, 215),
+                }
+            };
+            let symbol = input.device == PLAYSTATION && matches!(button, T | O | S | X);
+            let key = p.layout_no_wrap(
+                if symbol {
+                    String::new()
+                } else {
+                    label.to_owned()
+                },
+                key_font.clone(),
+                tint(color),
+            );
+            let width = (key.size().x + line * 0.47).max(line * 0.9);
+            let cap = Rect::from_center_size(pos2(x - width / 2., y), vec2(width, line * 0.87));
+            let radius = if input.device != KEYBOARD && width <= line {
+                line / 2.
+            } else {
+                line * 0.21
+            };
+            p.rect_filled(cap.translate(vec2(0., 1.)), radius, shadow);
+            p.rect(
+                cap,
+                radius,
+                tint(if held {
+                    Color32::from_rgb(86, 55, 16)
+                } else {
+                    Color32::from_black_alpha(165)
+                }),
+                Stroke::new((line * 0.055).max(0.8), tint(color)),
+                StrokeKind::Inside,
+            );
+            if symbol {
+                let at = cap.center();
+                let r = line * 0.23;
+                let stroke = Stroke::new((line * 0.08).max(1.), tint(color));
+                match button {
+                    T => {
+                        p.add(egui::Shape::closed_line(
+                            vec![
+                                at + vec2(0., -r),
+                                at + vec2(r, r * 0.75),
+                                at + vec2(-r, r * 0.75),
+                            ],
+                            stroke,
+                        ));
+                    }
+                    O => {
+                        p.circle_stroke(at, r, stroke);
+                    }
+                    S => {
+                        p.rect_stroke(
+                            Rect::from_center_size(at, vec2(r, r) * 1.8),
+                            0.,
+                            stroke,
+                            StrokeKind::Middle,
+                        );
+                    }
+                    _ => {
+                        for sign in [-1., 1.] {
+                            let d = vec2(sign * r, r) * 0.8;
+                            p.line_segment([at - d, at + d], stroke);
+                        }
+                    }
+                }
+            } else {
+                p.galley(cap.center() - key.size() * 0.5, key, ink);
+            }
+            x -= width;
+        }
+        let pos = pos2(x - line * 0.35, y);
+        let edge = (line * 0.06).max(0.75);
+        let text = p.layout_no_wrap(name.to_owned(), font.clone(), Color32::PLACEHOLDER);
+        let origin = pos - vec2(text.size().x, text.size().y * 0.5);
+        for d in [
+            vec2(-edge, 0.),
+            vec2(edge, 0.),
+            vec2(0., -edge),
+            vec2(0., edge),
+        ] {
+            p.galley(origin + d, text.clone(), shadow);
+        }
+        p.galley(origin, text, ink);
+        y += line;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{KeyBindings, ResolvedKeyBindings};
+    use psp_hle::weapon::{Followups, Weapon};
+    const ALL: [Weapon; 12] = [
+        GreatSword,
+        SwordShield,
+        Hammer,
+        Lance,
+        HeavyBowgun,
+        LightBowgun,
+        LongSword,
+        SwitchAxe,
+        Gunlance,
+        Bow,
+        DualBlades,
+        HuntingHorn,
+    ];
+    fn combat(weapon: Weapon) -> Combat {
+        Combat {
+            weapon,
+            drawn: true,
+            buttons: 0,
+            moving: false,
+            followups: None,
+            state: WeaponState::Unknown,
+            gauge: None,
+        }
+    }
+
+    #[test]
+    fn all_profiles_render_at_window_and_hd_sizes() {
+        let ctx = egui::Context::default();
+        let keys = ResolvedKeyBindings::from_config(&KeyBindings::default()).keyboard_prompts();
+        for w in ALL {
+            let c = combat(w);
+            assert!(moves(c).iter().all(|(name, b)| !name.is_empty() && *b != 0));
+            let sheathed = Combat { drawn: false, ..c };
+            assert!(moves(sheathed)[0].0.starts_with("Draw "));
+            for (width, device, state) in [
+                (960., KEYBOARD, c),
+                (1920., PLAYSTATION, Combat { buttons: R, ..c }),
+                (480., XBOX, sheathed),
+                (1280., NINTENDO, c),
+            ] {
+                let rect = Rect::from_min_size(pos2(0., 0.), vec2(width, width * 0.5625));
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let painter = ctx.layer_painter(egui::LayerId::background());
+                        paint(
+                            &painter,
+                            rect,
+                            &LauncherConfig::default(),
+                            state,
+                            Input {
+                                keys: &keys,
+                                device,
+                                mouse: true,
+                            },
+                        );
+                    },
+                );
+                assert!(!out.shapes.is_empty());
+                for shape in out.shapes {
+                    let b = shape.shape.visual_bounding_rect();
+                    assert!(
+                        b.left() >= rect.center().x
+                            && b.right() <= rect.right()
+                            && b.top() >= 0.
+                            && b.bottom() < rect.height() * 0.15,
+                        "{w:?} {b:?}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn readouts_are_independent_of_move_hints_and_each_other() {
+        let mut config = LauncherConfig::default();
+        config.weapon_hints = false;
+        let mut c = combat(LongSword);
+        c.gauge = Some(75);
+        assert_eq!(readout(&config, c), Some(Readout::Gauge("Spirit", 75)));
+        c.drawn = false;
+        assert_eq!(readout(&config, c), None);
+        config.weapon_gauges = false;
+        c.drawn = true;
+        assert_eq!(readout(&config, c), None);
+        c = combat(Gunlance);
+        c.state = WeaponState::Magazine {
+            loaded: 2,
+            capacity: 5,
+            can_reload: true,
+        };
+        assert_eq!(readout(&config, c), Some(Readout::Ammo("Shells", 2, 5)));
+        config.weapon_ammo = false;
+        assert_eq!(readout(&config, c), None);
+        config.weapon_gauges = true;
+        c = combat(Hammer);
+        c.state = WeaponState::Charging { level: 2 };
+        assert_eq!(readout(&config, c), Some(Readout::Charge(2)));
+        config.weapon_hud = false;
+        assert_eq!(readout(&config, c), None);
+    }
+
+    #[test]
+    fn modes_and_ammo_update_the_actual_prompts() {
+        use WeaponState::*;
+        let hints = |weapon, state| {
+            moves(Combat {
+                state,
+                ..combat(weapon)
+            })
+        };
+        assert_eq!(
+            hints(
+                DualBlades,
+                Blades {
+                    demon: true,
+                    archdemon: false
+                }
+            )[2],
+            ("Demon Dance", T | O)
+        );
+        assert_eq!(
+            hints(
+                DualBlades,
+                Blades {
+                    demon: false,
+                    archdemon: false
+                }
+            )[2],
+            ("Lunge", T | O)
+        );
+        for (sword, gauge, label) in [
+            (true, 32, "Morph to Axe"),
+            (false, 41, "Reload"),
+            (false, 42, "Morph to Sword"),
+        ] {
+            assert_eq!(hints(SwitchAxe, Axe { sword, gauge })[3], (label, R));
+        }
+        assert_eq!(hints(Bow, Charging { level: 2 })[1].1, 0);
+        assert_eq!(hints(Bow, Charging { level: 3 })[1].1, T | O);
+        let empty = Magazine {
+            capacity: 5,
+            loaded: 0,
+            can_reload: true,
+        };
+        let full = Magazine {
+            capacity: 5,
+            loaded: 5,
+            can_reload: false,
+        };
+        assert_eq!(hints(Gunlance, empty)[1], ("Reload", R | O));
+        assert_eq!(hints(Gunlance, full)[1], ("Shell", O));
+        for weapon in [LightBowgun, HeavyBowgun] {
+            assert_eq!(hints(weapon, empty)[0].1, 0);
+            assert_eq!(hints(weapon, full)[0].1, O);
+            assert_eq!(hints(weapon, full)[1].1, 0);
+            let mut c = combat(weapon);
+            c.followups = Some(Followups {
+                listed: 16,
+                open: 16,
+            });
+            c.state = empty;
+            assert!(moves(c).iter().all(|h| h.1 == 0));
+        }
+    }
+
+    #[test]
+    fn only_open_commands_use_the_active_weapon_profile() {
+        for (weapon, id, input) in [
+            (GreatSword, 8, T | O),
+            (SwordShield, 14, T),
+            (Hammer, 2, T),
+            (Lance, 10, R | O),
+            (HeavyBowgun, 16, O),
+            (LightBowgun, 4, O),
+            (LongSword, 9, R),
+            (SwitchAxe, 11, O),
+            (Gunlance, 16, T),
+            (Bow, 0, T),
+            (DualBlades, 5, R),
+            (HuntingHorn, 6, R),
+        ] {
+            let mut c = combat(weapon);
+            for open in [false, true, false] {
+                c.followups = Some(Followups {
+                    listed: 1 << id,
+                    open: if open { 1 << id } else { 0 },
+                });
+                assert_eq!(
+                    moves(c).map(|h| h.1),
+                    [if open { input } else { 0 }, 0, 0, 0],
+                    "{weapon:?}"
+                );
+            }
+            c.followups = Some(Followups {
+                listed: 1 << 60,
+                open: 1 << 60,
+            });
+            assert_eq!(moves(c), moves(combat(weapon)));
+        }
+    }
+
+    #[test]
+    fn remaps_and_followups_use_actual_input() {
+        let mut bindings = KeyBindings::default();
+        bindings
+            .bindings
+            .insert("Triangle (Attack)".into(), "K".into());
+        let keys = ResolvedKeyBindings::from_config(&bindings).keyboard_prompts();
+        let mut input = Input {
+            keys: &keys,
+            device: KEYBOARD,
+            mouse: false,
+        };
+        assert_eq!(input.label(T), "K");
+        input.mouse = true;
+        assert_eq!(input.label(T), "LMB");
+        input.device = XBOX;
+        assert_eq!(input.label(T), "Y");
+        let mut c = combat(LongSword);
+        c.followups = Some(Followups {
+            listed: 1 << 2,
+            open: 1 << 2,
+        });
+        assert_eq!(moves(c).map(|h| h.1), [O, 0, 0, 0]);
+        assert_eq!(
+            moves(Combat {
+                buttons: R,
+                ..combat(Gunlance)
+            })[2]
+                .1,
+            T | O | R
+        );
+        assert_eq!(
+            moves(Combat {
+                buttons: T,
+                ..combat(Bow)
+            })[1]
+                .1,
+            T | O
+        );
+    }
+}

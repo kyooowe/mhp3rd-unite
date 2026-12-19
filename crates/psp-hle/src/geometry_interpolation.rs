@@ -38,6 +38,8 @@ pub struct GeometryFrame {
 // survive between calls, never references to frames or GPU resources.
 #[derive(Default)]
 struct MatchScratch {
+    matched_world: Vec<bool>,
+    seams: FxHashMap<[u32; 4], usize>,
     indices: FxHashMap<MotionKey, usize>,
     previous: Vec<usize>,
     old_links: Vec<usize>,
@@ -195,6 +197,8 @@ impl GeometryFrame {
         // The first new index owns both chains. The common one-to-one case
         // needs no separate group or per-key heap allocation.
         let MatchScratch {
+            matched_world,
+            seams,
             indices,
             previous,
             old_links,
@@ -235,6 +239,10 @@ impl GeometryFrame {
         // and unmatched geometry, then replace only accepted triangles.
         self.destinations
             .extend(self.vertices.chunks_exact(WORDS_PER_VERTEX).map(projected));
+        if world {
+            matched_world.clear();
+            matched_world.resize(self.keys.len(), false);
+        }
         let mut matched = 0usize;
         let mut moving = false;
         for (new, &old) in previous.iter().enumerate() {
@@ -248,6 +256,9 @@ impl GeometryFrame {
                 let start = &mut self.destinations[old * 3..old * 3 + 3];
                 if motion_score(start, &target, 0.45, 0.15).is_some() {
                     matched += 1;
+                    if world {
+                        matched_world[old] = true;
+                    }
                     moving |= apply_motion(start, target);
                 }
                 continue;
@@ -287,6 +298,9 @@ impl GeometryFrame {
                     used_prev[pi] = true;
                     used_next[ni] = true;
                     matched += 1;
+                    if world {
+                        matched_world[old] = true;
+                    }
                     let start = &mut self.destinations[old * 3..old * 3 + 3];
                     moving |= apply_motion(start, targets[ni].expect("scored triangle"));
                 }
@@ -296,8 +310,43 @@ impl GeometryFrame {
             self.destinations.clear();
             return false;
         }
+        if world {
+            self.join_world_seams(matched_world, seams);
+        }
         self.pair_id = NEXT_PAIR.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    // Culling can drop one side of an edge. Repeated geometry can also
+    // match neighboring triangles to different instances during a fast pan.
+    // Assign one destination per exact clip-space position, including depth
+    // and W. Only positions are shared, never UVs, colors or HUD vertices.
+    fn join_world_seams(&mut self, matched: &[bool], seams: &mut FxHashMap<[u32; 4], usize>) {
+        let position = |i: usize| {
+            let base = i * WORDS_PER_VERTEX;
+            std::array::from_fn(|j| self.vertices[base + j])
+        };
+        seams.clear();
+        for (tri, &accepted) in matched.iter().enumerate() {
+            if !accepted {
+                continue;
+            }
+            for i in tri * 3..tri * 3 + 3 {
+                let first = *seams.entry(position(i)).or_insert(i);
+                self.destinations[i].position = self.destinations[first].position;
+            }
+        }
+        // An unmatched corner can inherit motion but must never anchor it.
+        for (tri, key) in self.keys.iter().enumerate() {
+            if matched[tri] || !matches!(key, Some(MotionKey::World(_))) {
+                continue;
+            }
+            for i in tri * 3..tri * 3 + 3 {
+                if let Some(&first) = seams.get(&position(i)) {
+                    self.destinations[i].position = self.destinations[first].position;
+                }
+            }
+        }
     }
 }
 
@@ -430,6 +479,64 @@ mod tests {
         cut.keys[1] = Some(MotionKey::World(2));
         assert!(!frame.match_next(&cut));
         assert!(frame.destinations.is_empty());
+    }
+
+    #[test]
+    fn world_seams_share_motion_without_moving_hud_or_other_depths() {
+        let make_frame = |shift: f32| {
+            let mut frame = GeometryFrame::new(extent(480, 272), (0, 512));
+            frame.passes.push(ReplayPass {
+                color_clear: None,
+                depth_clear: None,
+                vertices_end: 9,
+                draws: Vec::new(),
+            });
+            frame.keys.extend([
+                Some(MotionKey::World(1)),
+                Some(MotionKey::World(if shift == 0.0 { 2 } else { 3 })),
+                Some(MotionKey::Screen(1)),
+            ]);
+            for tri in 0..3 {
+                for (v, (x, y)) in [(0.0f32, 0.0f32), (0.1, 0.0), (0.0, 0.1)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let offset = if tri == 0 { shift } else { 0.0 };
+                    let depth = if tri == 1 && v == 2 { 0.7f32 } else { 0.5 };
+                    frame.vertices.extend([
+                        (x + offset).to_bits(),
+                        (y - offset).to_bits(),
+                        depth.to_bits(),
+                        1.0f32.to_bits(),
+                        (tri as f32).to_bits(),
+                        0,
+                        0xffff_ffff - tri,
+                        0,
+                        0,
+                    ]);
+                }
+            }
+            frame
+        };
+        let mut frame = make_frame(0.0);
+        assert!(frame.match_next(&make_frame(0.2)));
+        let dst = &frame.destinations;
+        for i in 0..2 {
+            assert_eq!(dst[i + 3].position, dst[i].position);
+            assert_eq!(dst[i + 3].uv, [1.0, 0.0]);
+            assert_eq!(dst[i + 3].color, 0xffff_fffe);
+        }
+        assert_eq!(dst[5].position, [0.0, 0.1, 0.7, 1.0]);
+        assert_eq!(dst[6].position, [0.0, 0.0, 0.5, 1.0]);
+
+        // Both triangles match, but only the first has moved in the new pose.
+        let mut next = make_frame(0.2);
+        next.keys[1] = frame.keys[1];
+        assert!(frame.match_next(&next));
+        let dst = &frame.destinations;
+        assert_eq!(dst[0].position, [0.2, -0.2, 0.5, 1.0]);
+        assert_eq!(dst[3].position, dst[0].position);
+        assert_eq!(dst[4].position, dst[1].position);
     }
 
     #[test]

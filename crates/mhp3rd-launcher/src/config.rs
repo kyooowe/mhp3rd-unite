@@ -144,6 +144,18 @@ pub struct LauncherConfig {
     pub vulkan: bool,
     pub fps_target: FpsTarget,
     pub aspect_ratio: AspectRatio,
+    pub item_hud_percent: u8,
+    pub status_hud_percent: u8,
+    pub map_hud_percent: u8,
+    pub select_box_hud_percent: u8,
+    pub weapon_hud: bool,
+    pub weapon_hints: bool,
+    pub weapon_gauges: bool,
+    pub weapon_ammo: bool,
+    pub weapon_hud_percent: u8,
+    pub weapon_hud_opacity: u8,
+    pub mouse_camera: bool,
+    pub mouse_sensitivity: f32,
     pub right_stick_camera: bool,
     pub target_camera_lock: bool,
     pub master_volume: f32,
@@ -170,6 +182,18 @@ impl Default for LauncherConfig {
             vulkan: true,
             fps_target: FpsTarget::Fps60,
             aspect_ratio: AspectRatio::Native16x9,
+            item_hud_percent: 50,
+            status_hud_percent: 50,
+            map_hud_percent: 50,
+            select_box_hud_percent: 50,
+            weapon_hud: true,
+            weapon_hints: true,
+            weapon_gauges: true,
+            weapon_ammo: true,
+            weapon_hud_percent: 100,
+            weapon_hud_opacity: 95,
+            mouse_camera: true,
+            mouse_sensitivity: 0.1,
             right_stick_camera: true,
             target_camera_lock: true,
             master_volume: 1.0,
@@ -213,5 +237,39 @@ impl LauncherConfig {
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         fs::write(path, text).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LauncherConfig;
+
+    #[test]
+    fn hud_sizes_default_to_half_and_save_independently() {
+        let mut cfg: LauncherConfig = toml::from_str("resolution_scale = 2").unwrap();
+        assert_eq!(
+            (
+                cfg.item_hud_percent,
+                cfg.status_hud_percent,
+                cfg.map_hud_percent,
+                cfg.select_box_hud_percent
+            ),
+            (50, 50, 50, 50)
+        );
+        cfg.item_hud_percent = 100;
+        cfg.status_hud_percent = 75;
+        cfg.map_hud_percent = 65;
+        cfg.select_box_hud_percent = 80;
+        let saved = toml::to_string(&cfg).unwrap();
+        let loaded: LauncherConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(
+            (
+                loaded.item_hud_percent,
+                loaded.status_hud_percent,
+                loaded.map_hud_percent,
+                loaded.select_box_hud_percent
+            ),
+            (100, 75, 65, 80)
+        );
     }
 }
