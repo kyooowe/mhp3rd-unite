@@ -55,9 +55,6 @@ fn moves(c: Combat) -> [Hint; 4] {
             _ => {}
         }
     }
-    if let Some(hints) = timed_moves(c) {
-        return hints;
-    }
     let r = c.buttons & R != 0;
     let empty = matches!(c.state, WeaponState::Magazine { loaded: 0, .. });
     let can_reload = !matches!(
@@ -233,16 +230,95 @@ fn axe_morph(state: WeaponState) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GuideRow {
+    hint: Hint,
+    available: bool,
+    combo: bool,
+}
+
+fn guide_rows(c: Combat) -> [GuideRow; 4] {
+    let normal = |hint| GuideRow {
+        hint,
+        available: true,
+        combo: false,
+    };
+    if !c.drawn {
+        return moves(c).map(normal);
+    }
+    // Keep a complete set of slots even when ammo or charge gates an input.
+    let neutral = Combat {
+        buttons: 0,
+        followups: None,
+        state: match c.state {
+            WeaponState::Magazine { .. } | WeaponState::Charging { .. } => WeaponState::Unknown,
+            state => state,
+        },
+        ..c
+    };
+    let mut slots = moves(neutral);
+    let charging = matches!(c.state, WeaponState::Charging { .. })
+        && (matches!(c.weapon, Hammer | Bow) || (c.weapon == GreatSword && c.buttons & T != 0));
+    if !charging {
+        if let Some(rows) = timed_rows(c, slots) {
+            return rows;
+        }
+    }
+    let active = moves(c);
+    match c.weapon {
+        Bow if charging || c.buttons & T != 0 => {
+            slots[1] = ("Cancel", X);
+            slots[2] = ("Arc Shot", T | O);
+        }
+        GreatSword if !charging && c.buttons & R != 0 => {
+            slots = [active[0], active[2], active[3], active[1]];
+        }
+        SwordShield | Lance | Gunlance if c.buttons & R != 0 => {
+            slots = moves(Combat {
+                buttons: R,
+                ..neutral
+            });
+        }
+        Gunlance => slots[1] = active[1],
+        _ => {}
+    }
+    slots.map(|hint| match active.iter().find(|h| h.1 == hint.1) {
+        Some(&action) => normal(action),
+        None => GuideRow {
+            hint,
+            available: false,
+            combo: false,
+        },
+    })
+}
+
 // Command IDs come from the hunter's per-weapon input flags. A motion can
 // accept several IDs for one button (direction, stance or combo stage).
 // Keep the normal guide for motions with no recognized attack windows.
-fn timed_moves(c: Combat) -> Option<[Hint; 4]> {
+fn timed_rows(c: Combat, slots: [Hint; 4]) -> Option<[GuideRow; 4]> {
     let f = c.followups?;
-    let mut hints = [("", 0); 4];
+    let mut rows = slots.map(|hint| GuideRow {
+        hint,
+        available: false,
+        combo: false,
+    });
     let mut recognized = false;
-    let mut slots = hints.iter_mut();
     let mut offer = |name: &'static str, buttons, ids: &[u8]| {
-        recognized |= ids.iter().any(|id| f.listed & (1u64 << id) != 0);
+        if !ids.iter().any(|id| f.listed & (1u64 << id) != 0) {
+            return;
+        }
+        recognized = true;
+        // Counter Thrust occupies the guard slot. All other follow-ups
+        // keep their usual button, even before their input window opens.
+        let key = if c.weapon == Lance && buttons == R | O {
+            R
+        } else {
+            buttons
+        };
+        let Some(index) = slots.iter().position(|h| h.1 == key) else {
+            return;
+        };
+        let row = &mut rows[index];
         let blocked = match c.state {
             WeaponState::Magazine { loaded: 0, .. } if buttons == O => true,
             WeaponState::Magazine {
@@ -250,10 +326,14 @@ fn timed_moves(c: Combat) -> Option<[Hint; 4]> {
             } if buttons == T && matches!(c.weapon, LightBowgun | HeavyBowgun) => true,
             _ => false,
         };
-        if !blocked && f.available(ids) {
-            if let Some(slot) = slots.next() {
-                *slot = (name, buttons);
-            }
+        // Multiple actions can share a button. Prefer an open action.
+        let available = !blocked && f.available(ids);
+        if !row.combo || (!row.available && available) {
+            *row = GuideRow {
+                hint: (name, buttons),
+                available,
+                combo: true,
+            };
         }
     };
     match c.weapon {
@@ -331,7 +411,7 @@ fn timed_moves(c: Combat) -> Option<[Hint; 4]> {
         LightBowgun | HeavyBowgun => {
             // During recovery the gun may have no attack input at all.
             if f.listed == 0 {
-                return Some([("", 0); 4]);
+                return Some(rows);
             }
             offer("Fire", O, &[4, 16]);
             offer("Reload", T, &[5]);
@@ -340,7 +420,7 @@ fn timed_moves(c: Combat) -> Option<[Hint; 4]> {
             }
         }
     }
-    recognized.then_some(hints)
+    recognized.then_some(rows)
 }
 
 pub const KEYBOARD: u8 = 0;
@@ -480,10 +560,15 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
     let font = FontId::proportional(line * 0.78);
     let key_font = FontId::proportional(line * 0.66);
     let opacity = config.weapon_hud_opacity.clamp(20, 100) as f32 / 100.;
-    let tint = |c: Color32| c.gamma_multiply(opacity);
-    let ink = tint(Color32::WHITE);
-    let shadow = tint(Color32::from_black_alpha(210));
-    let right = rect.right() - unit * if line * 4. > unit * 0.13 { 0.20 } else { 0.03 };
+    // Reserve the map's scaled width for rows extending below its top edge.
+    let map_inset =
+        unit * (12. + 128. * config.map_hud_percent.clamp(50, 100) as f32 / 100.) / 272.;
+    let right = rect.right()
+        - if line * 4. > unit * 0.13 {
+            map_inset
+        } else {
+            unit * 0.03
+        };
     let mut y = rect.top() + unit * 0.014 + line * 0.5;
     // Anchor the readout below all four slots so combo changes never
     // move it. Inset just this row where it would meet the minimap.
@@ -494,7 +579,7 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
             y
         };
         let x = if cy + line * 0.5 > rect.top() + unit * 0.15 {
-            rect.right() - unit * 0.20
+            rect.right() - map_inset
         } else {
             right
         };
@@ -503,10 +588,20 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
     if !config.weapon_hints {
         return;
     }
-    for (name, mask) in moves(c) {
-        if mask == 0 {
-            continue;
-        }
+    for (index, row) in guide_rows(c).into_iter().enumerate() {
+        let (name, mask) = row.hint;
+        let id = egui::Id::new(("weapon_hint", c.weapon as u8, c.drawn, index));
+        let brightness = p.ctx().animate_bool_with_time(id, row.available, 0.09);
+        let gold =
+            p.ctx()
+                .animate_bool_with_time(id.with("combo"), row.combo && row.available, 0.09);
+        let tint = |c: Color32| c.gamma_multiply(opacity * (0.52 + 0.48 * brightness));
+        let ink = tint(Color32::from_rgb(
+            255,
+            255 - (36. * gold) as u8,
+            255 - (119. * gold) as u8,
+        ));
+        let shadow = tint(Color32::from_black_alpha(210));
         let mut x = right;
         let mut first = true;
         for button in [O, T, X, S, R, SELECT] {
@@ -527,7 +622,7 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
             }
             first = false;
             let label = input.label(button);
-            let held = c.buttons & button != 0;
+            let held = row.available && c.buttons & button != 0;
             let color = if held {
                 Color32::from_rgb(255, 213, 121)
             } else {
@@ -794,7 +889,7 @@ mod tests {
                 open: 16,
             });
             c.state = empty;
-            assert!(moves(c).iter().all(|h| h.1 == 0));
+            assert!(guide_rows(c).iter().all(|row| !row.available));
         }
     }
 
@@ -815,14 +910,23 @@ mod tests {
             (HuntingHorn, 6, R),
         ] {
             let mut c = combat(weapon);
+            let mut previous = None;
             for open in [false, true, false] {
                 c.followups = Some(Followups {
                     listed: 1 << id,
                     open: if open { 1 << id } else { 0 },
                 });
+                let rows = guide_rows(c);
+                let layout = rows.map(|r| r.hint);
+                assert!(layout.iter().all(|h| h.1 != 0 && !h.0.is_empty()));
+                assert_eq!(*previous.get_or_insert(layout), layout, "{weapon:?}");
                 assert_eq!(
-                    moves(c).map(|h| h.1),
-                    [if open { input } else { 0 }, 0, 0, 0],
+                    rows.iter().filter(|r| r.available).count(),
+                    usize::from(open)
+                );
+                assert!(
+                    rows.iter()
+                        .any(|r| r.combo && r.hint.1 == input && r.available == open),
                     "{weapon:?}"
                 );
             }
@@ -830,7 +934,28 @@ mod tests {
                 listed: 1 << 60,
                 open: 1 << 60,
             });
-            assert_eq!(moves(c), moves(combat(weapon)));
+            assert_eq!(guide_rows(c), guide_rows(combat(weapon)));
+        }
+    }
+
+    #[test]
+    fn recovery_and_charge_keep_four_slots() {
+        for weapon in [LightBowgun, HeavyBowgun] {
+            let mut c = combat(weapon);
+            c.followups = Some(Followups { listed: 0, open: 0 });
+            let rows = guide_rows(c);
+            assert_eq!(rows.map(|r| r.hint), moves(combat(weapon)));
+            assert!(rows.iter().all(|r| !r.available));
+        }
+        for weapon in [Hammer, GreatSword, Bow] {
+            let mut c = combat(weapon);
+            c.buttons = if weapon == Hammer { R } else { T };
+            c.state = WeaponState::Charging { level: 1 };
+            let rows = guide_rows(c);
+            assert!(rows.iter().all(|r| r.hint.1 != 0));
+            assert!(!rows[2].available || weapon == Hammer);
+            c.state = WeaponState::Charging { level: 3 };
+            assert_eq!(rows.map(|r| r.hint.1), guide_rows(c).map(|r| r.hint.1));
         }
     }
 
@@ -856,7 +981,10 @@ mod tests {
             listed: 1 << 2,
             open: 1 << 2,
         });
-        assert_eq!(moves(c).map(|h| h.1), [O, 0, 0, 0]);
+        assert_eq!(
+            guide_rows(c).map(|r| r.available),
+            [false, true, false, false]
+        );
         assert_eq!(
             moves(Combat {
                 buttons: R,

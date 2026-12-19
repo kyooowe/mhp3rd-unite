@@ -158,7 +158,7 @@ fn valid(p: u32, size: u32) -> bool {
 }
 
 // Identify the owner via the game's actor table, including in multiplayer.
-fn hunter(m: &PspMemory) -> Option<u32> {
+pub fn hunter(m: &PspMemory) -> Option<u32> {
     let table = m.read_u32(0x09fb_e794);
     if !valid(table, 32)
         || m.read_u32(0x088b_6b68) != 0x8c42_0008

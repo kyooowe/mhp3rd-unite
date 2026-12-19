@@ -1,0 +1,245 @@
+//! NPJB40001 only. All guest writes are confined to the disposable dev session.
+use super::{CpuState, FastBoot, PspMemory, GUEST_TASK_NAME_ADDR, TITLE_MENU_ROW_ADDR};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub struct DevSave(pub PathBuf);
+
+impl DevSave {
+    pub fn copy_from(source: &Path) -> io::Result<Self> {
+        let file = Path::new("ULJM05800/MHP3RD.BIN.runtime");
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("mhp3rd-amatsu-{}-{id}", std::process::id()));
+        fs::create_dir(&root)?;
+        let save = Self(root);
+        fs::create_dir(save.0.join("ULJM05800"))?;
+        if fs::copy(source.join(file), save.0.join(file))? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Empty character save",
+            ));
+        }
+        Ok(save)
+    }
+}
+
+impl Drop for DevSave {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const STAGE: u32 = 0x0a05_5ea0;
+const AMATSU: u16 = 10840;
+
+fn matches_at(m: &PspMemory, at: u32, name: &[u8]) -> bool {
+    name.iter()
+        .enumerate()
+        .all(|(i, b)| m.read_u8(at + i as u32) == *b)
+}
+fn ptr(m: &PspMemory, at: u32, len: u32) -> Option<u32> {
+    let p = m.read_u32(at);
+    (p % 4 == 0 && (0x0880_0000..=0x0c00_0000 - len).contains(&p)).then_some(p)
+}
+
+fn village(m: &PspMemory) -> Option<(u32, u32, u32)> {
+    if !matches_at(m, GUEST_TASK_NAME_ADDR, b"lobby_task.ovl\0")
+        || !matches_at(m, STAGE, b"P_v00a00")
+    {
+        return None;
+    }
+    let character = ptr(m, 0x08ab_3640, 0x6047a)?;
+    let next = ptr(m, 0x0a25_dd28, 0x2c)?;
+    let scene = ptr(m, 0x08ab_ae14, 0x24)?;
+    (m.read_u32(next) == 0 && m.read_u32(scene + 0x20) & 4 == 0).then_some((character, next, scene))
+}
+
+fn depart(m: &mut PspMemory, (character, next, scene): (u32, u32, u32)) {
+    // Request the game's own solo high-rank departure.
+    m.write_u16(character + 0x60472, AMATSU);
+    m.write_u8(character + 0x60478, 3);
+    m.write_u8(character + 0x60479, 0);
+    m.write_u32(next + 0x28, u32::MAX);
+    m.write_u32(next, 30);
+    m.write_u32(scene + 0x20, m.read_u32(scene + 0x20) | 4);
+}
+
+fn ready_hunter(m: &PspMemory) -> Option<u32> {
+    if !matches_at(m, GUEST_TASK_NAME_ADDR, b"game_task.ovl\0")
+        || !matches_at(m, STAGE, b"P_m13a00")
+        || !psp_hle::mouse_camera::gameplay(m)
+    {
+        return None;
+    }
+    let monster = ptr(m, 0x0a1b_0ae0, 0x248)?;
+    let hunter = psp_hle::weapon::hunter(m)?;
+    (m.read_u8(monster + 0x62) == 41
+        && m.read_u16(monster + 0x246) > 0
+        && (1..=150).contains(&m.read_u16(hunter + 0x246))
+        && m.read_u16(hunter + 0xbca) > 0)
+        .then_some(hunter)
+}
+
+fn buff(m: &mut PspMemory, a: u32) {
+    // Ancient Potion. Stamina uses six internal units per displayed point.
+    for off in [0x246, 0x286, 0x288] {
+        m.write_u16(a + off, 150);
+    }
+    m.write_u16(a + 0xbca, 900);
+    m.write_u32(a + 0x520, 900f32.to_bits());
+    // Mega Demondrug, Mega Armorskin and the two seed bonuses.
+    m.write_u8(a + 0xde9, 7);
+    m.write_u8(a + 0xdea, 25);
+    m.write_u8(a + 0xdeb, 10);
+    m.write_u32(a + 0xdec, 20f32.to_bits());
+    // Native 30 Hz timers for Mega Dash Juice, Cool/Hot Drink, Immunizer,
+    // Might Seed and Adamant Seed. Leave expiry and fainting to the game.
+    for (off, ticks) in [
+        (0xbbe, 10800),
+        (0xbc0, 18000),
+        (0xbc2, 18000),
+        (0xbc4, 9000),
+        (0xdf0, 5400),
+        (0xdf2, 5400),
+    ] {
+        m.write_u16(a + off, ticks);
+    }
+    for off in [0x14b4, 0x14b8] {
+        m.write_u16(a + off, m.read_u16(a + off) | 0x2630);
+    }
+}
+
+pub fn prepare(
+    cpu: &mut CpuState,
+    m: &mut PspMemory,
+    stop: &AtomicBool,
+) -> Result<(), &'static str> {
+    if !cpu.is_portable_3rd_hd() {
+        return Err("Dev Play requires NPJB40001.");
+    }
+    let mut boot = FastBoot::new(true);
+    let mut menu_frames = 0;
+    let mut village_frames = 0;
+    let mut departed = false;
+    let mut confirmed = false;
+    for _ in 0..9000 {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if !cpu.running || cpu.osk.request.is_some() {
+            break;
+        }
+        let (_, _, buttons, finished) = boot.begin_frame(m, cpu.is_playing_movie(), false, 0);
+        if finished {
+            cpu.disarm_opening_movie_skip();
+        }
+        cpu.ctrl_buttons = buttons;
+        if !boot.is_active() && !departed {
+            menu_frames += 1;
+            // Confirm Continue and the default hunter, never New Game.
+            if menu_frames >= 160 && menu_frames % 160 < 8 && !cpu.is_playing_movie() {
+                if matches_at(m, GUEST_TASK_NAME_ADDR, b"demo_task.ovl\0") && !confirmed {
+                    if m.read_u32(TITLE_MENU_ROW_ADDR) != 1 {
+                        return Err("Dev Play needs a saved hunter with Continue selected.");
+                    }
+                    cpu.ctrl_buttons = 0x2000;
+                } else if matches_at(m, GUEST_TASK_NAME_ADDR, b"cont_task.ovl\0") {
+                    confirmed = true;
+                    cpu.ctrl_buttons = 0x2000;
+                }
+            }
+            if let Some(scene) = village(m) {
+                // The lobby briefly reports ready during its entrance fade.
+                village_frames += 1;
+                if village_frames >= 850 {
+                    depart(m, scene);
+                    departed = true;
+                }
+            } else {
+                village_frames = 0;
+            }
+        }
+        cpu.ge.skip_render = true;
+        psp_hle::interp::run_frame(cpu, m, 1_500_000);
+        cpu.hle_logs.clear();
+        if departed {
+            if let Some(a) = ready_hunter(m) {
+                buff(m, a);
+                cpu.ctrl_buttons = 0;
+                cpu.ge.skip_render = false;
+                return Ok(());
+            }
+        }
+    }
+    Err("Dev Play could not start Amatsu. Check the saved hunter and game version.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_save_is_disposable_and_separate() {
+        let source = std::env::temp_dir().join(format!(
+            "amatsu-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&source).unwrap();
+        let original = DevSave(source);
+        assert!(DevSave::copy_from(&original.0).is_err());
+        let file = "ULJM05800/MHP3RD.BIN.runtime";
+        fs::create_dir(original.0.join("ULJM05800")).unwrap();
+        fs::write(original.0.join(file), b"original").unwrap();
+        let copy = DevSave::copy_from(&original.0).unwrap();
+        let path = copy.0.clone();
+        assert_eq!(fs::read(path.join(file)).unwrap(), b"original");
+        fs::write(path.join(file), b"temp").unwrap();
+        drop(copy);
+        assert!(!path.exists());
+        assert_eq!(fs::read(original.0.join(file)).unwrap(), b"original");
+    }
+
+    #[test]
+    fn departure_requires_idle_village_and_sets_high_rank_quest() {
+        let mut m = PspMemory::new();
+        let (player, next, scene) = (0x09000000, 0x09100000, 0x09200000);
+        m.write_u32(0x08ab_3640, player);
+        m.write_u32(0x0a25_dd28, next);
+        m.write_u32(0x08ab_ae14, scene);
+        assert_eq!(village(&m), None);
+        m.write_bytes(GUEST_TASK_NAME_ADDR, b"lobby_task.ovl\0");
+        m.write_bytes(STAGE, b"P_v00a00d.ovl\0");
+        let state = village(&m).unwrap();
+        depart(&mut m, state);
+        assert_eq!(m.read_u16(player + 0x60472), 10840);
+        assert_eq!(m.read_u8(player + 0x60478), 3);
+        assert_eq!(m.read_u32(next), 30);
+        assert_eq!(village(&m), None);
+        assert_eq!(ready_hunter(&m), None);
+    }
+
+    #[test]
+    fn preset_preserves_other_flags() {
+        let mut m = PspMemory::new();
+        let player = 0x096498d0;
+        m.write_u16(player + 0x14b4, 1);
+        buff(&mut m, player);
+        assert_eq!(m.read_u16(player + 0x246), 150);
+        assert_eq!(m.read_u16(player + 0xbca), 900);
+        assert_eq!(m.read_u16(player + 0x14b4), 0x2631);
+        assert_eq!(m.read_u16(player + 0xbbe), 10800);
+        assert_eq!(m.read_u16(player + 0xdf0), 5400);
+        assert_eq!(m.read_u16(player + 0xdf2), 5400);
+    }
+}

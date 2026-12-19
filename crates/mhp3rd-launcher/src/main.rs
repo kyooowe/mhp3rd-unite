@@ -1,4 +1,5 @@
 mod config;
+mod dev_play;
 mod frame_interpolation;
 mod mods;
 mod mouse;
@@ -68,6 +69,7 @@ struct SharedFramebuffer {
 
 struct RuntimeShared {
     prompt_device: AtomicU8,
+    dev_status: Mutex<Option<&'static str>>,
     direct_vulkan: bool,
     stop: AtomicBool,
     running: AtomicBool,
@@ -80,6 +82,7 @@ struct RuntimeShared {
     resolution_scale: AtomicU32,
     item_hud_percent: AtomicU8,
     status_hud_percent: AtomicU8,
+    buff_hud_percent: AtomicU8,
     map_hud_percent: AtomicU8,
     select_box_hud_percent: AtomicU8,
     adaptive_resolution: AtomicBool,
@@ -96,6 +99,7 @@ impl RuntimeShared {
     fn new(running: bool, resolution_scale: u32, frame_interval_us: u64) -> Self {
         Self {
             prompt_device: AtomicU8::new(weapon_hud::KEYBOARD),
+            dev_status: Mutex::new(None),
             direct_vulkan: false,
             stop: AtomicBool::new(false),
             running: AtomicBool::new(running),
@@ -108,6 +112,7 @@ impl RuntimeShared {
             resolution_scale: AtomicU32::new(resolution_scale),
             item_hud_percent: AtomicU8::new(100),
             status_hud_percent: AtomicU8::new(100),
+            buff_hud_percent: AtomicU8::new(100),
             map_hud_percent: AtomicU8::new(100),
             select_box_hud_percent: AtomicU8::new(100),
             adaptive_resolution: AtomicBool::new(false),
@@ -153,6 +158,7 @@ impl KeyboardTaps {
 }
 
 struct RuntimeSession {
+    dev: bool,
     shared: Arc<RuntimeShared>,
     worker: Option<JoinHandle<()>>,
     presentation: frame_interpolation::FrameInterpolation,
@@ -465,12 +471,23 @@ fn spawn_emulation_worker(
     mut cpu: CpuState,
     mut mem: PspMemory,
     shared: Arc<RuntimeShared>,
+    dev_save: Option<dev_play::DevSave>,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("psp-hle-emu".into())
         .spawn(move || {
             #[cfg(target_os = "windows")]
             let _timer_guard = win_timer::TimerPeriodGuard::enable_1ms();
+            // Keep the temporary save alive until the worker exits.
+            if dev_save.is_some() {
+                let result = dev_play::prepare(&mut cpu, &mut mem, &shared.stop);
+                *shared.dev_status.lock().unwrap() = result.err();
+                if result.is_err() {
+                    shared.running.store(false, Ordering::Relaxed);
+                    return;
+                }
+                shared.pending_tap_buttons.store(0, Ordering::Relaxed);
+            }
             let mut scratch_pixels: Vec<egui::Color32> = Vec::new();
             let mut previous_movie_picture = Vec::new();
             let mut last_vblank_at = Instant::now();
@@ -490,7 +507,7 @@ fn spawn_emulation_worker(
             let mut rendered_title_menu_row = 0;
             let mut keyboard_taps = KeyboardTaps::default();
             let mut resolution = RenderResolution::default();
-            let mut fast_boot = FastBoot::new(cpu.is_portable_3rd_hd());
+            let mut fast_boot = FastBoot::new(dev_save.is_none() && cpu.is_portable_3rd_hd());
 
             while !shared.stop.load(Ordering::Relaxed) && cpu.running {
                 if let Some(prompts) = shared
@@ -560,6 +577,8 @@ fn spawn_emulation_worker(
                     .set_item_hud_percent(shared.item_hud_percent.load(Ordering::Relaxed));
                 cpu.ge
                     .set_status_hud_percent(shared.status_hud_percent.load(Ordering::Relaxed));
+                cpu.ge
+                    .set_buff_hud_percent(shared.buff_hud_percent.load(Ordering::Relaxed));
                 cpu.ge
                     .set_map_hud_percent(shared.map_hud_percent.load(Ordering::Relaxed));
                 cpu.ge
@@ -1263,7 +1282,7 @@ impl LauncherApp {
         }
     }
 
-    fn boot_builtin_runtime(&mut self) {
+    fn boot_builtin_runtime(&mut self, dev: bool) {
         let Some(disc) = self.disc.as_ref() else {
             return;
         };
@@ -1324,7 +1343,19 @@ impl LauncherApp {
                         cpu.logging_enabled = false;
                         cpu.load_elf(&elf, &mut mem);
                         cpu.configure_disc(&disc_id);
-                        cpu.savedata_directory = Some(saves::savedata_dir());
+                        let dev_save = if dev {
+                            match dev_play::DevSave::copy_from(&saves::savedata_dir()) {
+                                Ok(save) => Some(save),
+                                Err(e) => {
+                                    self.error_msg = Some(format!("Dev Play requires a saved hunter. Could not copy the save ({e})."));
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        cpu.savedata_directory = Some(dev_save.as_ref()
+                            .map_or_else(saves::savedata_dir, |save| save.0.clone()));
                         cpu.ge
                             .set_keyboard_prompts(self.resolved_bindings.keyboard_prompts());
                         let mut display = None;
@@ -1373,12 +1404,18 @@ impl LauncherApp {
                         let frame_interval_us = self.config.fps_target.emulation_interval_us();
                         let mut shared = RuntimeShared::new(cpu.running, scale, frame_interval_us);
                         shared.direct_vulkan = display.is_some();
+                        if dev {
+                            *shared.dev_status.lock().unwrap() = Some("Dev Play - Loading Amatsu at Sacred Pinnacle...");
+                        }
                         shared
                             .item_hud_percent
                             .store(self.config.item_hud_percent, Ordering::Relaxed);
                         shared
                             .status_hud_percent
                             .store(self.config.status_hud_percent, Ordering::Relaxed);
+                        shared
+                            .buff_hud_percent
+                            .store(self.config.buff_hud_percent, Ordering::Relaxed);
                         shared
                             .map_hud_percent
                             .store(self.config.map_hud_percent, Ordering::Relaxed);
@@ -1396,8 +1433,9 @@ impl LauncherApp {
                             cpu.ge.geometry_presenter(),
                             display,
                         );
-                        let worker = spawn_emulation_worker(cpu, mem, Arc::clone(&shared));
+                        let worker = spawn_emulation_worker(cpu, mem, Arc::clone(&shared), dev_save);
                         self.runtime = Some(RuntimeSession {
+                            dev,
                             shared,
                             worker: Some(worker),
                             presentation,
@@ -1566,6 +1604,9 @@ impl LauncherApp {
             .status_hud_percent
             .store(self.config.status_hud_percent, Ordering::Relaxed);
         rt.shared
+            .buff_hud_percent
+            .store(self.config.buff_hud_percent, Ordering::Relaxed);
+        rt.shared
             .map_hud_percent
             .store(self.config.map_hud_percent, Ordering::Relaxed);
         rt.shared
@@ -1612,9 +1653,10 @@ impl LauncherApp {
             .fb
             .lock()
             .map_or([480 * scale as usize, 272 * scale as usize], |fb| fb.size);
+        let mode = if rt.dev { "Dev Play - Amatsu (temporary save)" } else { "Built-in Runtime" };
         let builder = egui::ViewportBuilder::default()
             .with_title(format!(
-                "MHP3rd Unite — Built-in Runtime ({render_width}×{render_height})"
+                "MHP3rd Unite — {mode} ({render_width}×{render_height})"
             ))
             .with_inner_size([initial_width, initial_height])
             .with_resizable(true);
@@ -1768,6 +1810,13 @@ impl LauncherApp {
                         }
                     };
                     let rect = egui::Rect::from_center_size(ui.max_rect().center(), size);
+                    if rt.dev {
+                        if let Some(status) = *rt.shared.dev_status.lock().unwrap() {
+                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, status,
+                                egui::FontId::proportional(16.), egui::Color32::WHITE);
+                            return;
+                        }
+                    }
                     mouse::viewport(
                         ctx,
                         &self.config,
@@ -1999,7 +2048,17 @@ impl LauncherApp {
                         .fill(egui::Color32::from_rgb(44, 96, 178))
                         .min_size(egui::vec2(inner_w, 40.0));
                         if ui.add(play_btn).clicked() {
-                            self.boot_builtin_runtime();
+                            self.boot_builtin_runtime(false);
+                        }
+                        ui.add_space(6.0);
+                        let dev_btn = egui::Button::new("Dev Play - Amatsu + Full Buffs")
+                            .min_size(egui::vec2(inner_w, 34.0));
+                        let supported = self.disc.as_ref().is_some_and(|d| d.disc_id.eq_ignore_ascii_case("NPJB40001"));
+                        if ui.add_enabled(supported, dev_btn)
+                            .on_hover_text("Start Sacred Pinnacle with the default saved hunter. Dev progress is discarded when you close the game.")
+                            .clicked()
+                        {
+                            self.boot_builtin_runtime(true);
                         }
 
                         if let Some((frac, ref label)) = self.extract_progress {
@@ -2265,6 +2324,7 @@ impl LauncherApp {
                         for (label, percent) in [
                             ("Item HUD Size", &mut self.config.item_hud_percent),
                             ("Status HUD Size", &mut self.config.status_hud_percent),
+                            ("Buff HUD Size", &mut self.config.buff_hud_percent),
                             ("Map HUD Size", &mut self.config.map_hud_percent),
                             ("Select Box HUD Size", &mut self.config.select_box_hud_percent),
                         ] {

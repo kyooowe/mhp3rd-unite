@@ -236,6 +236,7 @@ pub struct GeState {
     item_hud_percent: u8,
     item_hud_active: bool,
     status_hud_percent: u8,
+    buff_hud_percent: u8,
     status_hud_active: bool,
     map_hud_percent: u8,
     select_box_hud_percent: u8,
@@ -379,6 +380,7 @@ impl GeState {
             item_hud_percent: 100,
             item_hud_active: false,
             status_hud_percent: 100,
+            buff_hud_percent: 100,
             status_hud_active: false,
             map_hud_percent: 100,
             select_box_hud_percent: 100,
@@ -407,6 +409,10 @@ impl GeState {
 
     pub fn set_status_hud_percent(&mut self, percent: u8) {
         self.status_hud_percent = percent.clamp(50, 100);
+    }
+
+    pub fn set_buff_hud_percent(&mut self, percent: u8) {
+        self.buff_hud_percent = percent.clamp(50, 100);
     }
 
     pub fn set_map_hud_percent(&mut self, percent: u8) {
@@ -461,7 +467,11 @@ impl GeState {
             v.sz == 0.0
                 && v.sx >= 0.0
                 && v.sy >= 0.0
-                && ((v.sx <= 350.0 && v.sy <= 50.0) || (v.sx <= 112.0 && v.sy <= 152.0))
+                // Rations and health boosts extend the bar, fill and end cap
+                // past the normal 350px boundary. Only widen the gauge rows.
+                && ((v.sx <= 480.0 && (4.0..=19.0).contains(&v.sy))
+                    || (v.sx <= 350.0 && v.sy <= 50.0)
+                    || (v.sx <= 112.0 && v.sy <= 152.0))
         }) {
             for v in vertices {
                 (v.sx, v.sy) = self.status_hud_point(v.sx, v.sy);
@@ -471,6 +481,27 @@ impl GeState {
 
     fn hud_sprite_rect(&mut self, rect: [f32; 4], textured: bool) -> [f32; 4] {
         let [x0, y0, x1, y1] = rect;
+        // Effect slots start just beyond the 96px nameplate. The game
+        // cycles multiple effects through a slot. Move the origin with the
+        // nameplate but size the 12x16 icons and their 13px pitch together.
+        if self.status_hud_active
+            && textured
+            && !self.clear_mode
+            && self.vtype == 0x80011e
+            && (self.tex_width, self.tex_height) == (256, 256)
+            && (98.0..=150.0).contains(&x0)
+            && (x0 - 98.0) % 13.0 == 0.0
+            && (50.0..=136.0).contains(&y0)
+            && x1 - x0 == 12.0
+            && y1 - y0 == 16.0
+        {
+            let (left, top) = self.status_hud_point(98.0, 50.0);
+            let scale = self.buff_hud_percent as f32 / 100.0;
+            let pitch = self.buff_hud_percent.max(self.status_hud_percent) as f32 / 100.0;
+            let x = left + (x0 - 98.0) * scale;
+            let y = top + (y0 - 50.0) * pitch;
+            return [x, y, x + 12.0 * scale, y + 16.0 * scale];
+        }
         // Party icons and queued name glyphs use sprites instead of strips.
         if self.status_hud_percent < 100
             && self.status_hud_active
@@ -494,12 +525,11 @@ impl GeState {
         if let Some(scaled) = self.select_box_sprite_rect(rect, textured) {
             return scaled;
         }
-        self.item_label_rect(rect, textured)
+        self.item_sprite_rect(rect, textured)
     }
 
     fn is_map_hud_candidate(&self) -> bool {
-        self.map_hud_percent < 100
-            && self.quest_hud_context
+        self.quest_hud_context
             && !self.status_hud_active
             && !self.item_hud_active
             && self.vtype == 0x80011e
@@ -507,7 +537,9 @@ impl GeState {
     }
 
     fn map_hud_point(&self, x: f32, y: f32) -> (f32, f32) {
-        Self::scale_point_around(x, y, (476.0, 40.0), self.map_hud_percent)
+        // Keep the top of the map below the move guide as the map grows.
+        let (x, y) = Self::scale_point_around(x, y, (476.0, 20.0), self.map_hud_percent);
+        (x, y + 28.0)
     }
 
     fn scale_map_hud(&self, prim: u32, vertices: &mut [Vertex3D]) {
@@ -648,21 +680,27 @@ impl GeState {
         (465.0 + (x - 465.0) * scale, 270.0 + (y - 270.0) * scale)
     }
 
-    fn item_label_rect(&self, rect: [f32; 4], textured: bool) -> [f32; 4] {
+    fn item_sprite_rect(&self, rect: [f32; 4], textured: bool) -> [f32; 4] {
         let [x0, y0, x1, y1] = rect;
-        if self.item_hud_active
-            && textured
-            && !self.clear_mode
-            && x0 >= 321.0
-            && x1 <= 465.0
-            && y0 >= 251.0
-            && y1 <= 271.0
-            && (1.0..=16.0).contains(&(x1 - x0))
-            && (1.0..=18.0).contains(&(y1 - y0))
-        {
+        if !self.item_hud_active || !textured || self.clear_mode {
+            return rect;
+        }
+        let (w, h) = (x1 - x0, y1 - y0);
+        // The selected item and sliding neighbors are sprites, unlike the
+        // strips making up the wheel. Preserve fractional positions so the
+        // sprite center stays on the frame center at every HUD scale.
+        let icon = self.vtype == 0x80011e
+            && (self.tex_width, self.tex_height) == (256, 256)
+            && x0 >= 304.0 && x1 <= 480.0 && y0 >= 204.0 && y1 <= 252.0
+            && (20.0..=32.0).contains(&w) && w == h;
+        let label = x0 >= 321.0 && x1 <= 465.0 && y0 >= 251.0 && y1 <= 271.0;
+        let quantity = x0 >= 400.0 && x1 <= 422.0 && y0 >= 235.0 && y1 <= 254.0;
+        let glyph = (label || quantity) && (1.0..=16.0).contains(&w) && (1.0..=18.0).contains(&h);
+        if icon || glyph {
             let (x0, y0) = self.item_hud_point(x0, y0);
             let (x1, y1) = self.item_hud_point(x1, y1);
-            return [x0.round(), y0.round(), x1.round(), y1.round()];
+            let scaled = [x0, y0, x1, y1];
+            return if glyph { scaled.map(f32::round) } else { scaled };
         }
         rect
     }
@@ -5203,6 +5241,94 @@ mod tests {
     }
 
     #[test]
+    fn effect_slots_follow_nameplate_but_scale_independently() {
+        let mut ge = GeState::new();
+        ge.vtype = 0x80011e;
+        ge.tex_width = 256;
+        ge.tex_height = 256;
+        let effect = [111., 50., 123., 66.];
+        ge.set_buff_hud_percent(60);
+        assert_eq!(ge.hud_sprite_rect(effect, true), effect);
+        ge.status_hud_active = true;
+        for status in [50, 75, 100] {
+            ge.set_status_hud_percent(status);
+            let name = [19., 52., 24., 65.];
+            let label = ge.hud_sprite_rect(name, true);
+            for size in [50, 60, 85, 100] {
+                ge.set_buff_hud_percent(size);
+                let first = ge.hud_sprite_rect([98., 50., 110., 66.], true);
+                let second = ge.hud_sprite_rect(effect, true);
+                let next_row = ge.hud_sprite_rect([111., 67., 123., 83.], true);
+                assert_eq!((first[0], first[1]), ge.status_hud_point(98., 50.));
+                assert!(first[2] < second[0] && second[3] < next_row[1]);
+                let scale = size as f32 / 100.;
+                assert!((second[2] - second[0] - 12. * scale).abs() < 0.001);
+                assert!((second[3] - second[1] - 16. * scale).abs() < 0.001);
+                assert_eq!(ge.hud_sprite_rect(name, true), label);
+                assert_eq!(ge.hud_sprite_rect(effect, false), effect);
+            }
+        }
+    }
+
+    #[test]
+    fn boosted_stamina_and_health_keep_their_fill_and_end_cap_attached() {
+        let mut ge = GeState::new();
+        ge.vtype = 0x80011e;
+        ge.status_hud_active = true;
+        let vertex = |sx, sy| Vertex3D {
+            sx, sy, sz: 0., inv_w: 1., u: 0., v: 0., col: u32::MAX,
+        };
+        for percent in [50, 65, 85, 100] {
+            ge.set_status_hud_percent(percent);
+            for end in [330., 396., 462.] {
+                let mut strip = |left, top, right, bottom| {
+                    let mut quad = [
+                        vertex(left, top), vertex(right, top),
+                        vertex(left, bottom), vertex(right, bottom),
+                    ];
+                    ge.scale_status_hud(4, &mut quad);
+                    quad
+                };
+                let frame = strip(66., 11., end, 19.);
+                let fill = strip(66., 13., end, 15.);
+                let cap = strip(end, 12., end + 16., 19.);
+                let health = strip(66., 4., end, 12.);
+                let other = strip(390., 25., 410., 45.);
+                assert_eq!(frame[0].sx, ge.status_hud_point(66., 11.).0);
+                assert_eq!(frame[3].sx, fill[3].sx);
+                assert_eq!(frame[3].sx, cap[0].sx);
+                assert_eq!(frame[3].sy, cap[3].sy);
+                assert_eq!(frame[3].sx, health[3].sx);
+                assert_eq!(cap[3].sx, ge.status_hud_point(end + 16., 19.).0);
+                assert_eq!(other[0].sx, 390.);
+            }
+        }
+    }
+
+    #[test]
+    fn item_sprites_follow_the_selector_and_its_expanded_slots() {
+        let mut ge = GeState::new();
+        ge.vtype = 0x80011e;
+        ge.tex_width = 256;
+        ge.tex_height = 256;
+        ge.set_item_hud_percent(50);
+        let icon = [378., 214., 406., 242.];
+        assert_eq!(ge.hud_sprite_rect(icon, true), icon);
+        ge.item_hud_active = true;
+        assert_eq!(ge.hud_sprite_rect(icon, true), [421.5, 242., 435.5, 256.]);
+        assert_eq!(ge.hud_sprite_rect([408., 239., 414., 252.], true), [437., 255., 440., 261.]);
+        assert_eq!(ge.hud_sprite_rect(icon, false), icon);
+        for scale in [50, 60, 75, 100] {
+            ge.set_item_hud_percent(scale);
+            for slot in [icon, [317., 214., 339., 236.], [417., 214., 441., 238.]] {
+                let [x, y, r, b] = ge.hud_sprite_rect(slot, true);
+                let (cx, cy) = ge.item_hud_point((slot[0]+slot[2])/2., (slot[1]+slot[3])/2.);
+                assert!(((x+r)/2.-cx).abs() < 0.001 && ((y+b)/2.-cy).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
     fn item_hud_scales_only_after_the_nameplate_and_resets_each_list() {
         let mut ge = GeState::new();
         ge.set_item_hud_percent(70);
@@ -5242,13 +5368,13 @@ mod tests {
         }
         let glyph = [390.0, 255.0, 400.0, 268.0];
         assert_eq!(
-            ge.item_label_rect(glyph, true),
+            ge.item_sprite_rect(glyph, true),
             [413.0, 260.0, 420.0, 269.0]
         );
         let mut mem = PspMemory::new();
         mem.write_u32(RAM_BASE, 0x0c00_0000);
         ge.execute_list_quiet(&mut mem, RAM_BASE, 0);
-        assert_eq!(ge.item_label_rect(glyph, true), glyph);
+        assert_eq!(ge.item_sprite_rect(glyph, true), glyph);
         ge.scale_item_hud(4, &mut menu);
         assert_eq!(menu[0].sx, 321.0);
     }
@@ -5285,6 +5411,23 @@ mod tests {
     }
 
     #[test]
+    fn resizing_map_preserves_clearance_and_marker_alignment() {
+        let mut ge = GeState::new();
+        ge.vtype = 0x80011e;
+        ge.tex_width = 256;
+        ge.tex_height = 256;
+        for percent in [50, 60, 75, 100] {
+            ge.set_map_hud_percent(percent);
+            let tile = ge.hud_sprite_rect([376., 20., 476., 120.], true);
+            assert_eq!(tile[1], 48.);
+            assert_eq!(tile[2], 476.);
+            assert!((tile[2] - tile[0] - percent as f32).abs() < 0.001);
+            let marker = ge.map_hud_point(426., 70.);
+            assert_eq!(marker, ((tile[0] + tile[2]) * 0.5, (tile[1] + tile[3]) * 0.5));
+        }
+    }
+
+    #[test]
     fn map_hud_scales_top_right_sprites_and_markers_only_during_quest_gameplay() {
         let mut ge = GeState::new();
         ge.set_map_hud_percent(50);
@@ -5295,12 +5438,12 @@ mod tests {
         let map_tile = [449.0, 78.0, 475.0, 104.0];
         assert_eq!(
             ge.hud_sprite_rect(map_tile, true),
-            [462.5, 59.0, 475.5, 72.0]
+            [462.5, 77.0, 475.5, 90.0]
         );
         let area_num = [465.0, 114.0, 473.0, 121.0];
         assert_eq!(
             ge.hud_sprite_rect(area_num, true),
-            [470.5, 77.0, 474.5, 80.5]
+            [470.5, 95.0, 474.5, 98.5]
         );
 
         let point = |sx, sy, u, v| Vertex3D {
@@ -5319,8 +5462,8 @@ mod tests {
             point(458.0, 89.0, 111.0, 217.0),
         ];
         ge.scale_map_hud(4, &mut arrow);
-        assert_eq!((arrow[0].sx, arrow[0].sy), (471.0, 68.5));
-        assert_eq!((arrow[3].sx, arrow[3].sy), (467.0, 64.5));
+        assert_eq!((arrow[0].sx, arrow[0].sy), (471.0, 86.5));
+        assert_eq!((arrow[3].sx, arrow[3].sy), (467.0, 82.5));
 
         // Status HUD bar outside the map region stays unchanged.
         let mut status_bar = [point(66.0, 4.0, 0.0, 0.0); 4];

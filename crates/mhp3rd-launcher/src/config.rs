@@ -146,6 +146,7 @@ pub struct LauncherConfig {
     pub aspect_ratio: AspectRatio,
     pub item_hud_percent: u8,
     pub status_hud_percent: u8,
+    pub buff_hud_percent: u8,
     pub map_hud_percent: u8,
     pub select_box_hud_percent: u8,
     pub weapon_hud: bool,
@@ -184,7 +185,8 @@ impl Default for LauncherConfig {
             aspect_ratio: AspectRatio::Native16x9,
             item_hud_percent: 50,
             status_hud_percent: 50,
-            map_hud_percent: 50,
+            buff_hud_percent: 60,
+            map_hud_percent: 60,
             select_box_hud_percent: 50,
             weapon_hud: true,
             weapon_hints: true,
@@ -245,7 +247,7 @@ mod tests {
     use super::LauncherConfig;
 
     #[test]
-    fn hud_sizes_default_to_half_and_save_independently() {
+    fn hud_sizes_have_independent_defaults_and_save_independently() {
         let mut cfg: LauncherConfig = toml::from_str("resolution_scale = 2").unwrap();
         assert_eq!(
             (
@@ -254,14 +256,17 @@ mod tests {
                 cfg.map_hud_percent,
                 cfg.select_box_hud_percent
             ),
-            (50, 50, 50, 50)
+            (50, 50, 60, 50)
         );
+        assert_eq!(cfg.buff_hud_percent, 60);
+        cfg.buff_hud_percent = 85;
         cfg.item_hud_percent = 100;
         cfg.status_hud_percent = 75;
         cfg.map_hud_percent = 65;
         cfg.select_box_hud_percent = 80;
         let saved = toml::to_string(&cfg).unwrap();
         let loaded: LauncherConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(loaded.buff_hud_percent, 85);
         assert_eq!(
             (
                 loaded.item_hud_percent,
