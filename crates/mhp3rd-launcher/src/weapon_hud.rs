@@ -435,27 +435,31 @@ pub struct Input<'a> {
 }
 
 impl Input<'_> {
-    fn label(&self, button: u32) -> &str {
-        let k = self.keys;
-        let (key, xbox, ps, nintendo) = match button {
-            T => (
-                if self.mouse { "LMB" } else { &k.triangle[..] },
-                "Y",
-                "Tri",
-                "X",
-            ),
-            O => (k.circle.as_str(), "B", "O", "A"),
-            X => (k.cross.as_str(), "A", "X", "B"),
-            S => (k.square.as_str(), "X", "Sq", "Y"),
-            R => (k.right_trigger.as_str(), "RB", "R1", "R"),
-            _ => (k.select.as_str(), "View", "Share", "-"),
-        };
-        match self.device {
-            PLAYSTATION => ps,
-            XBOX => xbox,
-            NINTENDO => nintendo,
-            _ => key,
+    fn label(&self, button: u32, _config: &LauncherConfig) -> (&str, u32) {
+        if self.device != KEYBOARD {
+            #[cfg(not(target_os = "android"))]
+            return _config.controller.prompt(button, self.device);
+            #[cfg(target_os = "android")]
+            return (
+                match button {
+                    R => "R",
+                    SELECT => "Select",
+                    _ => "",
+                },
+                button,
+            );
         }
+        let k = self.keys;
+        let key = match button {
+            T if self.mouse => "LMB",
+            T => k.triangle.as_str(),
+            O => k.circle.as_str(),
+            X => k.cross.as_str(),
+            S => k.square.as_str(),
+            R => k.right_trigger.as_str(),
+            _ => k.select.as_str(),
+        };
+        (key, button)
     }
 }
 
@@ -548,6 +552,38 @@ fn paint_readout(p: &Painter, status: Readout, end: egui::Pos2, line: f32, opaci
     }
 }
 
+pub(crate) fn face_symbol(p: &Painter, at: egui::Pos2, r: f32, stroke: Stroke, button: u32) {
+    match button {
+        T => {
+            p.add(egui::Shape::closed_line(
+                vec![
+                    at + vec2(0., -r),
+                    at + vec2(r, r * 0.75),
+                    at + vec2(-r, r * 0.75),
+                ],
+                stroke,
+            ));
+        }
+        O => {
+            p.circle_stroke(at, r, stroke);
+        }
+        S => {
+            p.rect_stroke(
+                Rect::from_center_size(at, vec2(r, r) * 1.8),
+                0.,
+                stroke,
+                StrokeKind::Middle,
+            );
+        }
+        _ => {
+            for sign in [-1., 1.] {
+                let d = vec2(sign * r, r) * 0.8;
+                p.line_segment([at - d, at + d], stroke);
+            }
+        }
+    }
+}
+
 // Paint onto the final viewport, after interpolation. Keep the guide clear
 // of the native clock and the map on the right side of the quest HUD.
 pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input: Input<'_>) {
@@ -621,12 +657,12 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
                 x -= line * 0.43;
             }
             first = false;
-            let label = input.label(button);
+            let (label, physical) = input.label(button, config);
             let held = row.available && c.buttons & button != 0;
             let color = if held {
                 Color32::from_rgb(255, 213, 121)
             } else {
-                match (input.device, button) {
+                match (input.device, physical) {
                     (XBOX, T) => Color32::from_rgb(255, 215, 90),
                     (XBOX, O) | (PLAYSTATION, O) => Color32::from_rgb(255, 139, 119),
                     (XBOX, X) | (PLAYSTATION, T) => Color32::from_rgb(118, 235, 185),
@@ -635,7 +671,7 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
                     _ => Color32::from_rgb(237, 233, 215),
                 }
             };
-            let symbol = input.device == PLAYSTATION && matches!(button, T | O | S | X);
+            let symbol = input.device == PLAYSTATION && matches!(physical, T | O | S | X);
             let key = p.layout_no_wrap(
                 if symbol {
                     String::new()
@@ -668,35 +704,7 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
                 let at = cap.center();
                 let r = line * 0.23;
                 let stroke = Stroke::new((line * 0.08).max(1.), tint(color));
-                match button {
-                    T => {
-                        p.add(egui::Shape::closed_line(
-                            vec![
-                                at + vec2(0., -r),
-                                at + vec2(r, r * 0.75),
-                                at + vec2(-r, r * 0.75),
-                            ],
-                            stroke,
-                        ));
-                    }
-                    O => {
-                        p.circle_stroke(at, r, stroke);
-                    }
-                    S => {
-                        p.rect_stroke(
-                            Rect::from_center_size(at, vec2(r, r) * 1.8),
-                            0.,
-                            stroke,
-                            StrokeKind::Middle,
-                        );
-                    }
-                    _ => {
-                        for sign in [-1., 1.] {
-                            let d = vec2(sign * r, r) * 0.8;
-                            p.line_segment([at - d, at + d], stroke);
-                        }
-                    }
-                }
+                face_symbol(&p, at, r, stroke, physical);
             } else {
                 p.galley(cap.center() - key.size() * 0.5, key, ink);
             }
@@ -971,11 +979,11 @@ mod tests {
             device: KEYBOARD,
             mouse: false,
         };
-        assert_eq!(input.label(T), "K");
+        assert_eq!(input.label(T, &Default::default()).0, "K");
         input.mouse = true;
-        assert_eq!(input.label(T), "LMB");
+        assert_eq!(input.label(T, &Default::default()).0, "LMB");
         input.device = XBOX;
-        assert_eq!(input.label(T), "Y");
+        assert_eq!(input.label(T, &Default::default()).0, "Y");
         let mut c = combat(LongSword);
         c.followups = Some(Followups {
             listed: 1 << 2,

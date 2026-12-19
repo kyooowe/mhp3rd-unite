@@ -805,7 +805,11 @@ mod decoder {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+#[path = "android_movie.rs"]
+mod decoder;
+
+#[cfg(not(any(windows, target_os = "android")))]
 mod decoder {
     use super::Yuv420Frame;
     pub(super) struct H264Decoder;

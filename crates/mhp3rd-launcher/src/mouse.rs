@@ -15,6 +15,12 @@ pub(super) struct MouseInput {
 }
 
 impl MouseInput {
+    #[cfg(any(test, target_os = "android"))]
+    pub(super) fn swipe(&mut self, delta: Vec2, active: bool) {
+        self.captured = active;
+        if active && self.allowed { self.delta += delta; } else { self.delta = Vec2::ZERO; }
+    }
+
     pub(super) fn captured(&self) -> bool {
         self.captured
     }

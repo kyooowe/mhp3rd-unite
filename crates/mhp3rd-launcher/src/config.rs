@@ -158,6 +158,8 @@ pub struct LauncherConfig {
     pub mouse_camera: bool,
     pub mouse_sensitivity: f32,
     pub right_stick_camera: bool,
+    #[cfg(not(target_os = "android"))]
+    pub controller: crate::controller::Settings,
     pub target_camera_lock: bool,
     pub master_volume: f32,
     pub bgm_volume: f32,
@@ -172,7 +174,7 @@ impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
             iso_path: None,
-            resolution_scale: 4,
+            resolution_scale: if cfg!(target_os = "android") { 2 } else { 4 },
             adaptive_resolution: false,
             window_resolution: None,
             msaa_samples: 4,
@@ -180,8 +182,12 @@ impl Default for LauncherConfig {
             fullscreen: false,
             window_mode: None,
             vsync: true,
-            vulkan: true,
-            fps_target: FpsTarget::Fps60,
+            vulkan: !cfg!(all(target_os = "android", target_arch = "x86_64")),
+            fps_target: if cfg!(target_os = "android") {
+                FpsTarget::Fps30
+            } else {
+                FpsTarget::Fps60
+            },
             aspect_ratio: AspectRatio::Native16x9,
             item_hud_percent: 50,
             status_hud_percent: 50,
@@ -197,6 +203,8 @@ impl Default for LauncherConfig {
             mouse_camera: true,
             mouse_sensitivity: 0.1,
             right_stick_camera: true,
+            #[cfg(not(target_os = "android"))]
+            controller: Default::default(),
             target_camera_lock: true,
             master_volume: 1.0,
             bgm_volume: 0.85,

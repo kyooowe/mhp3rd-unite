@@ -4,6 +4,8 @@
 
 # MHP3rd Unite
 
+[Android installation, touch controls and APK build instructions](android/README.md)
+
 A native Rust **Monster Hunter Portable 3rd** launcher, PSP disc/ELF inspector, `~PSP` decrypter, MIPS Allegrex JIT + HLE runtime, and Vulkan-accelerated renderer — building toward uniting *Monster Hunter Freedom Unite* (MHFU) content with *Portable 3rd*.
 
 > **Note:** No copyrighted game files are included. You must provide your own legally dumped `.iso` or `.cso` image of *Monster Hunter Portable 3rd* (e.g. `ULJM05800`, `NPJH50398`, `NPJB40001`).

@@ -26,3 +26,5 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_System_Memory",
 ] }
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", features = ["media", "api-level-26"] }

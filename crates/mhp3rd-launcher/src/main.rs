@@ -1,11 +1,16 @@
 mod config;
+#[cfg(not(target_os = "android"))]
+mod controller;
 mod dev_play;
 mod frame_interpolation;
 mod mods;
 mod mouse;
 mod navigation;
+mod quest_hud;
 mod saves;
 mod weapon_hud;
+#[cfg(any(test, target_os = "android"))]
+mod touch;
 
 use std::fs;
 use std::path::PathBuf;
@@ -19,7 +24,8 @@ use config::{AspectRatio, FpsTarget, KeyBindings, LauncherConfig, WindowMode};
 use eframe::egui;
 use eframe::egui_wgpu;
 use frame_interpolation::FrameImage;
-use gilrs::{Axis, Button, Gilrs};
+#[cfg(not(target_os = "android"))]
+use gilrs::Gilrs;
 use mods::ModEntry;
 use psp_elf::PspElf;
 use psp_hle::cpu::CpuState;
@@ -35,6 +41,7 @@ use saves::SaveSlot;
 enum Tab {
     Home,
     Graphics,
+    #[cfg(not(target_os = "android"))]
     Controls,
     Mods,
     Saves,
@@ -57,6 +64,7 @@ enum ExtractProgress {
 }
 
 struct SharedFramebuffer {
+    quest: Option<Arc<quest_hud::Panel>>,
     combat: Option<psp_hle::weapon::Combat>,
     size: [usize; 2],
     pixels: Vec<egui::Color32>,
@@ -68,6 +76,8 @@ struct SharedFramebuffer {
 }
 
 struct RuntimeShared {
+    #[cfg(not(target_os = "android"))]
+    stick_velocity: Mutex<Option<[f32; 2]>>,
     prompt_device: AtomicU8,
     dev_status: Mutex<Option<&'static str>>,
     direct_vulkan: bool,
@@ -98,7 +108,9 @@ struct RuntimeShared {
 impl RuntimeShared {
     fn new(running: bool, resolution_scale: u32, frame_interval_us: u64) -> Self {
         Self {
-            prompt_device: AtomicU8::new(weapon_hud::KEYBOARD),
+            #[cfg(not(target_os = "android"))]
+            stick_velocity: Mutex::new(None),
+            prompt_device: AtomicU8::new(if cfg!(target_os = "android") { weapon_hud::PLAYSTATION } else { weapon_hud::KEYBOARD }),
             dev_status: Mutex::new(None),
             direct_vulkan: false,
             stop: AtomicBool::new(false),
@@ -120,6 +132,7 @@ impl RuntimeShared {
             capture_geometry: AtomicBool::new(false),
             frame_seq: AtomicU64::new(0),
             fb: Mutex::new(SharedFramebuffer {
+                quest: None,
                 combat: None,
                 size: [480, 272],
                 pixels: vec![egui::Color32::from_rgb(10, 12, 16); 480 * 272],
@@ -162,14 +175,18 @@ struct RuntimeSession {
     shared: Arc<RuntimeShared>,
     worker: Option<JoinHandle<()>>,
     presentation: frame_interpolation::FrameInterpolation,
+    #[cfg(not(target_os = "android"))]
     gilrs: Option<Gilrs>,
     last_presented_seq: u64,
+    quest: Option<Arc<quest_hud::Panel>>,
     combat: Option<psp_hle::weapon::Combat>,
     window_mode_applied: Option<WindowMode>,
     window_aspect_applied: Option<AspectRatio>,
     window_resolution_applied: Option<Option<[u32; 2]>>,
     text_request_id: Option<u64>,
     text_values: Vec<String>,
+    #[cfg(target_os = "android")]
+    touch: touch::Overlay,
 }
 
 #[derive(Default)]
@@ -501,6 +518,9 @@ fn spawn_emulation_worker(
             let mut menu_fast_forward_frames = 0u8;
             let mut prev_menu_action_buttons = 0u32;
             let mut on_title_menu = false;
+            #[cfg(not(target_os = "android"))]
+            let mut last_camera_poll = Instant::now();
+            let mut quest_tracker = quest_hud::Tracker::default();
             let mut menu_render_cooldown = 0u8;
             let mut save_render_cooldown = 0u8;
             let mut loading_screen = false;
@@ -509,7 +529,31 @@ fn spawn_emulation_worker(
             let mut resolution = RenderResolution::default();
             let mut fast_boot = FastBoot::new(dev_save.is_none() && cpu.is_portable_3rd_hd());
 
+            #[cfg(target_os = "android")]
+            let mut last_task = [0u8; 16];
             while !shared.stop.load(Ordering::Relaxed) && cpu.running {
+                #[cfg(target_os = "android")]
+                {
+                    if platform::paused() {
+                        shared.ctrl_buttons.store(0, Ordering::Relaxed);
+                        shared.pending_tap_buttons.store(0, Ordering::Relaxed);
+                        shared.ctrl_lx.store(128, Ordering::Relaxed);
+                        shared.ctrl_ly.store(128, Ordering::Relaxed);
+                        cpu.mouse_camera.update(None);
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    {
+                        let task: [u8; 16] = std::array::from_fn(|i| mem.read_u8(GUEST_TASK_NAME_ADDR + i as u32));
+                        if task != last_task {
+                            last_task = task;
+                            let name = task.split(|b| *b == 0).next().unwrap_or_default();
+                            if name.ends_with(b".ovl") {
+                                eprintln!("Guest task {}", String::from_utf8_lossy(name));
+                            }
+                        }
+                    }
+                }
                 if let Some(prompts) = shared
                     .keyboard_prompts
                     .lock()
@@ -530,6 +574,16 @@ fn spawn_emulation_worker(
                     );
                     mouse.frame(playing)
                 };
+                #[cfg(not(target_os = "android"))]
+                {
+                    let now = Instant::now();
+                    let velocity = *shared.stick_velocity.lock().unwrap();
+                    cpu.mouse_camera.update(controller::camera(
+                        motion, velocity, playing, (now - last_camera_poll).as_secs_f32(),
+                    ));
+                    last_camera_poll = now;
+                }
+                #[cfg(target_os = "android")]
                 cpu.mouse_camera.update(motion);
                 buttons |= attack;
                 if let Some((id, response)) =
@@ -837,11 +891,20 @@ fn spawn_emulation_worker(
                         rendered_title_menu_row = mem.read_u32(TITLE_MENU_ROW_ADDR);
                         menu_render_cooldown = 15;
                     }
+                    let show_hud = !in_movie && !in_movie_now && !loading_screen
+                        && cpu.osk.request.is_none() && cpu.ge.quest_hud_visible();
+                    let quest = if mem.read_u32(GUEST_TASK_NAME_ADDR) != u32::from_le_bytes(*b"game") {
+                        quest_tracker = quest_hud::Tracker::default();
+                        None
+                    } else if show_hud {
+                        quest_tracker.sample(&mem)
+                    } else {
+                        None
+                    };
                     if let Ok(mut guard) = shared.fb.lock() {
                         std::mem::swap(&mut guard.pixels, &mut scratch_pixels);
-                        guard.combat = if !in_movie && !in_movie_now && !loading_screen
-                            && cpu.osk.request.is_none() && cpu.ge.quest_hud_visible()
-                        {
+                        guard.quest = quest;
+                        guard.combat = if show_hud {
                             let moving = cpu.ctrl_lx.abs_diff(128) > 24 || cpu.ctrl_ly.abs_diff(128) > 24;
                             psp_hle::weapon::sample(&mem, buttons, moving)
                         } else {
@@ -1073,6 +1136,9 @@ impl LauncherApp {
     }
 
     fn pick_iso(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "android")]
+        platform::request(platform::DISC, ctx);
+        #[cfg(not(target_os = "android"))]
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("PSP Disc Image", &["iso", "ISO", "cso", "CSO"])
             .set_title("Select Monster Hunter Portable 3rd ISO / CSO")
@@ -1356,6 +1422,7 @@ impl LauncherApp {
                         };
                         cpu.savedata_directory = Some(dev_save.as_ref()
                             .map_or_else(saves::savedata_dir, |save| save.0.clone()));
+                        #[cfg(not(target_os = "android"))]
                         cpu.ge
                             .set_keyboard_prompts(self.resolved_bindings.keyboard_prompts());
                         let mut display = None;
@@ -1439,14 +1506,18 @@ impl LauncherApp {
                             shared,
                             worker: Some(worker),
                             presentation,
-                            gilrs: Gilrs::new().ok(),
+                            #[cfg(not(target_os = "android"))]
+                            gilrs: controller::init(),
                             last_presented_seq: u64::MAX,
+                            quest: None,
                             combat: None,
                             window_mode_applied: None,
                             window_aspect_applied: None,
                             window_resolution_applied: None,
                             text_request_id: None,
                             text_values: Vec::new(),
+                            #[cfg(target_os = "android")]
+                            touch: Default::default(),
                         });
                         self.game_running_since = Some(Instant::now());
                     }
@@ -1524,7 +1595,17 @@ impl LauncherApp {
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_tasks(ctx);
+        #[cfg(target_os = "android")]
+        {
+            platform::update(self, ctx);
+            if self.runtime.is_some() {
+                self.show_game_viewport(ctx);
+                return;
+            }
+        }
+        #[cfg(not(target_os = "android"))]
         self.handle_dropped_files(ctx);
+        #[cfg(not(target_os = "android"))]
         self.handle_key_rebind(ctx);
 
         egui::TopBottomPanel::top("top_bar")
@@ -1542,6 +1623,7 @@ impl eframe::App for LauncherApp {
 
                     ui.selectable_value(&mut self.tab, Tab::Home, "Home");
                     ui.selectable_value(&mut self.tab, Tab::Graphics, "Graphics");
+                    #[cfg(not(target_os = "android"))]
                     ui.selectable_value(&mut self.tab, Tab::Controls, "Controls");
                     ui.selectable_value(&mut self.tab, Tab::Mods, "Mods");
                     ui.selectable_value(&mut self.tab, Tab::Saves, "Saves");
@@ -1563,7 +1645,7 @@ impl eframe::App for LauncherApp {
                 } else if let Some(ref msg) = self.status_msg {
                     ui.colored_label(egui::Color32::LIGHT_GREEN, msg);
                 } else {
-                    ui.label("Drop an MHP3rd .iso / .cso anywhere or click 'Select ISO/CSO...'");
+                    ui.label("Select an MHP3rd ISO or CSO to begin.");
                 }
             });
         });
@@ -1571,6 +1653,7 @@ impl eframe::App for LauncherApp {
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Home => self.ui_home(ui, ctx),
             Tab::Graphics => self.ui_graphics(ui),
+            #[cfg(not(target_os = "android"))]
             Tab::Controls => self.ui_controls(ui),
             Tab::Mods => self.ui_mods(ui),
             Tab::Saves => self.ui_saves(ui),
@@ -1578,6 +1661,7 @@ impl eframe::App for LauncherApp {
             Tab::RecompLab => self.ui_recomp_lab(ui),
         });
 
+        #[cfg(not(target_os = "android"))]
         self.show_game_viewport(ctx);
     }
 
@@ -1628,128 +1712,149 @@ impl LauncherApp {
             .capture_geometry
             .store(interpolation_interval.is_some(), Ordering::Relaxed);
         let mut close_requested = false;
+        #[cfg(not(target_os = "android"))]
         let parent_center = ctx.input(|i| i.viewport().outer_rect.map(|r| r.center()));
-        let vp_id = egui::ViewportId::from_hash_of("mhp3rd_game_viewport");
-        let (initial_width, initial_height) = match self.config.aspect_ratio {
-            AspectRatio::Native16x9 => (960.0, 540.0),
-            AspectRatio::Ultrawide21x9 => (1260.0, 540.0),
-            AspectRatio::Stretch => (960.0, 544.0),
+        let vp_id = if cfg!(target_os = "android") {
+            egui::ViewportId::ROOT
+        } else {
+            egui::ViewportId::from_hash_of("mhp3rd_game_viewport")
         };
-        let custom_resolution = self
-            .config
-            .window_resolution
-            .map(|[width, height]| [width.clamp(320, 7680), height.clamp(180, 4320)]);
-        let pixels_per_point = ctx.pixels_per_point();
-        let (initial_width, initial_height) = custom_resolution
-            .map(|[width, height]| {
-                (
-                    width as f32 / pixels_per_point,
-                    height as f32 / pixels_per_point,
-                )
-            })
-            .unwrap_or((initial_width, initial_height));
-        let [render_width, render_height] = rt
-            .shared
-            .fb
-            .lock()
-            .map_or([480 * scale as usize, 272 * scale as usize], |fb| fb.size);
-        let mode = if rt.dev { "Dev Play - Amatsu (temporary save)" } else { "Built-in Runtime" };
-        let builder = egui::ViewportBuilder::default()
-            .with_title(format!(
-                "MHP3rd Unite — {mode} ({render_width}×{render_height})"
-            ))
-            .with_inner_size([initial_width, initial_height])
-            .with_resizable(true);
+        #[cfg(not(target_os = "android"))]
+        let (builder, custom_resolution) = {
+            let (initial_width, initial_height) = match self.config.aspect_ratio {
+                AspectRatio::Native16x9 => (960.0, 540.0),
+                AspectRatio::Ultrawide21x9 => (1260.0, 540.0),
+                AspectRatio::Stretch => (960.0, 544.0),
+            };
+            let custom_resolution = self
+                .config
+                .window_resolution
+                .map(|[width, height]| [width.clamp(320, 7680), height.clamp(180, 4320)]);
+            let pixels_per_point = ctx.pixels_per_point();
+            let (initial_width, initial_height) = custom_resolution
+                .map(|[width, height]| {
+                    (
+                        width as f32 / pixels_per_point,
+                        height as f32 / pixels_per_point,
+                    )
+                })
+                .unwrap_or((initial_width, initial_height));
+            let [render_width, render_height] = rt
+                .shared
+                .fb
+                .lock()
+                .map_or([480 * scale as usize, 272 * scale as usize], |fb| fb.size);
+            let mode = if rt.dev { "Dev Play - Amatsu (temporary save)" } else { "Built-in Runtime" };
+            let builder = egui::ViewportBuilder::default()
+                .with_title(format!(
+                    "MHP3rd Unite — {mode} ({render_width}×{render_height})"
+                ))
+                .with_inner_size([initial_width, initial_height])
+                .with_resizable(true);
+            (builder, custom_resolution)
+        };
 
-        ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
+        #[allow(unused_mut)]
+        let mut render = |ctx: &egui::Context, _class: egui::ViewportClass| {
             if let Ok(mut slot) = rt.shared.repaint_ctx.lock() {
                 if slot.is_none() {
                     *slot = Some((ctx.clone(), vp_id));
                 }
             }
-            let mode = self.config.window_mode();
-            if rt.window_mode_applied != Some(mode) {
-                rt.window_aspect_applied = None;
-                rt.window_resolution_applied = None;
-                let scale = ctx.pixels_per_point();
-                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
-                    320.0 / scale,
-                    180.0 / scale,
-                )));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
-                    7680.0 / scale,
-                    4320.0 / scale,
-                )));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(
-                    mode == WindowMode::Windowed,
-                ));
-                match mode {
-                    WindowMode::Windowed => {}
-                    WindowMode::Borderless => {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true))
-                    }
-                    WindowMode::Fullscreen => {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true))
-                    }
-                }
-                rt.window_mode_applied = Some(mode);
-            }
-            let aspect_changed = rt.window_aspect_applied != Some(self.config.aspect_ratio);
-            let resolution_changed = rt.window_resolution_applied != Some(custom_resolution);
-            if mode == WindowMode::Windowed && (aspect_changed || resolution_changed) {
-                let (default_width, default_height) = match self.config.aspect_ratio {
-                    AspectRatio::Native16x9 => (960.0, 540.0),
-                    AspectRatio::Ultrawide21x9 => (1260.0, 540.0),
-                    AspectRatio::Stretch => (960.0, 544.0),
-                };
-                let scale = ctx.pixels_per_point();
-                let (width, height) = custom_resolution
-                    .map(|[width, height]| (width as f32 / scale, height as f32 / scale))
-                    .unwrap_or((default_width, default_height));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
-                    320.0 / scale,
-                    180.0 / scale,
-                )));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
-                    7680.0 / scale,
-                    4320.0 / scale,
-                )));
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
-                if custom_resolution.is_none() {
+            #[cfg(not(target_os = "android"))]
+            {
+                let mode = self.config.window_mode();
+                if rt.window_mode_applied != Some(mode) {
+                    rt.window_aspect_applied = None;
+                    rt.window_resolution_applied = None;
+                    let scale = ctx.pixels_per_point();
                     ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
-                        width, height,
+                        320.0 / scale,
+                        180.0 / scale,
                     )));
                     ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
-                        width, height,
+                        7680.0 / scale,
+                        4320.0 / scale,
                     )));
-                }
-                if let Some(center) = parent_center {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                        center - egui::vec2(width / 2.0, height / 2.0),
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(
+                        mode == WindowMode::Windowed,
                     ));
+                    match mode {
+                        WindowMode::Windowed => {}
+                        WindowMode::Borderless => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true))
+                        }
+                        WindowMode::Fullscreen => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true))
+                        }
+                    }
+                    rt.window_mode_applied = Some(mode);
                 }
-                rt.window_aspect_applied = Some(self.config.aspect_ratio);
-                rt.window_resolution_applied = Some(custom_resolution);
+                let aspect_changed = rt.window_aspect_applied != Some(self.config.aspect_ratio);
+                let resolution_changed = rt.window_resolution_applied != Some(custom_resolution);
+                if mode == WindowMode::Windowed && (aspect_changed || resolution_changed) {
+                    let (default_width, default_height) = match self.config.aspect_ratio {
+                        AspectRatio::Native16x9 => (960.0, 540.0),
+                        AspectRatio::Ultrawide21x9 => (1260.0, 540.0),
+                        AspectRatio::Stretch => (960.0, 544.0),
+                    };
+                    let scale = ctx.pixels_per_point();
+                    let (width, height) = custom_resolution
+                        .map(|[width, height]| (width as f32 / scale, height as f32 / scale))
+                        .unwrap_or((default_width, default_height));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                        320.0 / scale,
+                        180.0 / scale,
+                    )));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
+                        7680.0 / scale,
+                        4320.0 / scale,
+                    )));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
+                    if custom_resolution.is_none() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                            width, height,
+                        )));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
+                            width, height,
+                        )));
+                    }
+                    if let Some(center) = parent_center {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                            center - egui::vec2(width / 2.0, height / 2.0),
+                        ));
+                    }
+                    rt.window_aspect_applied = Some(self.config.aspect_ratio);
+                    rt.window_resolution_applied = Some(custom_resolution);
+                }
             }
             if ctx.input(|i| i.viewport().close_requested()) {
                 close_requested = true;
             }
 
             let text_request = rt.shared.text_request.lock().ok().and_then(|r| r.clone());
+            #[cfg(not(target_os = "android"))]
             let manual_buttons = if text_request.is_some() {
+                if let Some(g) = rt.gilrs.as_mut() {
+                    controller::poll(g, &self.config, false);
+                }
+                *rt.shared.stick_velocity.lock().unwrap() = None;
+                rt.shared.ctrl_lx.store(128, Ordering::Relaxed);
+                rt.shared.ctrl_ly.store(128, Ordering::Relaxed);
                 rt.shared.pending_tap_buttons.store(0, Ordering::Relaxed);
                 0
             } else {
                 poll_input_to_cpu(
                     ctx,
                     &self.resolved_bindings,
-                    self.config.right_stick_camera,
+                    &self.config,
                     rt.gilrs.as_mut(),
                     &rt.shared,
                 )
             };
+            #[cfg(not(target_os = "android"))]
             rt.shared
                 .ctrl_buttons
                 .store(manual_buttons, Ordering::Relaxed);
@@ -1782,6 +1887,7 @@ impl LauncherApp {
                                 guard.interpolate,
                                 guard.geometry.take(),
                             ));
+                            rt.quest = guard.quest.clone();
                             rt.combat = guard.combat;
                             rt.last_presented_seq = guard.seq;
                         }
@@ -1817,6 +1923,7 @@ impl LauncherApp {
                             return;
                         }
                     }
+                    #[cfg(not(target_os = "android"))]
                     mouse::viewport(
                         ctx,
                         &self.config,
@@ -1833,6 +1940,9 @@ impl LauncherApp {
                     ) {
                         ctx.request_repaint_after(next);
                     }
+                    if let Some(panel) = rt.quest.as_ref().filter(|_| text_request.is_none()) {
+                        quest_hud::paint(ui.painter(), rect, panel);
+                    }
                     if let Some(combat) = rt.combat.filter(|_| self.config.weapon_hud && text_request.is_none()) {
                         let input = weapon_hud::Input {
                             keys: &self.weapon_keys,
@@ -1843,7 +1953,7 @@ impl LauncherApp {
                     }
                 });
 
-            if let Some(request) = text_request {
+            if let Some(request) = text_request.as_ref() {
                 let first_frame = rt.text_request_id != Some(request.id);
                 if first_frame {
                     rt.text_request_id = Some(request.id);
@@ -1865,6 +1975,8 @@ impl LauncherApp {
                                 egui::TextEdit::singleline(&mut rt.text_values[i])
                                     .desired_width(f32::INFINITY),
                             );
+                            #[cfg(target_os = "android")]
+                            platform::name_keys(ui, &mut rt.text_values[i]);
                             let mut units = 0;
                             let keep_bytes =
                                 rt.text_values[i].char_indices().find_map(|(offset, ch)| {
@@ -1902,6 +2014,10 @@ impl LauncherApp {
                 rt.text_request_id = None;
             }
 
+            #[cfg(target_os = "android")]
+            {
+                close_requested |= rt.touch.frame(ctx, &rt.shared, text_request.is_some() || platform::paused());
+            }
             let is_running = rt.shared.running.load(Ordering::Relaxed);
             if is_running {
                 match frame_interval {
@@ -1909,7 +2025,11 @@ impl LauncherApp {
                     None => ctx.request_repaint_after(Duration::from_millis(8)),
                 }
             }
-        });
+        };
+        #[cfg(not(target_os = "android"))]
+        ctx.show_viewport_immediate(vp_id, builder, render);
+        #[cfg(target_os = "android")]
+        render(ctx, egui::ViewportClass::Root);
 
         if rt.shared.running.load(Ordering::Relaxed) {
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -1950,6 +2070,7 @@ impl LauncherApp {
                         self.pick_iso(ctx);
                     }
                     ui.add_space(8.0);
+                    #[cfg(not(target_os = "android"))]
                     ui.label(egui::RichText::new("Tip: You can also drag and drop the file onto this window.").weak());
                 });
             });
@@ -2409,6 +2530,7 @@ impl LauncherApp {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn ui_controls(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
 
@@ -2470,6 +2592,10 @@ impl LauncherApp {
 
             ui.add_space(6.0);
 
+            settings_card(ui, card_w, "Controller", |ui| {
+                changed |= self.config.controller.ui(ui);
+            });
+            ui.add_space(6.0);
             settings_card(ui, card_w, "Keyboard Bindings", |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -2607,6 +2733,9 @@ impl LauncherApp {
             settings_card(ui, card_w, "Save Data Manager", |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Import PSP/PPSSPP Save Folder...").clicked() {
+                        #[cfg(target_os = "android")]
+                        platform::request(platform::IMPORT, ui.ctx());
+                        #[cfg(not(target_os = "android"))]
                         if let Some(folder) = rfd::FileDialog::new()
                             .set_title("Select a PSP SAVEDATA slot folder (e.g. ULJM05800)")
                             .pick_folder()
@@ -2668,6 +2797,9 @@ impl LauncherApp {
                                 ui.label(egui::RichText::new("No SFO").weak());
                             }
                             if ui.button("Export...").clicked() {
+                                #[cfg(target_os = "android")]
+                                platform::export(&slot.folder_name, ui.ctx());
+                                #[cfg(not(target_os = "android"))]
                                 if let Some(dest) = rfd::FileDialog::new()
                                     .set_title("Select destination SAVEDATA folder")
                                     .pick_folder()
@@ -2751,6 +2883,68 @@ impl LauncherApp {
         }
     }
 
+    fn inspect_elf(&mut self, elf_path: PathBuf) {
+        match fs::read(&elf_path) {
+            Ok(bytes) => match PspElf::parse(&bytes) {
+                Ok(elf) => {
+                    let mod_name = elf
+                        .module_info
+                        .as_ref()
+                        .map(|m| m.name.as_str())
+                        .unwrap_or("?");
+                    self.log(
+                        "INFO",
+                        format!(
+                            "ELF '{}' entry=0x{:08X}, {} sections, {} import stubs",
+                            mod_name,
+                            elf.e_entry,
+                            elf.sections.len(),
+                            elf.imports.len()
+                        ),
+                    );
+                    for imp in &elf.imports {
+                        let known: Vec<String> = imp
+                            .nids
+                            .iter()
+                            .take(4)
+                            .map(|&n| format!("0x{n:08X}({})", nid_name(n)))
+                            .collect();
+                        self.log(
+                            "INFO",
+                            format!(
+                                "  Import {} ({} NIDs): {}",
+                                imp.library,
+                                imp.nids.len(),
+                                known.join(", ")
+                            ),
+                        );
+                    }
+                    if let Some(off) = elf.vaddr_to_offset(elf.e_entry) {
+                        let slice = &elf.raw()[off..elf.raw().len().min(off + 64)];
+                        let lifted = allegrex::lifter::lift_function(
+                            "entry_preview",
+                            elf.e_entry,
+                            slice,
+                        );
+                        self.log("INFO", format!("Lifted entry preview:\n{lifted}"));
+                    }
+                    let mut mem = PspMemory::new();
+                    mem.load_elf(&elf);
+                    let mut cpu = CpuState::new();
+cpu.logging_enabled = false;
+                    cpu.pc = elf.e_entry;
+                    self.log("INFO", format!("Loaded ELF into PspMemory (SP=0x{:08X}, PC=0x{:08X})", cpu.gpr[29], cpu.pc));
+                }
+                Err(e) => {
+                    self.log("ERROR", format!("ELF parse error: {e}"));
+                }
+            },
+            Err(e) => {
+                self.log("ERROR", format!("Failed to read {}: {e}", elf_path.display()));
+            }
+        }
+    }
+
     fn ui_recomp_lab(&mut self, ui: &mut egui::Ui) {
         let card_w = ui.available_width();
         let mut clear_logs = false;
@@ -2771,70 +2965,15 @@ impl LauncherApp {
                             copy_logs = true;
                         }
                         if ui.button("Inspect Decrypted ELF...").clicked() {
+                            #[cfg(target_os = "android")]
+                            platform::request(platform::ELF,ui.ctx());
+                            #[cfg(not(target_os = "android"))]
                             if let Some(elf_path) = rfd::FileDialog::new()
                                 .add_filter("PSP Decrypted ELF / PRX", &["bin", "BIN", "elf", "ELF", "prx", "PRX"])
                                 .set_title("Select Decrypted EBOOT.BIN / ELF")
                                 .pick_file()
                             {
-                                match fs::read(&elf_path) {
-                                    Ok(bytes) => match PspElf::parse(&bytes) {
-                                        Ok(elf) => {
-                                            let mod_name = elf
-                                                .module_info
-                                                .as_ref()
-                                                .map(|m| m.name.as_str())
-                                                .unwrap_or("?");
-                                            self.log(
-                                                "INFO",
-                                                format!(
-                                                    "ELF '{}' entry=0x{:08X}, {} sections, {} import stubs",
-                                                    mod_name,
-                                                    elf.e_entry,
-                                                    elf.sections.len(),
-                                                    elf.imports.len()
-                                                ),
-                                            );
-                                            for imp in &elf.imports {
-                                                let known: Vec<String> = imp
-                                                    .nids
-                                                    .iter()
-                                                    .take(4)
-                                                    .map(|&n| format!("0x{n:08X}({})", nid_name(n)))
-                                                    .collect();
-                                                self.log(
-                                                    "INFO",
-                                                    format!(
-                                                        "  Import {} ({} NIDs): {}",
-                                                        imp.library,
-                                                        imp.nids.len(),
-                                                        known.join(", ")
-                                                    ),
-                                                );
-                                            }
-                                            if let Some(off) = elf.vaddr_to_offset(elf.e_entry) {
-                                                let slice = &elf.raw()[off..elf.raw().len().min(off + 64)];
-                                                let lifted = allegrex::lifter::lift_function(
-                                                    "entry_preview",
-                                                    elf.e_entry,
-                                                    slice,
-                                                );
-                                                self.log("INFO", format!("Lifted entry preview:\n{lifted}"));
-                                            }
-                                            let mut mem = PspMemory::new();
-                                            mem.load_elf(&elf);
-                                            let mut cpu = CpuState::new();
-                        cpu.logging_enabled = false;
-                                            cpu.pc = elf.e_entry;
-                                            self.log("INFO", format!("Loaded ELF into PspMemory (SP=0x{:08X}, PC=0x{:08X})", cpu.gpr[29], cpu.pc));
-                                        }
-                                        Err(e) => {
-                                            self.log("ERROR", format!("ELF parse error: {e}"));
-                                        }
-                                    },
-                                    Err(e) => {
-                                        self.log("ERROR", format!("Failed to read {}: {e}", elf_path.display()));
-                                    }
-                                }
+                                self.inspect_elf(elf_path);
                             }
                         }
                     });
@@ -3142,10 +3281,11 @@ fn detect_title_menu(pixels: &[egui::Color32], width: usize, scale: usize) -> bo
     })
 }
 
+#[cfg(not(target_os = "android"))]
 fn poll_input_to_cpu(
     ctx: &egui::Context,
     bindings: &ResolvedKeyBindings,
-    right_stick_camera: bool,
+    config: &LauncherConfig,
     gilrs: Option<&mut Gilrs>,
     shared: &RuntimeShared,
 ) -> u32 {
@@ -3265,100 +3405,26 @@ fn poll_input_to_cpu(
             ly = 128 + dy * 127;
         }
     });
-    if tap_buttons != 0 {
-        shared
-            .pending_tap_buttons
-            .fetch_or(tap_buttons, Ordering::Relaxed);
+    let pad = gilrs.and_then(|g| controller::poll(g, config, ctx.input(|i| i.focused)));
+    *shared.stick_velocity.lock().unwrap() = pad.as_ref().and_then(|p| p.velocity);
+    let keyboard = ctx.input(|i| i.events.iter().any(|e| matches!(e,
+        egui::Event::Key { pressed: true, .. } | egui::Event::PointerButton { pressed: true, .. }
+    )));
+    if keyboard || pad.is_none() {
+        shared.prompt_device.store(weapon_hud::KEYBOARD, Ordering::Relaxed);
     }
-
-    // 2. Gamepad / Controller input via gilrs (Xbox / PlayStation / Switch)
-    if let Some(g) = gilrs {
-        let keyboard = ctx.input(|i| i.events.iter().any(|e| matches!(e,
-            egui::Event::Key { pressed: true, .. } | egui::Event::PointerButton { pressed: true, .. }
-        )));
-        let mut pad_used = false;
-        while let Some(event) = g.next_event() {
-            pad_used |= match event.event {
-                gilrs::EventType::ButtonPressed(..) => true,
-                gilrs::EventType::AxisChanged(_, v, _) => v.abs() > 0.35,
-                _ => false,
-            };
+    if let Some(pad) = pad {
+        if let Some(family) = pad.family.filter(|_| !keyboard) {
+            shared.prompt_device.store(family, Ordering::Relaxed);
         }
-        if keyboard || g.gamepads().next().is_none() {
-            shared.prompt_device.store(weapon_hud::KEYBOARD, Ordering::Relaxed);
-        }
-        if let Some((_id, pad)) = g.gamepads().next() {
-            if pad_used && !keyboard {
-                let family = match pad.vendor_id() {
-                    Some(0x054c) => weapon_hud::PLAYSTATION,
-                    Some(0x057e) => weapon_hud::NINTENDO,
-                    _ => weapon_hud::XBOX,
-                };
-                shared.prompt_device.store(family, Ordering::Relaxed);
-            }
-            if pad.is_pressed(Button::South) {
-                buttons |= PSP_CROSS;
-            }
-            if pad.is_pressed(Button::East) {
-                buttons |= PSP_CIRCLE;
-            }
-            if pad.is_pressed(Button::West) {
-                buttons |= PSP_SQUARE;
-            }
-            if pad.is_pressed(Button::North) {
-                buttons |= PSP_TRIANGLE;
-            }
-            if pad.is_pressed(Button::LeftTrigger) {
-                buttons |= PSP_L;
-            }
-            if pad.is_pressed(Button::RightTrigger) {
-                buttons |= PSP_R;
-            }
-            if pad.is_pressed(Button::Start) {
-                buttons |= PSP_START;
-            }
-            if pad.is_pressed(Button::Select) {
-                buttons |= PSP_SELECT;
-            }
-            if pad.is_pressed(Button::DPadUp) {
-                buttons |= PSP_UP;
-            }
-            if pad.is_pressed(Button::DPadDown) {
-                buttons |= PSP_DOWN;
-            }
-            if pad.is_pressed(Button::DPadLeft) {
-                buttons |= PSP_LEFT;
-            }
-            if pad.is_pressed(Button::DPadRight) {
-                buttons |= PSP_RIGHT;
-            }
-
-            let sx = pad.value(Axis::LeftStickX);
-            let sy = pad.value(Axis::LeftStickY);
-            if sx.abs() > 0.15 {
-                lx = (128.0 + sx * 127.0).clamp(0.0, 255.0) as i32;
-            }
-            if sy.abs() > 0.15 {
-                ly = (128.0 - sy * 127.0).clamp(0.0, 255.0) as i32;
-            }
-
-            if right_stick_camera {
-                let rx = pad.value(Axis::RightStickX);
-                let ry = pad.value(Axis::RightStickY);
-                if rx < -0.35 {
-                    buttons |= PSP_LEFT;
-                }
-                if rx > 0.35 {
-                    buttons |= PSP_RIGHT;
-                }
-                if ry > 0.35 {
-                    buttons |= PSP_UP;
-                }
-                if ry < -0.35 {
-                    buttons |= PSP_DOWN;
-                }
-            }
-        }
+        buttons |= pad.buttons;
+        tap_buttons |= pad.taps;
+        let [x,y] = pad.movement;
+        if x != 0. { lx = (128. + x * 127.).round() as i32; }
+        if y != 0. { ly = (128. + y * 127.).round() as i32; }
+    }
+    if tap_buttons != 0 {
+        shared.pending_tap_buttons.fetch_or(tap_buttons, Ordering::Relaxed);
     }
 
     shared.ctrl_lx.store(lx as u8, Ordering::Relaxed);
@@ -3431,6 +3497,7 @@ fn decode_png_texture(
     Some(ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
 }
 
+#[cfg(not(target_os = "android"))]
 fn main() -> eframe::Result<()> {
     let vsync = LauncherConfig::load().vsync;
     let mut options = eframe::NativeOptions {
@@ -3677,7 +3744,7 @@ mod tests {
                     events: events.into(),
                     ..Default::default()
                 },
-                |ctx| assert_eq!(poll_input_to_cpu(ctx, &bindings, false, None, &shared), 0),
+                |ctx| assert_eq!(poll_input_to_cpu(ctx, &bindings, &super::LauncherConfig::default(), None, &shared), 0),
             );
 
             for _ in 0..3 {
