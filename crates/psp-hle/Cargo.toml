@@ -10,6 +10,7 @@ allegrex = { path = "../allegrex" }
 thiserror.workspace = true
 
 ab_glyph = "0.2"
+epaint_default_fonts = "0.31"
 rayon = "1"
 rustc-hash = "2"
 bytemuck = { version = "1", features = ["derive"] }

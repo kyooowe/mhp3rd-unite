@@ -155,6 +155,8 @@ pub struct LauncherConfig {
     pub weapon_ammo: bool,
     pub weapon_hud_percent: u8,
     pub weapon_hud_opacity: u8,
+    #[cfg(any(test, target_os = "android"))]
+    pub touch: crate::touch::Settings,
     pub mouse_camera: bool,
     pub mouse_sensitivity: f32,
     pub right_stick_camera: bool,
@@ -200,6 +202,8 @@ impl Default for LauncherConfig {
             weapon_ammo: true,
             weapon_hud_percent: 100,
             weapon_hud_opacity: 95,
+            #[cfg(any(test, target_os = "android"))]
+            touch: Default::default(),
             mouse_camera: true,
             mouse_sensitivity: 0.1,
             right_stick_camera: true,

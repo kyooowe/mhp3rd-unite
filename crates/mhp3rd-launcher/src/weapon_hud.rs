@@ -657,7 +657,16 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
                 x -= line * 0.43;
             }
             first = false;
+            #[cfg(not(target_os="android"))]
             let (label, physical) = input.label(button, config);
+            #[cfg(target_os="android")]
+            let (label,physical)={
+                let gun=c.drawn && matches!(c.weapon,HeavyBowgun|LightBowgun);
+                (match button {
+                    T if gun=>"Reload", O if gun=>"ATK", T=>"ATK", O=>"Alt", X=>"Evade",
+                    S if c.drawn && mask & R==0=>"Sheathe", S=>"Item", R=>"R", _=>"Select"
+                },button)
+            };
             let held = row.available && c.buttons & button != 0;
             let color = if held {
                 Color32::from_rgb(255, 213, 121)
@@ -671,7 +680,7 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
                     _ => Color32::from_rgb(237, 233, 215),
                 }
             };
-            let symbol = input.device == PLAYSTATION && matches!(physical, T | O | S | X);
+            let symbol = !cfg!(target_os="android") && input.device == PLAYSTATION && matches!(physical, T | O | S | X);
             let key = p.layout_no_wrap(
                 if symbol {
                     String::new()

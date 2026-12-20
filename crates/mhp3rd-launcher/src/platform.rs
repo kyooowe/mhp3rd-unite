@@ -25,6 +25,10 @@ pub extern "system" fn Java_org_mhp3rd_unite_MainActivity_finishRequest(
 ) {
     RESULT.store(code, SeqCst);
 }
+pub fn busy() -> bool {
+    OP.load(SeqCst) != 0
+}
+
 pub fn request(code: i32, ctx: &egui::Context) {
     let _ = OP.compare_exchange(0, code, SeqCst, SeqCst);
     ctx.request_repaint();
@@ -36,9 +40,14 @@ pub fn export(name: &str, ctx: &egui::Context) {
 }
 
 pub fn update(app: &mut LauncherApp, ctx: &egui::Context) {
-    // Fit the existing launcher in landscape without imposing desktop window sizes.
+    // Keep gameplay at its original scale. Size the launcher separately so
+    // its navigation and main action stay reachable on short phone screens.
     let size = ctx.screen_rect().size() * ctx.zoom_factor();
-    let zoom = (size.x / 930.).min(size.y / 535.).clamp(0.4, 1.6);
+    let zoom = if app.runtime.is_some() {
+        (size.x / 930.).min(size.y / 535.).clamp(0.4, 1.6)
+    } else {
+        (size.x / 760.).min(size.y / 412.).clamp(0.4, 1.45)
+    };
     if (zoom - ctx.zoom_factor()).abs() > 0.01 {
         ctx.set_zoom_factor(zoom);
     }
@@ -48,7 +57,7 @@ pub fn update(app: &mut LauncherApp, ctx: &egui::Context) {
     let result = RESULT.swap(0, SeqCst);
     if result == 0 {
         ctx.request_repaint_after(Duration::from_millis(150));
-        app.status_msg = Some("Waiting for Android file operation...".into());
+        app.status_msg = Some("Waiting for Android?".into());
         return;
     }
     OP.store(0, SeqCst);
@@ -63,6 +72,9 @@ pub fn update(app: &mut LauncherApp, ctx: &egui::Context) {
                     Ok(()) => {
                         app.load_iso(ctx, path);
                         app.tab = Tab::Home;
+                        if app.disc.is_some() {
+                            app.status_msg = None;
+                        }
                     }
                     Err(e) => app.error_msg = Some(e.to_string()),
                 },

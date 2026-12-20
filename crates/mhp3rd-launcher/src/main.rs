@@ -3,6 +3,8 @@ mod config;
 mod controller;
 mod dev_play;
 mod frame_interpolation;
+#[cfg(any(test, target_os = "android"))]
+mod mobile;
 mod mods;
 mod mouse;
 mod navigation;
@@ -41,12 +43,13 @@ use saves::SaveSlot;
 enum Tab {
     Home,
     Graphics,
-    #[cfg(not(target_os = "android"))]
     Controls,
     Mods,
     Saves,
     Online,
     RecompLab,
+    #[cfg(target_os = "android")]
+    Files,
 }
 
 enum ExtractProgress {
@@ -904,7 +907,13 @@ fn spawn_emulation_worker(
                     if let Ok(mut guard) = shared.fb.lock() {
                         std::mem::swap(&mut guard.pixels, &mut scratch_pixels);
                         guard.quest = quest;
-                        guard.combat = if show_hud {
+                        // Touch actions must work even when a render pass omits the status bar.
+                        let sample_weapon = if cfg!(target_os = "android") {
+                            playing && !in_movie_now && cpu.osk.request.is_none()
+                        } else {
+                            show_hud
+                        };
+                        guard.combat = if sample_weapon {
                             let moving = cpu.ctrl_lx.abs_diff(128) > 24 || cpu.ctrl_ly.abs_diff(128) > 24;
                             psp_hle::weapon::sample(&mem, buttons, moving)
                         } else {
@@ -1066,6 +1075,8 @@ struct LauncherApp {
 
 impl LauncherApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(target_os = "android")]
+        mobile::install_title_font(&cc.egui_ctx);
         let mut style = (*cc.egui_ctx.style()).clone();
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = egui::Color32::from_rgb(18, 20, 24);
@@ -1600,14 +1611,27 @@ impl eframe::App for LauncherApp {
             platform::update(self, ctx);
             if self.runtime.is_some() {
                 self.show_game_viewport(ctx);
-                return;
+            } else {
+                mobile::show(self, ctx);
             }
         }
         #[cfg(not(target_os = "android"))]
-        self.handle_dropped_files(ctx);
-        #[cfg(not(target_os = "android"))]
-        self.handle_key_rebind(ctx);
+        self.desktop(ctx);
+    }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(started) = self.game_running_since.take() {
+            self.config.total_playtime_secs += started.elapsed().as_secs();
+        }
+        let _ = self.config.save();
+    }
+}
+
+impl LauncherApp {
+    #[cfg(not(target_os = "android"))]
+    fn desktop(&mut self, ctx: &egui::Context) {
+        self.handle_dropped_files(ctx);
+        self.handle_key_rebind(ctx);
         egui::TopBottomPanel::top("top_bar")
             .exact_height(46.0)
             .show(ctx, |ui| {
@@ -1623,7 +1647,6 @@ impl eframe::App for LauncherApp {
 
                     ui.selectable_value(&mut self.tab, Tab::Home, "Home");
                     ui.selectable_value(&mut self.tab, Tab::Graphics, "Graphics");
-                    #[cfg(not(target_os = "android"))]
                     ui.selectable_value(&mut self.tab, Tab::Controls, "Controls");
                     ui.selectable_value(&mut self.tab, Tab::Mods, "Mods");
                     ui.selectable_value(&mut self.tab, Tab::Saves, "Saves");
@@ -1653,7 +1676,6 @@ impl eframe::App for LauncherApp {
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Home => self.ui_home(ui, ctx),
             Tab::Graphics => self.ui_graphics(ui),
-            #[cfg(not(target_os = "android"))]
             Tab::Controls => self.ui_controls(ui),
             Tab::Mods => self.ui_mods(ui),
             Tab::Saves => self.ui_saves(ui),
@@ -1661,16 +1683,9 @@ impl eframe::App for LauncherApp {
             Tab::RecompLab => self.ui_recomp_lab(ui),
         });
 
-        #[cfg(not(target_os = "android"))]
         self.show_game_viewport(ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(started) = self.game_running_since.take() {
-            self.config.total_playtime_secs += started.elapsed().as_secs();
-        }
-        let _ = self.config.save();
-    }
 }
 
 impl LauncherApp {
@@ -2016,7 +2031,14 @@ impl LauncherApp {
 
             #[cfg(target_os = "android")]
             {
-                close_requested |= rt.touch.frame(ctx, &rt.shared, text_request.is_some() || platform::paused());
+                close_requested |= rt.touch.frame(
+                    ctx,
+                    &rt.shared,
+                    text_request.is_some() || platform::paused(),
+                    self.config.touch,
+                    rt.combat.map(|c| touch::Attack { weapon: c.weapon, drawn: c.drawn }),
+                    rt.dev,
+                );
             }
             let is_running = rt.shared.running.load(Ordering::Relaxed);
             if is_running {
@@ -2049,6 +2071,7 @@ impl LauncherApp {
 }
 
 impl LauncherApp {
+    #[cfg(not(target_os = "android"))]
     fn ui_home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.disc.is_none() {
             ui.centered_and_justified(|ui| {
@@ -2322,6 +2345,7 @@ impl LauncherApp {
         });
     }
 
+    #[cfg(not(target_os = "android"))]
     fn ui_graphics(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
 
@@ -2651,6 +2675,7 @@ impl LauncherApp {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn ui_mods(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
 
@@ -2726,6 +2751,7 @@ impl LauncherApp {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn ui_saves(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             let card_w = ui.available_width();
@@ -2733,9 +2759,6 @@ impl LauncherApp {
             settings_card(ui, card_w, "Save Data Manager", |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Import PSP/PPSSPP Save Folder...").clicked() {
-                        #[cfg(target_os = "android")]
-                        platform::request(platform::IMPORT, ui.ctx());
-                        #[cfg(not(target_os = "android"))]
                         if let Some(folder) = rfd::FileDialog::new()
                             .set_title("Select a PSP SAVEDATA slot folder (e.g. ULJM05800)")
                             .pick_folder()
@@ -2797,9 +2820,6 @@ impl LauncherApp {
                                 ui.label(egui::RichText::new("No SFO").weak());
                             }
                             if ui.button("Export...").clicked() {
-                                #[cfg(target_os = "android")]
-                                platform::export(&slot.folder_name, ui.ctx());
-                                #[cfg(not(target_os = "android"))]
                                 if let Some(dest) = rfd::FileDialog::new()
                                     .set_title("Select destination SAVEDATA folder")
                                     .pick_folder()

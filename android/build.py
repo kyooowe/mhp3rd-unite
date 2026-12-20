@@ -47,6 +47,7 @@ if __name__ == "__main__":
     run(TOOLS/"aapt2", "link", "-o", unsigned, "--manifest", "android/AndroidManifest.xml", "-I", JAR)
     with zipfile.ZipFile(unsigned, "a", compression=zipfile.ZIP_DEFLATED) as apk:
         apk.write(OUT/"classes.dex","classes.dex")
+        apk.write("assets/fonts/vtc-goblin-hand/VTCinfo.txt", "assets/licenses/VTCinfo.txt")
         apk.write(lib, "lib/"+args.abi+"/libunite.so")
     aligned = OUT/"aligned.apk"
     run(TOOLS/"zipalign", "-f", "4", unsigned, aligned)

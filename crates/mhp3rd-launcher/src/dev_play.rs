@@ -7,11 +7,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub const HUNTER_FILE: &str = "ULJM05800/MHP3RD.BIN.runtime";
+
 pub struct DevSave(pub PathBuf);
 
 impl DevSave {
     pub fn copy_from(source: &Path) -> io::Result<Self> {
-        let file = Path::new("ULJM05800/MHP3RD.BIN.runtime");
+        let file = Path::new(HUNTER_FILE);
         let id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -172,6 +174,8 @@ pub fn prepare(
         if departed {
             if let Some(a) = ready_hunter(m) {
                 buff(m, a);
+                #[cfg(target_os = "android")]
+                eprintln!("Dev Play: Amatsu ready, full buffs applied");
                 cpu.ctrl_buttons = 0;
                 cpu.ge.skip_render = false;
                 return Ok(());

@@ -1,5 +1,6 @@
 mod character_save;
 pub mod cpu;
+mod game_font;
 pub mod ge;
 pub mod interp;
 mod jit_x64;
