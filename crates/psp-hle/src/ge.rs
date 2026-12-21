@@ -133,7 +133,15 @@ enum MotionKey {
     LoadingGlyph { key: u64, title_row: bool },
 }
 
+/// Local hunter nameplate sprite, decoded from the currently bound game atlas.
+pub struct WeaponIcon {
+    pub weapon: crate::weapon::Weapon,
+    pub rgba: [u8; 12 * 15 * 4],
+}
+
 pub struct GeState {
+    pub weapon_icon: Option<std::sync::Arc<WeaponIcon>>,
+    weapon_icon_uv: Option<[f32; 2]>,
     vulkan: Option<vulkan_raster::VulkanRaster>,
     pub base_addr: u32,
     pub offset_addr: u32,
@@ -237,6 +245,7 @@ pub struct GeState {
     item_hud_active: bool,
     status_hud_percent: u8,
     buff_hud_percent: u8,
+    loading_glyph_seen: bool,
     status_hud_active: bool,
     map_hud_percent: u8,
     select_box_hud_percent: u8,
@@ -381,6 +390,9 @@ impl GeState {
             item_hud_active: false,
             status_hud_percent: 100,
             buff_hud_percent: 100,
+            weapon_icon: None,
+            weapon_icon_uv: None,
+            loading_glyph_seen: false,
             status_hud_active: false,
             map_hud_percent: 100,
             select_box_hud_percent: 100,
@@ -439,6 +451,44 @@ impl GeState {
 
     pub fn quest_hud_visible(&self) -> bool {
         self.status_hud_active
+    }
+
+    fn observe_weapon_icon(&mut self, mem: &PspMemory, rect: [f32; 4], uv: [f32; 4]) {
+        // Read the unscaled local nameplate, never a teammate or a menu item.
+        if rect != [4., 52., 16., 67.]
+            || !self.status_hud_active
+            || (self.tex_width, self.tex_height, self.tex_format) != (256, 256, 4)
+        {
+            return;
+        }
+        let [u, v, right, bottom] = uv;
+        if self.weapon_icon_uv == Some([u, v])
+            || right - u != 12.
+            || bottom - v != 15.
+            || !(0.0..=244.).contains(&u)
+            || !(0.0..=241.).contains(&v)
+        {
+            return;
+        }
+        let Some(combat) = crate::weapon::sample(mem, 0, false) else {
+            return;
+        };
+        let mut rgba = [0; 12 * 15 * 4];
+        for (n, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+            let texel = self.sample_texel_uv(
+                mem,
+                u as i32 + (n % 12) as i32,
+                v as i32 + (n / 12) as i32,
+            );
+            pixel.copy_from_slice(&texel.to_le_bytes());
+        }
+        if rgba.chunks_exact(4).any(|p| p[3] != 0) {
+            self.weapon_icon_uv = Some([u, v]);
+            self.weapon_icon = Some(std::sync::Arc::new(WeaponIcon {
+                weapon: combat.weapon,
+                rgba,
+            }));
+        }
     }
 
     fn scale_status_hud(&mut self, prim: u32, vertices: &mut [Vertex3D]) {
@@ -763,6 +813,11 @@ impl GeState {
         self.vulkan
             .as_mut()?
             .take_geometry_frame((fb & 0x1fff_ffff, stride, format))
+    }
+
+    /// Includes software and non-interpolated frames. Consume once per guest tick.
+    pub fn take_loading_glyph(&mut self) -> bool {
+        std::mem::take(&mut self.loading_glyph_seen)
     }
 
     pub fn has_loading_frame(&self, fb: u32, stride: u32, format: u32) -> bool {
@@ -1548,6 +1603,9 @@ impl GeState {
                         let cy1 = max_y.min(sy2);
                         if cx0 < cx1 && cy0 < cy1 {
                             self.pixels_written += ((cx1 - cx0) * (cy1 - cy0)) as u64;
+                            if textured && x0 == 4. {
+                                self.observe_weapon_icon(mem, [x0, y0, x1, y1], [u0, v_0, u1, v_1]);
+                            }
                             let rect = self.hud_sprite_rect(
                                 [min_x as f32, min_y as f32, max_x as f32, max_y as f32],
                                 textured,
@@ -1679,6 +1737,9 @@ impl GeState {
                 } else {
                     [y0, y1]
                 };
+                if textured && x0 == 4. {
+                    self.observe_weapon_icon(mem, [x0, y0, x1, y1], [u0, v_0, u1, v_1]);
+                }
                 let prompt_moved = aligned_y != [y0, y1];
                 let [x0, y0, x1, y1] =
                     self.hud_sprite_rect([x0, aligned_y[0], x1, aligned_y[1]], textured);
@@ -2450,7 +2511,15 @@ impl GeState {
 
             if through && textured && !self.clear_mode {
                 if prim_type == 4 && verts.len() == 4 {
+                    if self.tex_format == 5 && self.tex_width == 512 && self.tex_height == 512
+                        && loading_glyph_slot(&verts).is_some()
+                    {
+                        self.loading_glyph_seen = true;
+                    }
                     let (a, b) = (verts[0], verts[3]);
+                    if a.sx == 4. {
+                        self.observe_weapon_icon(mem, [a.sx, a.sy, b.sx, b.sy], [a.u, a.v, b.u, b.v]);
+                    }
                     self.menu_cues.observe(
                         [a.sx, a.sy, b.sx, b.sy].map(|n| n as i32),
                         [a.u, a.v, b.u, b.v].map(|n| n as i32),

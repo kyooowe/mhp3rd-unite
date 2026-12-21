@@ -28,7 +28,26 @@ master_volume = 1.0
 bgm_volume = 0.8500000238418579
 sfx_volume = 1.0
 enabled_mods = []
-total_playtime_secs = 14841
+total_playtime_secs = 14952
+
+[controller]
+speed = 180.0
+movement_deadzone = 0.15000000596046448
+camera_deadzone = 0.15000000596046448
+buttons = [
+    "South",
+    "East",
+    "West",
+    "North",
+    "LeftTrigger",
+    "RightTrigger",
+    "Start",
+    "Select",
+    "DPadUp",
+    "DPadRight",
+    "DPadDown",
+    "DPadLeft",
+]
 
 [controls]
 invert_camera_y = false

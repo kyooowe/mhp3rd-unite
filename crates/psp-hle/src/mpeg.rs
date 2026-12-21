@@ -311,13 +311,19 @@ impl MpegState {
     }
 
     pub(crate) fn observe_skip_button(&mut self, pressed: bool) {
-        if self.active && pressed && !self.skip_button_down {
+        if pressed && !self.skip_button_down {
+            self.request_skip();
+        }
+        self.skip_button_down = pressed;
+    }
+
+    pub fn request_skip(&mut self) {
+        if self.active {
             // Let the guest drain and close the stream through its normal EOF
             // path while the runtime omits decode and wall-clock delays.
             self.skip_requested = true;
             self.decoded_frames.clear();
         }
-        self.skip_button_down = pressed;
     }
 
     pub fn skip_requested(&self) -> bool {

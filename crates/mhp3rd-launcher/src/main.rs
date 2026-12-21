@@ -67,6 +67,8 @@ enum ExtractProgress {
 }
 
 struct SharedFramebuffer {
+    #[cfg(target_os = "android")]
+    weapon_icon: Option<Arc<psp_hle::ge::WeaponIcon>>,
     quest: Option<Arc<quest_hud::Panel>>,
     combat: Option<psp_hle::weapon::Combat>,
     size: [usize; 2],
@@ -87,6 +89,10 @@ struct RuntimeShared {
     stop: AtomicBool,
     running: AtomicBool,
     pending_tap_buttons: AtomicU32,
+    #[cfg(any(test, target_os = "android"))]
+    guard_tap: touch::guard::GuardTap,
+    #[cfg(any(test, target_os = "android"))]
+    visibility: touch::scene::Visibility,
     ctrl_buttons: AtomicU32,
     ctrl_lx: AtomicU8,
     ctrl_ly: AtomicU8,
@@ -119,6 +125,10 @@ impl RuntimeShared {
             stop: AtomicBool::new(false),
             running: AtomicBool::new(running),
             pending_tap_buttons: AtomicU32::new(0),
+            #[cfg(any(test, target_os = "android"))]
+            guard_tap: Default::default(),
+            #[cfg(any(test, target_os = "android"))]
+            visibility: Default::default(),
             ctrl_buttons: AtomicU32::new(0),
             ctrl_lx: AtomicU8::new(128),
             ctrl_ly: AtomicU8::new(128),
@@ -135,6 +145,8 @@ impl RuntimeShared {
             capture_geometry: AtomicBool::new(false),
             frame_seq: AtomicU64::new(0),
             fb: Mutex::new(SharedFramebuffer {
+                #[cfg(target_os = "android")]
+                weapon_icon: None,
                 quest: None,
                 combat: None,
                 size: [480, 272],
@@ -155,6 +167,8 @@ impl RuntimeShared {
 #[derive(Default)]
 struct KeyboardTaps {
     recent: [u32; 2],
+    #[cfg(any(test, target_os = "android"))]
+    chain_press: u32,
 }
 
 impl KeyboardTaps {
@@ -164,6 +178,13 @@ impl KeyboardTaps {
             *self = Self::default();
             return 0;
         }
+
+        #[cfg(any(test, target_os = "android"))]
+        let taps = {
+            // Strip touch metadata before storing the three-frame PSP input.
+            self.chain_press = touch::chain::decode(taps);
+            taps & 0xffff
+        };
 
         // Some guest menus sample the controller less often than the worker runs a frame.
         // Keep a quick key tap down for three emulated frames, then release it.
@@ -529,15 +550,22 @@ fn spawn_emulation_worker(
             let mut loading_screen = false;
             let mut rendered_title_menu_row = 0;
             let mut keyboard_taps = KeyboardTaps::default();
+            #[cfg(target_os = "android")]
+            let mut chain = touch::chain::Chain::default();
             let mut resolution = RenderResolution::default();
             let mut fast_boot = FastBoot::new(dev_save.is_none() && cpu.is_portable_3rd_hd());
 
             #[cfg(target_os = "android")]
             let mut last_task = [0u8; 16];
+            #[cfg(target_os = "android")]
+            let mut scenes = touch::scene::Detector::default();
             while !shared.stop.load(Ordering::Relaxed) && cpu.running {
                 #[cfg(target_os = "android")]
                 {
                     if platform::paused() {
+                        shared.guard_tap.clear();
+                        chain = Default::default();
+                        keyboard_taps = Default::default();
                         shared.ctrl_buttons.store(0, Ordering::Relaxed);
                         shared.pending_tap_buttons.store(0, Ordering::Relaxed);
                         shared.ctrl_lx.store(128, Ordering::Relaxed);
@@ -566,10 +594,24 @@ fn spawn_emulation_worker(
                     cpu.ge.set_keyboard_prompts(prompts);
                     menu_render_cooldown = 0;
                 }
-                let mut buttons = keyboard_taps.buttons_for_frame(&shared, cpu.osk.request.is_some());
+                #[cfg(target_os = "android")]
+                let controls_enabled = shared.visibility.get() == touch::scene::Scene::Controls;
+                #[cfg(not(target_os = "android"))]
+                let controls_enabled = true;
+                let mut buttons = keyboard_taps.buttons_for_frame(
+                    &shared, !controls_enabled || cpu.osk.request.is_some(),
+                );
                 let interactive = cpu.osk.request.is_none() && !cpu.is_playing_movie();
                 let menu = interactive.then(|| psp_hle::mouse_menu::active(&mem)).flatten();
-                let playing = interactive && menu.is_none() && psp_hle::mouse_camera::gameplay(&mem);
+                let playing = controls_enabled && interactive && menu.is_none() && psp_hle::mouse_camera::gameplay(&mem);
+                #[cfg(target_os = "android")]
+                if playing {
+                    buttons |= shared.guard_tap.next();
+                    buttons |= chain.advance(&mem, keyboard_taps.chain_press, buttons);
+                } else {
+                    chain = Default::default();
+                    shared.guard_tap.clear();
+                }
                 let (motion, attack) = {
                     let mut mouse = shared.mouse.lock().unwrap();
                     buttons |= mouse.navigation.advance(
@@ -595,6 +637,12 @@ fn spawn_emulation_worker(
                     cpu.osk.complete(&mut mem, id, response);
                 }
                 let in_movie = cpu.is_playing_movie();
+                #[cfg(target_os = "android")]
+                if in_movie && shared.visibility.skipping(touch::scene::Scene::Movie) {
+                    cpu.mpeg.request_skip();
+                }
+                #[cfg(target_os = "android")]
+                let advance_intro = shared.visibility.skipping(touch::scene::Scene::Entrance);
                 let (
                     fast_boot_skip_render,
                     fast_boot_suppress_publish,
@@ -609,8 +657,8 @@ fn spawn_emulation_worker(
                 if fast_boot_finished {
                     cpu.disarm_opening_movie_skip();
                 }
-                cpu.ctrl_lx = shared.ctrl_lx.load(Ordering::Relaxed);
-                cpu.ctrl_ly = shared.ctrl_ly.load(Ordering::Relaxed);
+                cpu.ctrl_lx = if controls_enabled { shared.ctrl_lx.load(Ordering::Relaxed) } else { 128 };
+                cpu.ctrl_ly = if controls_enabled { shared.ctrl_ly.load(Ordering::Relaxed) } else { 128 };
                 cpu.ctrl_buttons = buttons | fast_boot_buttons;
 
                 let action_bits = buttons & 0x0000_6008; // PSP_CIRCLE | PSP_CROSS | PSP_START
@@ -678,6 +726,10 @@ fn spawn_emulation_worker(
                     0
                 };
 
+                #[cfg(target_os = "android")]
+                if advance_intro {
+                    cpu.ge.skip_render = true;
+                }
                 let pixels_before = cpu.ge.pixels_written;
                 let draws_before = cpu.ge.non_through_prim_count;
                 let lists_before = cpu.ge.list_count;
@@ -706,6 +758,31 @@ fn spawn_emulation_worker(
                     *request = cpu.osk.request.clone();
                 }
                 cpu.hle_logs.clear();
+
+                #[cfg(target_os = "android")]
+                {
+                    let lists = cpu.ge.list_count != lists_before;
+                    let draws = cpu.ge.non_through_prim_count != draws_before;
+                    let next = scenes.update(&mut cpu, &mem, fast_boot.is_active(), lists, draws);
+                    if next != shared.visibility.get() {
+                        keyboard_taps = Default::default();
+                        shared.pending_tap_buttons.store(0, Ordering::Relaxed);
+                        shared.ctrl_buttons.store(0, Ordering::Relaxed);
+                        shared.ctrl_lx.store(128, Ordering::Relaxed);
+                        shared.ctrl_ly.store(128, Ordering::Relaxed);
+                        shared.guard_tap.clear();
+                        chain = Default::default();
+                        shared.mouse.lock().unwrap().swipe(egui::Vec2::ZERO, false);
+                        shared.visibility.publish(next);
+                    }
+                    // Run the guest's own entrance script through to completion.
+                    // Do not present skipped frames or sleep between them.
+                    if advance_intro {
+                        pacing = WorkerPacing::default();
+                        last_vblank_at = Instant::now();
+                        continue;
+                    }
+                }
 
                 menu_render_cooldown = menu_render_cooldown.saturating_sub(1);
 
@@ -907,6 +984,12 @@ fn spawn_emulation_worker(
                     if let Ok(mut guard) = shared.fb.lock() {
                         std::mem::swap(&mut guard.pixels, &mut scratch_pixels);
                         guard.quest = quest;
+                        #[cfg(target_os = "android")]
+                        if let Some(icon) = &cpu.ge.weapon_icon {
+                            if !guard.weapon_icon.as_ref().is_some_and(|old| Arc::ptr_eq(old, icon)) {
+                                guard.weapon_icon = Some(Arc::clone(icon));
+                            }
+                        }
                         // Touch actions must work even when a render pass omits the status bar.
                         let sample_weapon = if cfg!(target_os = "android") {
                             playing && !in_movie_now && cpu.osk.request.is_none()
@@ -1874,6 +1957,12 @@ impl LauncherApp {
                 .ctrl_buttons
                 .store(manual_buttons, Ordering::Relaxed);
 
+            #[cfg(target_os = "android")]
+            let scene = rt.shared.visibility.get();
+            #[cfg(target_os = "android")]
+            let show_overlay = scene == touch::scene::Scene::Controls;
+            #[cfg(not(target_os = "android"))]
+            let show_overlay = true;
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                 .show(ctx, |ui| {
@@ -1904,6 +1993,10 @@ impl LauncherApp {
                             ));
                             rt.quest = guard.quest.clone();
                             rt.combat = guard.combat;
+                            #[cfg(target_os = "android")]
+                            if let Some(icon) = &guard.weapon_icon {
+                                rt.touch.sync_icon(ctx, icon);
+                            }
                             rt.last_presented_seq = guard.seq;
                         }
                         if let Some((img, captured, interpolate, geometry)) = upload {
@@ -1955,10 +2048,10 @@ impl LauncherApp {
                     ) {
                         ctx.request_repaint_after(next);
                     }
-                    if let Some(panel) = rt.quest.as_ref().filter(|_| text_request.is_none()) {
+                    if let Some(panel) = rt.quest.as_ref().filter(|_| show_overlay && text_request.is_none()) {
                         quest_hud::paint(ui.painter(), rect, panel);
                     }
-                    if let Some(combat) = rt.combat.filter(|_| self.config.weapon_hud && text_request.is_none()) {
+                    if let Some(combat) = rt.combat.filter(|_| show_overlay && self.config.weapon_hud && text_request.is_none()) {
                         let input = weapon_hud::Input {
                             keys: &self.weapon_keys,
                             device: rt.shared.prompt_device.load(Ordering::Relaxed),
@@ -2034,11 +2127,14 @@ impl LauncherApp {
                 close_requested |= rt.touch.frame(
                     ctx,
                     &rt.shared,
-                    text_request.is_some() || platform::paused(),
+                    !show_overlay || text_request.is_some() || platform::paused(),
                     self.config.touch,
                     rt.combat.map(|c| touch::Attack { weapon: c.weapon, drawn: c.drawn }),
                     rt.dev,
                 );
+                if text_request.is_none() && !platform::paused() {
+                    touch::scene::skip_button(ctx, &rt.shared.visibility, scene);
+                }
             }
             let is_running = rt.shared.running.load(Ordering::Relaxed);
             if is_running {

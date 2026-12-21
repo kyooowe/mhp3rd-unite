@@ -292,6 +292,19 @@ fn guide_rows(c: Combat) -> [GuideRow; 4] {
     })
 }
 
+// Share the guide's per-weapon command IDs with Android touch input.
+#[cfg(any(test, target_os = "android"))]
+pub(crate) fn chain_window(c: Combat, mask: u32) -> Option<bool> {
+    if !c.drawn || c.followups.is_none() || matches!(c.weapon, Bow | HeavyBowgun | LightBowgun)
+        || matches!(c.state, WeaponState::Charging { .. })
+        || (c.weapon == GreatSword && mask == T)
+        || (c.weapon == Gunlance && mask == O)
+    {
+        return None;
+    }
+    guide_rows(c).into_iter().find(|r| r.combo && r.hint.1 == mask).map(|r| r.available)
+}
+
 // Command IDs come from the hunter's per-weapon input flags. A motion can
 // accept several IDs for one button (direction, stance or combo stage).
 // Keep the normal guide for motions with no recognized attack windows.
@@ -764,6 +777,30 @@ mod tests {
             followups: None,
             state: WeaponState::Unknown,
             gauge: None,
+        }
+    }
+
+    #[test]
+    fn melee_chain_windows_match_drawn_basic_attack_replays() {
+        // Command bitsets sampled before and at the first valid follow-up.
+        // Other commands can open earlier, even on the same motion.
+        for (weapon, button, listed, before, ready) in [
+            (GreatSword, O, 4_864, 0, 4_864),
+            (SwordShield, T, 33_603_590, 0, 33_603_590),
+            (Hammer, T, 4, 0, 4),
+            (Lance, T, 533_574, 0, 533_574),
+            (LongSword, T, 395_832, 0, 395_832),
+            (SwitchAxe, T, 3_072, 0, 3_072),
+            (Gunlance, T, 66, 0, 66),
+            (DualBlades, O, 550, 0, 6),
+            (DualBlades, T, 550, 6, 518),
+            (HuntingHorn, T, 620, 64, 620),
+        ] {
+            let mut c = combat(weapon);
+            for (open, expected) in [(before, false), (ready, true)] {
+                c.followups = Some(Followups { listed, open });
+                assert_eq!(chain_window(c, button), Some(expected), "{weapon:?}");
+            }
         }
     }
 

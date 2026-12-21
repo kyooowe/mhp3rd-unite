@@ -1,36 +1,12 @@
-#[path="../src/dev_play.rs"] mod dev_play; const TITLE_MENU_ROW_ADDR:u32=0x09f4fb80;
-use psp_hle::{cpu::CpuState,memory::PspMemory};use std::time::{Duration,Instant};
-fn guest_label(mem: &PspMemory, base: u32) -> String {
-    let bytes: Vec<_> = (0..28).map(|i| mem.read_u8(base+32+i)).take_while(|&c| c != 0).collect();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-fn stage(mem: &PspMemory) -> String { guest_label(mem, 0x0A055E80) }
-fn task(mem: &PspMemory) -> String { guest_label(mem, 0x0A05E600) }
-fn village_ready(mem: &PspMemory) -> bool {
-    let character=mem.read_u32(0x08AB3640);
-    let next=mem.read_u32(0x0A25DD28);
-    let scene=mem.read_u32(0x08ABAE14);
-    task(mem) == "lobby_task.ovl" && stage(mem).starts_with("P_v00a00") &&
-        character >= 0x08800000 && next >= 0x08800000 && scene >= 0x08800000 &&
-        mem.is_valid_range(character+0x60472,8) && mem.is_valid_range(next,0x2c) &&
-        mem.is_valid_range(scene,0x24) && mem.read_u32(next)==0 && mem.read_u32(scene+0x20)&4==0
-}
-fn move_to_quest(mem: &mut PspMemory) {
-    assert!(village_ready(mem),"village was not ready at profile launch: task={} stage={}",task(mem),stage(mem));
-    let quest: u16 = std::env::var("MAP_QUEST_ID").unwrap().parse().unwrap();
-    let chr=mem.read_u32(0x08AB3640);
-    let next=mem.read_u32(0x0A25DD28);
-    let scene=mem.read_u32(0x08ABAE14);
-    mem.write_u16(chr+0x60472,quest);
-    mem.write_u32(next+0x28,u32::MAX);
-    mem.write_u8(chr+0x60478,if quest>=10000 {3} else {2});
-    mem.write_u32(next,30);
-    mem.write_u8(chr+0x60479,0);
-    mem.write_u32(scene+0x20,mem.read_u32(scene+0x20)|4);
-    println!("NATIVE_DEPARTURE quest={quest} QPC_MS={:.3}",0.0);
-}
-
-
+//! Headless Sword & Shield regression replay. Set MHP3RD_ISO to the NPJB40001
+//! disc and MHP3RD_MOVIE_SAVE to a save root with a Sword & Shield hunter.
+//! The replay uses the same disposable save copy as Android Dev Play.
+#[path = "../src/dev_play.rs"]
+mod dev_play;
+#[path = "../src/touch/guard.rs"]
+mod guard;
+const TITLE_MENU_ROW_ADDR: u32 = 0x09f4fb80;
+use psp_hle::{cpu::CpuState, memory::PspMemory};
 const DEMO_SPLASH_FLAG_ADDR: u32 = 0x09F4_FB7C;
 const GUEST_TASK_NAME_ADDR: u32 = 0x0A05_E620;
 const FAST_BOOT_MAX_FRAMES: u16 = 1800;
@@ -150,10 +126,15 @@ impl FastBoot {
     }
 }
 
-fn main(){let start=Instant::now();
-    let mut iso = psp_iso::iso9660::IsoReader::open(std::env::var_os("MHP3RD_ISO").unwrap()).unwrap();
+fn main() {
+    let mut iso =
+        psp_iso::iso9660::IsoReader::open(std::env::var_os("MHP3RD_ISO").unwrap()).unwrap();
     let raw = iso.read_file("PSP_GAME/SYSDIR/EBOOT.BIN").unwrap();
-    let bytes = if raw.starts_with(b"~PSP") { psp_decrypt::decrypt_psp(&raw).unwrap() } else { raw };
+    let bytes = if raw.starts_with(b"~PSP") {
+        psp_decrypt::decrypt_psp(&raw).unwrap()
+    } else {
+        raw
+    };
     let mut cpu = CpuState::new();
     let mut mem = PspMemory::new();
     cpu.load_elf(&psp_elf::PspElf::parse(&bytes).unwrap(), &mut mem);
@@ -161,16 +142,54 @@ fn main(){let start=Instant::now();
     cpu.iso = Some(iso);
     cpu.savedata_directory = Some(std::env::var_os("MHP3RD_MOVIE_SAVE").unwrap().into());
     cpu.logging_enabled = false;
-let save=dev_play::DevSave::copy_from(cpu.savedata_directory.as_ref().unwrap()).unwrap();
-cpu.savedata_directory=Some(save.0.clone());
-dev_play::prepare(&mut cpu,&mut mem,&std::sync::atomic::AtomicBool::new(false)).unwrap();
-let a=psp_hle::weapon::hunter(&mem).unwrap();
-let mut prev=(0,0,0,0);
-for i in 0..3350{
-cpu.ctrl_buttons=match i {1450..=1462=>0x1000,1700..=1702=>0x1200,1950..=1979=>0x1200,2200..=2205=>0x200,2206..=2211=>0x1200,2450..=2458=>0x1200,2700..=2714=>0x1200,2950..=2952=>0x200,2953..=2955=>0x1200,_=>0};
-cpu.ge.skip_render=true;
-psp_hle::interp::run_frame(&mut cpu,&mut mem,1500000);
-let v=(mem.read_u32(a+0x27c)&8,mem.read_u8(a+0x220),mem.read_u32(a+0x14a8),cpu.ctrl_buttons);
-if v!=prev||i%200==0{println!("SNS {i} {:?} frame={:.1} len={:.1} hp={} ",v,f32::from_bits(mem.read_u32(a+0xf84)),f32::from_bits(mem.read_u32(a+0xf94)),mem.read_u16(a+0x246));prev=v;}
-}
+    let save = dev_play::DevSave::copy_from(cpu.savedata_directory.as_ref().unwrap()).unwrap();
+    cpu.savedata_directory = Some(save.0.clone());
+    dev_play::prepare(
+        &mut cpu,
+        &mut mem,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let a = psp_hle::weapon::hunter(&mem).unwrap();
+    assert_eq!(
+        psp_hle::weapon::sample(&mem, 0, false).unwrap().weapon,
+        psp_hle::weapon::Weapon::SwordShield,
+        "Use a Sword & Shield save"
+    );
+    // Compare one touchscreen press to a held chord in the same quest.
+    // Wait out the entrance, draw the sword, then allow recovery between attacks.
+    let tap = guard::GuardTap::default();
+    let mut attacks = [None; 6];
+    for i in 0..2620 {
+        if i == 1751 {
+            tap.press(0x1200, guard::Timing::Extend);
+        }
+        if i == 2202 {
+            tap.press(0x2200, guard::Timing::Extend);
+        }
+        cpu.ctrl_buttons = match i {
+            1450..=1462 => 0x1000,
+            1600..=1602 | 1902..=1931 => 0x1200,
+            2053..=2055 | 2353..=2382 => 0x2200,
+            _ => tap.next(),
+        };
+        cpu.ge.skip_render = true;
+        psp_hle::interp::run_frame(&mut cpu, &mut mem, 1500000);
+        for (index, frame) in [1600, 1751, 1902, 2053, 2202, 2353].into_iter().enumerate() {
+            if (frame..frame + 24).contains(&i) && mem.read_u8(a + 0x220) == 9 {
+                attacks[index].get_or_insert(mem.read_u32(a + 0x14a8));
+            }
+        }
+    }
+    for (label, rows) in ["Rising Slash", "Guard Slash"]
+        .into_iter()
+        .zip(attacks.chunks_exact(3))
+    {
+        println!("{label} (short, buffered, held) {rows:?}");
+        assert_eq!(rows[0], None);
+        assert!(rows[1].is_some());
+        assert_eq!(rows[1], rows[2]);
+    }
+    assert_ne!(attacks[1], attacks[4]);
+    tap.clear();
 }

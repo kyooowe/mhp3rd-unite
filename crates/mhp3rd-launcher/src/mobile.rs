@@ -463,6 +463,9 @@ pub(super) fn show(app: &mut LauncherApp, ctx: &egui::Context) {
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(INK))
         .show(ctx, |ui| {
+            if app.tab == Tab::Controls && pages::editing_layout(app, ui) {
+                return;
+            }
             let area = ui.max_rect();
             let strip = Rect::from_min_size(area.min, vec2(82., area.height()));
             if app.tab == Tab::Home {
