@@ -3,6 +3,7 @@
 pub mod chain;
 pub mod editor;
 pub mod guard;
+pub mod items;
 pub mod scene;
 mod icons;
 use crate::{weapon_hud, RuntimeShared};
@@ -181,6 +182,8 @@ fn layout_for(area: Rect, settings: Settings, profile: Option<Attack>) -> [Contr
         at(-0.315, 0.785, 0.055, Key(0x2200), "R+O"),
     ];
     if let Some(profile) = profile {
+        // Stack Start above Select so the bottom-center wheel stays reachable.
+        standard[11] = at(0.53, 0.725, 0.057, Key(8), "Start");
         // The featured action sits above the primary attack, with compact side actions.
         for (slot, x, y, r) in [
             (3, -0.32, 0.632, 0.104),
@@ -238,6 +241,7 @@ struct Finger {
 }
 #[derive(Default)]
 pub struct Overlay {
+    pub items: items::Gestures,
     icon: Option<(Weapon, egui::TextureHandle)>,
     fingers: Vec<Finger>,
     attack: Option<Attack>,
@@ -414,11 +418,23 @@ impl Overlay {
             }
             for event in &i.events {
                 if let egui::Event::Touch { id, phase, pos, .. } = event {
-                    exit |= self.event(&controls, *id, *phase, *pos, i.time);
+                    // At maximum wheel size the outer frames can reach Select
+                    // or a custom button. Only claim touches that start off a button.
+                    let on_button = *phase == TouchPhase::Start && controls.iter().any(|c| {
+                        c.r > 0. && c.center.distance(*pos) <= c.r
+                    });
+                    if on_button {
+                        exit |= self.event(&controls, *id, *phase, *pos, i.time);
+                    } else if let Some(command) = self.items.event(*id, *phase, *pos) {
+                        self.taps |= command;
+                    } else {
+                        exit |= self.event(&controls, *id, *phase, *pos, i.time);
+                    }
                 }
             }
             true
         });
+        shared.item_drag.store(self.items.drag.to_bits(), std::sync::atomic::Ordering::Release);
         let command = self.guard_command.take();
         let pressed = self.taps | command.map_or(0, |(mask, _)| mask);
         if dev && pressed != 0 {
@@ -444,7 +460,7 @@ impl Overlay {
         }
         let mask = std::mem::take(&mut self.chain_mask);
         if active {
-            let tag = if command.is_some()
+            let tag = if taps & items::MASK != 0 || command.is_some()
                 || (attack.is_some_and(|a| a.drawn) && taps != 0 && mask != taps)
             {
                 chain::CANCEL
@@ -670,6 +686,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn enlarged_item_wheel_does_not_steal_select() {
+        let ctx = egui::Context::default();
+        let shared = RuntimeShared::new(false, 1, 0);
+        let mut overlay = Overlay::default();
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(891., 540.));
+        let settings = Settings::default();
+        let attack = Some(Attack::PREVIEW);
+        let pos = layout_for(area, settings, attack)[10].center;
+        overlay.items.visible = true;
+        overlay.items.layout(area, 100);
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(area),
+            events: vec![egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: TouchId(1),
+                phase: TouchPhase::Start,
+                pos,
+                force: None,
+            }],
+            ..Default::default()
+        }, |ctx| { overlay.frame(ctx, &shared, false, settings, attack, false); });
+        assert_eq!(shared.ctrl_buttons.load(Relaxed), 1);
     }
 
     #[test]

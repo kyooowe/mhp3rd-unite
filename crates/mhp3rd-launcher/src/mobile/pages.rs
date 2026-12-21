@@ -323,15 +323,15 @@ fn graphics(app: &mut LauncherApp, ui: &mut Ui) {
         }
     });
     card(ui, "HUD size", |ui| {
-        for (name, v) in [
-            ("Items", &mut c.item_hud_percent),
-            ("Health and stamina", &mut c.status_hud_percent),
-            ("Buffs", &mut c.buff_hud_percent),
-            ("Map", &mut c.map_hud_percent),
-            ("Selection box", &mut c.select_box_hud_percent),
+        for (name, minimum, v) in [
+            ("Items", 75, &mut c.item_hud_percent),
+            ("Health and stamina", 50, &mut c.status_hud_percent),
+            ("Buffs", 50, &mut c.buff_hud_percent),
+            ("Map", 50, &mut c.map_hud_percent),
+            ("Selection box", 50, &mut c.select_box_hud_percent),
         ] {
             changed |= ui
-                .add(Slider::new(v, 50..=100).suffix("%").text(name))
+                .add(Slider::new(v, minimum..=100).suffix("%").text(name))
                 .changed();
         }
     });

@@ -8,8 +8,10 @@ mod mobile;
 mod mods;
 mod mouse;
 mod navigation;
+mod item_wheel;
 mod quest_hud;
 mod saves;
+mod scene;
 mod weapon_hud;
 #[cfg(any(test, target_os = "android"))]
 mod touch;
@@ -69,6 +71,11 @@ enum ExtractProgress {
 struct SharedFramebuffer {
     #[cfg(target_os = "android")]
     weapon_icon: Option<Arc<psp_hle::ge::WeaponIcon>>,
+    #[cfg(target_os = "android")]
+    wheel_visible: bool,
+    #[cfg(target_os = "android")]
+    wheel_offset: f32,
+    previews: psp_hle::ge::item_preview::Previews,
     quest: Option<Arc<quest_hud::Panel>>,
     combat: Option<psp_hle::weapon::Combat>,
     size: [usize; 2],
@@ -91,14 +98,15 @@ struct RuntimeShared {
     pending_tap_buttons: AtomicU32,
     #[cfg(any(test, target_os = "android"))]
     guard_tap: touch::guard::GuardTap,
-    #[cfg(any(test, target_os = "android"))]
-    visibility: touch::scene::Visibility,
+    visibility: scene::Visibility,
     ctrl_buttons: AtomicU32,
     ctrl_lx: AtomicU8,
     ctrl_ly: AtomicU8,
     mouse: Mutex<mouse::MouseInput>,
     keyboard_prompts: Mutex<Option<psp_hle::ge::KeyboardPrompts>>,
     resolution_scale: AtomicU32,
+    #[cfg(any(test, target_os = "android"))]
+    item_drag: AtomicU32,
     item_hud_percent: AtomicU8,
     status_hud_percent: AtomicU8,
     buff_hud_percent: AtomicU8,
@@ -127,7 +135,6 @@ impl RuntimeShared {
             pending_tap_buttons: AtomicU32::new(0),
             #[cfg(any(test, target_os = "android"))]
             guard_tap: Default::default(),
-            #[cfg(any(test, target_os = "android"))]
             visibility: Default::default(),
             ctrl_buttons: AtomicU32::new(0),
             ctrl_lx: AtomicU8::new(128),
@@ -135,6 +142,8 @@ impl RuntimeShared {
             mouse: Mutex::default(),
             keyboard_prompts: Mutex::new(None),
             resolution_scale: AtomicU32::new(resolution_scale),
+            #[cfg(any(test, target_os = "android"))]
+            item_drag: AtomicU32::new(0),
             item_hud_percent: AtomicU8::new(100),
             status_hud_percent: AtomicU8::new(100),
             buff_hud_percent: AtomicU8::new(100),
@@ -147,6 +156,11 @@ impl RuntimeShared {
             fb: Mutex::new(SharedFramebuffer {
                 #[cfg(target_os = "android")]
                 weapon_icon: None,
+                #[cfg(target_os = "android")]
+                wheel_visible: false,
+                #[cfg(target_os = "android")]
+                wheel_offset: 0.,
+                previews: Default::default(),
                 quest: None,
                 combat: None,
                 size: [480, 272],
@@ -169,6 +183,8 @@ struct KeyboardTaps {
     recent: [u32; 2],
     #[cfg(any(test, target_os = "android"))]
     chain_press: u32,
+    #[cfg(any(test, target_os = "android"))]
+    item_press: u32,
 }
 
 impl KeyboardTaps {
@@ -183,6 +199,7 @@ impl KeyboardTaps {
         let taps = {
             // Strip touch metadata before storing the three-frame PSP input.
             self.chain_press = touch::chain::decode(taps);
+            self.item_press = taps & touch::items::MASK;
             taps & 0xffff
         };
 
@@ -202,6 +219,7 @@ struct RuntimeSession {
     #[cfg(not(target_os = "android"))]
     gilrs: Option<Gilrs>,
     last_presented_seq: u64,
+    wheel: item_wheel::Wheel,
     quest: Option<Arc<quest_hud::Panel>>,
     combat: Option<psp_hle::weapon::Combat>,
     window_mode_applied: Option<WindowMode>,
@@ -552,13 +570,18 @@ fn spawn_emulation_worker(
             let mut keyboard_taps = KeyboardTaps::default();
             #[cfg(target_os = "android")]
             let mut chain = touch::chain::Chain::default();
+            #[cfg(target_os = "android")]
+            cpu.ge.center_item_hud(true);
+            #[cfg(target_os = "android")]
+            let mut item_input = touch::items::Input::default();
             let mut resolution = RenderResolution::default();
             let mut fast_boot = FastBoot::new(dev_save.is_none() && cpu.is_portable_3rd_hd());
 
             #[cfg(target_os = "android")]
             let mut last_task = [0u8; 16];
-            #[cfg(target_os = "android")]
-            let mut scenes = touch::scene::Detector::default();
+            let mut scenes = scene::Detector::default();
+            #[cfg(not(target_os = "android"))]
+            let mut skip_input = scene::SkipInput::default();
             while !shared.stop.load(Ordering::Relaxed) && cpu.running {
                 #[cfg(target_os = "android")]
                 {
@@ -594,24 +617,30 @@ fn spawn_emulation_worker(
                     cpu.ge.set_keyboard_prompts(prompts);
                     menu_render_cooldown = 0;
                 }
-                #[cfg(target_os = "android")]
-                let controls_enabled = shared.visibility.get() == touch::scene::Scene::Controls;
-                #[cfg(not(target_os = "android"))]
-                let controls_enabled = true;
+                let controls_enabled = matches!(shared.visibility.get(), scene::Scene::Controls | scene::Scene::ItemBox);
                 let mut buttons = keyboard_taps.buttons_for_frame(
-                    &shared, !controls_enabled || cpu.osk.request.is_some(),
+                    &shared, (cfg!(target_os = "android") && !controls_enabled) || cpu.osk.request.is_some(),
                 );
-                let interactive = cpu.osk.request.is_none() && !cpu.is_playing_movie();
+                #[cfg(not(target_os = "android"))]
+                {
+                    buttons = skip_input.filter(&shared.visibility, buttons);
+                }
+                let interactive = controls_enabled && cpu.osk.request.is_none() && !cpu.is_playing_movie();
                 let menu = interactive.then(|| psp_hle::mouse_menu::active(&mem)).flatten();
-                let playing = controls_enabled && interactive && menu.is_none() && psp_hle::mouse_camera::gameplay(&mem);
+                let playing = interactive && menu.is_none() && psp_hle::mouse_camera::gameplay(&mem);
                 #[cfg(target_os = "android")]
                 if playing {
                     buttons |= shared.guard_tap.next();
                     buttons |= chain.advance(&mem, keyboard_taps.chain_press, buttons);
+                    let drag = f32::from_bits(shared.item_drag.load(Ordering::Acquire));
+                    buttons |= item_input.advance(&mut mem, keyboard_taps.item_press, buttons, drag);
                 } else {
+                    item_input = Default::default();
                     chain = Default::default();
                     shared.guard_tap.clear();
                 }
+                #[cfg(target_os = "android")]
+                cpu.ge.set_item_drag(item_input.offset);
                 let (motion, attack) = {
                     let mut mouse = shared.mouse.lock().unwrap();
                     buttons |= mouse.navigation.advance(
@@ -637,12 +666,10 @@ fn spawn_emulation_worker(
                     cpu.osk.complete(&mut mem, id, response);
                 }
                 let in_movie = cpu.is_playing_movie();
-                #[cfg(target_os = "android")]
-                if in_movie && shared.visibility.skipping(touch::scene::Scene::Movie) {
+                if in_movie && shared.visibility.skipping(scene::Scene::Movie) {
                     cpu.mpeg.request_skip();
                 }
-                #[cfg(target_os = "android")]
-                let advance_intro = shared.visibility.skipping(touch::scene::Scene::Entrance);
+                let advance_intro = shared.visibility.skipping(scene::Scene::Entrance);
                 let (
                     fast_boot_skip_render,
                     fast_boot_suppress_publish,
@@ -726,7 +753,6 @@ fn spawn_emulation_worker(
                     0
                 };
 
-                #[cfg(target_os = "android")]
                 if advance_intro {
                     cpu.ge.skip_render = true;
                 }
@@ -759,7 +785,6 @@ fn spawn_emulation_worker(
                 }
                 cpu.hle_logs.clear();
 
-                #[cfg(target_os = "android")]
                 {
                     let lists = cpu.ge.list_count != lists_before;
                     let draws = cpu.ge.non_through_prim_count != draws_before;
@@ -770,9 +795,12 @@ fn spawn_emulation_worker(
                         shared.ctrl_buttons.store(0, Ordering::Relaxed);
                         shared.ctrl_lx.store(128, Ordering::Relaxed);
                         shared.ctrl_ly.store(128, Ordering::Relaxed);
-                        shared.guard_tap.clear();
-                        chain = Default::default();
-                        shared.mouse.lock().unwrap().swipe(egui::Vec2::ZERO, false);
+                        #[cfg(target_os = "android")]
+                        {
+                            shared.guard_tap.clear();
+                            chain = Default::default();
+                            shared.mouse.lock().unwrap().swipe(egui::Vec2::ZERO, false);
+                        }
                         shared.visibility.publish(next);
                     }
                     // Run the guest's own entrance script through to completion.
@@ -984,6 +1012,12 @@ fn spawn_emulation_worker(
                     if let Ok(mut guard) = shared.fb.lock() {
                         std::mem::swap(&mut guard.pixels, &mut scratch_pixels);
                         guard.quest = quest;
+                        guard.previews = if show_hud { cpu.ge.item_previews(&mem) } else { Default::default() };
+                        #[cfg(target_os = "android")]
+                        {
+                            guard.wheel_offset = item_input.offset;
+                            guard.wheel_visible = show_hud && cpu.ge.item_hud_visible() && playing;
+                        }
                         #[cfg(target_os = "android")]
                         if let Some(icon) = &cpu.ge.weapon_icon {
                             if !guard.weapon_icon.as_ref().is_some_and(|old| Arc::ptr_eq(old, icon)) {
@@ -1185,6 +1219,8 @@ impl LauncherApp {
         cc.egui_ctx.set_style(style);
 
         let config = LauncherConfig::load();
+        #[cfg(target_os = "android")]
+        let config = LauncherConfig { item_hud_percent: config.item_hud_percent.max(75), ..config };
         let resolved_bindings = ResolvedKeyBindings::from_config(&config.controls);
         let mut app = Self {
             config,
@@ -1603,6 +1639,7 @@ impl LauncherApp {
                             #[cfg(not(target_os = "android"))]
                             gilrs: controller::init(),
                             last_presented_seq: u64::MAX,
+                            wheel: Default::default(),
                             quest: None,
                             combat: None,
                             window_mode_applied: None,
@@ -1957,12 +1994,8 @@ impl LauncherApp {
                 .ctrl_buttons
                 .store(manual_buttons, Ordering::Relaxed);
 
-            #[cfg(target_os = "android")]
             let scene = rt.shared.visibility.get();
-            #[cfg(target_os = "android")]
-            let show_overlay = scene == touch::scene::Scene::Controls;
-            #[cfg(not(target_os = "android"))]
-            let show_overlay = true;
+            let show_overlay = scene == scene::Scene::Controls;
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                 .show(ctx, |ui| {
@@ -1993,6 +2026,12 @@ impl LauncherApp {
                             ));
                             rt.quest = guard.quest.clone();
                             rt.combat = guard.combat;
+                            #[cfg(target_os = "android")]
+                            {
+                                rt.touch.items.visible = guard.wheel_visible;
+                                rt.wheel.offset = guard.wheel_offset;
+                            }
+                            rt.wheel.sync(ctx, &guard.previews);
                             #[cfg(target_os = "android")]
                             if let Some(icon) = &guard.weapon_icon {
                                 rt.touch.sync_icon(ctx, icon);
@@ -2036,7 +2075,7 @@ impl LauncherApp {
                         ctx,
                         &self.config,
                         &rt.shared.mouse,
-                        text_request.is_some() || close_requested,
+                        text_request.is_some() || close_requested || matches!(scene, scene::Scene::Movie | scene::Scene::Entrance),
                         rect,
                     );
                     if let Some(next) = rt.presentation.paint(
@@ -2051,13 +2090,23 @@ impl LauncherApp {
                     if let Some(panel) = rt.quest.as_ref().filter(|_| show_overlay && text_request.is_none()) {
                         quest_hud::paint(ui.painter(), rect, panel);
                     }
-                    if let Some(combat) = rt.combat.filter(|_| show_overlay && self.config.weapon_hud && text_request.is_none()) {
+                    if show_overlay && text_request.is_none() {
+                        #[cfg(target_os = "android")]
+                        rt.touch.items.layout(rect, self.config.item_hud_percent);
+                        rt.wheel.paint(ui.painter(), rect, self.config.item_hud_percent);
+                    }
+                    if self.config.weapon_hud && text_request.is_none() {
                         let input = weapon_hud::Input {
                             keys: &self.weapon_keys,
                             device: rt.shared.prompt_device.load(Ordering::Relaxed),
                             mouse: rt.shared.mouse.lock().unwrap().captured(),
                         };
-                        weapon_hud::paint(ui.painter(), rect, &self.config, combat, input);
+                        #[cfg(target_os = "android")]
+                        if let Some(combat) = rt.combat.filter(|_| show_overlay) {
+                            weapon_hud::paint(ui.painter(), rect, &self.config, combat, input);
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        weapon_hud::paint_desktop(ui.painter(), rect, &self.config, scene, rt.combat, input);
                     }
                 });
 

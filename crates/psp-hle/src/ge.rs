@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::memory::{PspMemory, VRAM_BASE};
 
+#[path = "item_preview.rs"]
+pub mod item_preview;
 #[path = "keyboard_prompts.rs"]
 mod keyboard_prompts;
 pub use keyboard_prompts::KeyboardPrompts;
@@ -242,7 +244,10 @@ pub struct GeState {
     pub(crate) confirmation_cues: Option<crate::character_save::ConfirmationCues>,
     keyboard_prompts: Option<KeyboardPrompts>,
     item_hud_percent: u8,
+    centered_items: bool,
+    item_drag: f32,
     item_hud_active: bool,
+    wheel: item_preview::Wheel,
     status_hud_percent: u8,
     buff_hud_percent: u8,
     loading_glyph_seen: bool,
@@ -387,7 +392,10 @@ impl GeState {
             confirmation_cues: None,
             keyboard_prompts: None,
             item_hud_percent: 100,
+            centered_items: false,
+            item_drag: 0.,
             item_hud_active: false,
+            wheel: Default::default(),
             status_hud_percent: 100,
             buff_hud_percent: 100,
             weapon_icon: None,
@@ -413,6 +421,18 @@ impl GeState {
             queued_batches: Vec::new(),
             queued_tris: Vec::new(),
         }
+    }
+
+    pub fn center_item_hud(&mut self, enabled: bool) {
+        self.centered_items = enabled;
+    }
+
+    pub fn set_item_drag(&mut self, offset: f32) {
+        self.item_drag = offset.clamp(-1., 1.);
+    }
+
+    pub fn item_hud_visible(&self) -> bool {
+        self.item_hud_active && self.status_hud_active
     }
 
     pub fn set_item_hud_percent(&mut self, percent: u8) {
@@ -713,7 +733,32 @@ impl GeState {
                 && (a.sx, a.sy, a.u, a.v) == (321.0, 252.0, 224.0, 68.0)
                 && (d.sx, d.sy, d.u, d.v) == (329.0, 270.0, 232.0, 86.0);
         }
+        // Hide just the control hints and their backing plates on touch.
+        // The neighboring circle at (403,236) holds the stack count.
+        if self.centered_items && self.item_hud_active
+            && (self.tex_width, self.tex_height) == (256, 256)
+            && matches!((a.sx, a.sy, d.sx, d.sy),
+                (346., 222., 366., 234.) | (362., 235., 381., 254.)
+                | (364., 237., 380., 253.) | (321., 240., 353., 257.)
+                | (464., 240., 432., 257.) | (332., 241., 348., 257.)
+                | (438., 241., 454., 257.))
+        {
+            for v in vertices { v.sx = 0.; }
+            return;
+        }
+        // The collapsed selector's L/Q prompt would sit behind the left
+        // preview. Keep it on the outside, before applying the HUD scale.
         if self.item_hud_active
+            && (self.tex_width, self.tex_height) == (256, 256)
+            && (a.sx, a.sy, d.sx, d.sy) == (346., 222., 366., 234.)
+            && (a.u, a.v, d.u, d.v) == (129., 32., 149., 44.)
+        {
+            for v in vertices.iter_mut() {
+                v.sx -= 36.;
+            }
+        }
+        if self.item_hud_active
+            && (self.centered_items || self.item_hud_percent < 100)
             && vertices.iter().all(|v| {
                 (304.0..=480.0).contains(&v.sx) && (168.0..=272.0).contains(&v.sy) && v.sz == 0.0
             })
@@ -725,12 +770,10 @@ impl GeState {
     }
 
     fn item_hud_point(&self, x: f32, y: f32) -> (f32, f32) {
-        // Keep the original right and bottom margins of the nameplate.
-        let scale = self.item_hud_percent as f32 / 100.0;
-        (465.0 + (x - 465.0) * scale, 270.0 + (y - 270.0) * scale)
+        item_preview::point(x, y, self.item_hud_percent, self.centered_items)
     }
 
-    fn item_sprite_rect(&self, rect: [f32; 4], textured: bool) -> [f32; 4] {
+    fn item_sprite_rect(&mut self, rect: [f32; 4], textured: bool) -> [f32; 4] {
         let [x0, y0, x1, y1] = rect;
         if !self.item_hud_active || !textured || self.clear_mode {
             return rect;
@@ -746,7 +789,17 @@ impl GeState {
         let label = x0 >= 321.0 && x1 <= 465.0 && y0 >= 251.0 && y1 <= 271.0;
         let quantity = x0 >= 400.0 && x1 <= 422.0 && y0 >= 235.0 && y1 <= 254.0;
         let glyph = (label || quantity) && (1.0..=16.0).contains(&w) && (1.0..=18.0).contains(&h);
-        if icon || glyph {
+        if icon && self.tex_format == 4 && self.tex_buf_width == 256 {
+            self.wheel.observe(rect, self.tex_addr, self.tex_swizzle);
+        }
+        if (self.centered_items || self.item_hud_percent < 100) && (icon || glyph) {
+            // Keep the native icon layers (including disabled/supply marks)
+            // in step with the adjacent preview icons while dragging.
+            let (x0, y0, x1, y1) = if self.centered_items && icon && rect == [378., 214., 406., 242.] {
+                let dx = self.item_drag * 41.;
+                let inset = self.item_drag.abs() * 4.;
+                (x0 + dx + inset, y0 + inset, x1 + dx - inset, y1 - inset)
+            } else { (x0, y0, x1, y1) };
             let (x0, y0) = self.item_hud_point(x0, y0);
             let (x1, y1) = self.item_hud_point(x1, y1);
             let scaled = [x0, y0, x1, y1];
@@ -988,6 +1041,7 @@ impl GeState {
         self.list_tex_cache.clear();
         self.in_execute_list = true;
         self.item_hud_active = false;
+        self.wheel.begin_list();
         self.status_hud_active = false;
         self.quest_hud_context = Self::in_quest_gameplay(mem);
         self.select_box_anchor = None;
@@ -2528,9 +2582,7 @@ impl GeState {
                 self.scale_status_hud(prim_type, &mut verts);
                 self.scale_map_hud(prim_type, &mut verts);
                 self.scale_select_box_hud(prim_type, &mut verts);
-                if self.item_hud_percent < 100 {
-                    self.scale_item_hud(prim_type, &mut verts);
-                }
+                self.scale_item_hud(prim_type, &mut verts);
             }
 
             let tri_count = match prim_type {
@@ -5375,6 +5427,57 @@ mod tests {
     }
 
     #[test]
+    fn touch_wheel_hides_hints_but_keeps_count_and_tracks_drag() {
+        let mut ge = GeState::new();
+        ge.vtype = 0x80011e;
+        ge.tex_width = 256;
+        ge.tex_height = 256;
+        ge.item_hud_active = true;
+        ge.center_item_hud(true);
+        ge.set_item_hud_percent(75);
+        for (x, y, right, bottom) in [
+            (346., 222., 366., 234.), (362., 235., 381., 254.),
+            (364., 237., 380., 253.), (321., 240., 353., 257.),
+            (464., 240., 432., 257.), (332., 241., 348., 257.),
+            (438., 241., 454., 257.), (403., 236., 421., 254.),
+        ] {
+            let vertex = |sx, sy| Vertex3D {
+                sx, sy, sz: 0., inv_w: 1., u: 0., v: 0., col: u32::MAX,
+            };
+            let mut quad = [
+                vertex(x, y), vertex(right, y), vertex(x, bottom), vertex(right, bottom),
+            ];
+            ge.scale_item_hud(4, &mut quad);
+            assert_eq!(quad[0].sx != quad[3].sx, x == 403.);
+        }
+        for offset in [-1., -0.5, 0., 0.5, 1.] {
+            ge.set_item_drag(offset);
+            let [l, _, r, _] = ge.hud_sprite_rect([378., 214., 406., 242.], true);
+            assert_eq!((l + r) / 2., 240. + offset * 41. * 0.75);
+        }
+    }
+
+    #[test]
+    fn mobile_centers_the_item_and_translates_name_and_count_together() {
+        let mut ge = GeState::new();
+        ge.vtype = 0x80011e;
+        ge.tex_width = 256;
+        ge.tex_height = 256;
+        ge.item_hud_active = true;
+        ge.center_item_hud(true);
+        for percent in 50..=100 {
+            ge.set_item_hud_percent(percent);
+            let [l, _, r, _] = ge.hud_sprite_rect([378., 214., 406., 242.], true);
+            assert!(((l + r) / 2. - 240.).abs() < 0.001);
+            for glyph in [[390.,255.,400.,268.], [408.,239.,414.,252.]] {
+                let rect = ge.hud_sprite_rect(glyph, true);
+                assert_eq!(rect[0], ge.item_hud_point(glyph[0], glyph[1]).0.round());
+                assert_eq!(rect[3], ge.item_hud_point(glyph[2], glyph[3]).1.round());
+            }
+        }
+    }
+
+    #[test]
     fn item_sprites_follow_the_selector_and_its_expanded_slots() {
         let mut ge = GeState::new();
         ge.vtype = 0x80011e;
@@ -5427,6 +5530,20 @@ mod tests {
         assert_eq!((cap[0].sx, cap[0].sy), (364.2, 257.4));
         assert_eq!((cap[3].u, cap[3].v), (232.0, 86.0));
         assert_eq!(ge.item_hud_point(465.0, 270.0), (465.0, 270.0));
+        #[cfg(not(target_os = "android"))]
+        for scale in [50, 75, 100] {
+            ge.set_item_hud_percent(scale);
+            let mut prompt = [
+                vertex(346., 222., 129., 32.),
+                vertex(366., 222., 149., 32.),
+                vertex(346., 234., 129., 44.),
+                vertex(366., 234., 149., 44.),
+            ];
+            ge.scale_item_hud(4, &mut prompt);
+            assert_eq!(prompt[0].sx, ge.item_hud_point(310., 222.).0);
+            assert_eq!(prompt[3].sx, ge.item_hud_point(330., 234.).0);
+        }
+        ge.set_item_hud_percent(70);
         let mut expanded = [vertex(474.0, 240.0, 128.0, 32.0); 4];
         ge.scale_item_hud(4, &mut expanded);
         assert_eq!((expanded[0].sx, expanded[0].sy), (471.3, 249.0));

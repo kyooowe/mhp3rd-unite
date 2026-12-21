@@ -89,6 +89,29 @@ fn ready_hunter(m: &PspMemory) -> Option<u32> {
         .then_some(hunter)
 }
 
+// Dev Play starts directly in the quest, bypassing the village item box.
+// Give empty test hunters a usable wheel in the disposable session only.
+fn stock_empty_pouch(m: &mut PspMemory, hunter: u32) {
+    let Some(character) = ptr(m, 0x08ab_3640, 0x60b87) else {
+        return;
+    };
+    let pouch = character + 0x603ae;
+    if m.read_u8(character + 0x60b86) != 32
+        || (0..32).any(|slot| m.read_u32(pouch + slot * 4) != 0)
+    {
+        return;
+    }
+    // NPJB40001 item IDs and stack sizes. The game reads each slot as
+    // a 16-bit item ID followed by a 16-bit quantity.
+    let items = [39, 8, 20, 40, 9];
+    let count = if cfg!(target_os = "android") { 5 } else { 3 };
+    for (slot, id) in (0..count).zip(items) {
+        m.write_u16(pouch + slot * 4, id);
+        m.write_u16(pouch + slot * 4 + 2, 5);
+    }
+    m.write_u16(hunter + 0xbec, 0);
+}
+
 fn buff(m: &mut PspMemory, a: u32) {
     // Ancient Potion. Stamina uses six internal units per displayed point.
     for off in [0x246, 0x286, 0x288] {
@@ -174,6 +197,7 @@ pub fn prepare(
         if departed {
             if let Some(a) = ready_hunter(m) {
                 buff(m, a);
+                stock_empty_pouch(m, a);
                 #[cfg(target_os = "android")]
                 eprintln!("Dev Play: Amatsu ready, full buffs applied");
                 cpu.ctrl_buttons = 0;
@@ -231,6 +255,30 @@ mod tests {
         assert_eq!(m.read_u32(next), 30);
         assert_eq!(village(&m), None);
         assert_eq!(ready_hunter(&m), None);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn dev_play_stocks_only_an_empty_pouch() {
+        let mut m = PspMemory::new();
+        let character = 0x09f4_f450;
+        let hunter = 0x0964_98d0;
+        let pouch = character + 0x603ae;
+        m.write_u32(0x08ab_3640, character);
+        m.write_u8(character + 0x60b86, 32);
+        m.write_u16(hunter + 0xbec, 31);
+        m.write_u32(pouch + 31 * 4, 0x0002_0028);
+        stock_empty_pouch(&mut m, hunter);
+        assert_eq!(m.read_u32(pouch), 0);
+        assert_eq!(m.read_u16(hunter + 0xbec), 31);
+        assert_eq!(m.read_u32(pouch + 31 * 4), 0x0002_0028);
+        m.write_u32(pouch + 31 * 4, 0);
+        stock_empty_pouch(&mut m, hunter);
+        assert_eq!(m.read_u16(hunter + 0xbec), 0);
+        for slot in 0..3 {
+            assert_ne!(m.read_u16(pouch + slot * 4), 0);
+            assert_eq!(m.read_u16(pouch + slot * 4 + 2), 5);
+        }
     }
 
     #[test]
