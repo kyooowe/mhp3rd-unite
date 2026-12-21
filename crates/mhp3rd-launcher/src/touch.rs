@@ -1,6 +1,9 @@
 //! Landscape touch controls. Positions are measured in screen heights from
 //! the nearest edge, so wider phones leave more room to swipe in the middle.
+pub mod chain;
 pub mod editor;
+pub mod guard;
+pub mod scene;
 mod icons;
 use crate::{weapon_hud, RuntimeShared};
 use psp_hle::weapon::Weapon;
@@ -52,7 +55,7 @@ impl Attack {
             5 if self.weapon == LightBowgun => (1, combined),
             5 if !combined.is_empty() => (PRIMARY | SECONDARY, combined),
             6 => (0x4000, "Evade"),
-            7 => (0x8000, if self.drawn { "Sheathe" } else { "Use Item" }),
+            7 if self.drawn => (0x8000, "Sheathe"),
             8 => (R, if self.drawn { special } else { "Sprint" }),
             9 | 13 if !self.drawn => return None,
             9 => match self.weapon {
@@ -235,10 +238,13 @@ struct Finger {
 }
 #[derive(Default)]
 pub struct Overlay {
+    icon: Option<(Weapon, egui::TextureHandle)>,
     fingers: Vec<Finger>,
     attack: Option<Attack>,
     drag: Vec2,
     taps: u32,
+    chain_mask: u32,
+    guard_command: Option<(u32, guard::Timing)>,
     exit_until: Option<f64>,
 }
 fn directions(v: Vec2) -> u32 {
@@ -256,6 +262,19 @@ fn directions(v: Vec2) -> u32 {
 }
 
 impl Overlay {
+    pub fn sync_icon(&mut self, ctx: &egui::Context, icon: &psp_hle::ge::WeaponIcon) {
+        if self
+            .icon
+            .as_ref()
+            .is_some_and(|(weapon, _)| *weapon == icon.weapon)
+        {
+            return;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied([12, 15], &icon.rgba);
+        let texture = ctx.load_texture("hunter-weapon", image, egui::TextureOptions::NEAREST);
+        self.icon = Some((icon.weapon, texture));
+    }
+
     fn event(
         &mut self,
         controls: &[Control],
@@ -283,7 +302,29 @@ impl Overlay {
                     return false;
                 }
                 if let Key(mask) | Combo(_, mask) | Action(_, mask) = role {
-                    self.taps |= mask;
+                    let timing = match (role, self.attack) {
+                        (
+                            Action(_, _),
+                            Some(Attack {
+                                weapon,
+                                drawn: true,
+                            }),
+                        ) => guard::timing(weapon, mask),
+                        _ => None,
+                    };
+                    if let Some(timing) = timing {
+                        self.guard_command = Some((mask, timing));
+                    } else {
+                        self.taps |= mask;
+                        self.chain_mask = if matches!(role, Action(3..=5, _))
+                            && self.attack.is_some_and(|a| a.drawn)
+                            && matches!(mask, PRIMARY | SECONDARY | 0x3000)
+                        {
+                            mask
+                        } else {
+                            0
+                        };
+                    }
                 }
                 self.fingers.push(Finger { id, role, pos });
             }
@@ -306,7 +347,13 @@ impl Overlay {
         for f in &self.fingers {
             if let Action(_, mask) = f.role {
                 // Capture the original command through a weapon draw until release.
-                buttons |= mask;
+                // Guard-first actions are one-shot sequences. Sending the physical
+                // hold too would press the attack before guard is ready.
+                if !self.attack.is_some_and(|a| {
+                    a.drawn && guard::timing(a.weapon, mask) == Some(guard::Timing::GuardFirst)
+                }) {
+                    buttons |= mask;
+                }
                 continue;
             }
             let Some(c) = controls.iter().find(|c| c.role == f.role) else {
@@ -348,11 +395,18 @@ impl Overlay {
             self.fingers
                 .retain(|f| !matches!(f.role, Action(_, _) | Combo(_, _) | Key(_)));
         }
+        // Release Square as soon as Sheathe disappears, even if the finger stays down.
+        if self.attack.is_some_and(|a| a.drawn) && attack.is_some_and(|a| !a.drawn) {
+            self.fingers.retain(|f| !matches!(f.role, Action(7, _)));
+        }
         self.attack = attack;
         let mut exit = false;
         let active = ctx.input(|i| {
             if blocked || !i.focused {
-                *self = Self::default();
+                *self = Self {
+                    icon: self.icon.take(),
+                    ..Default::default()
+                };
                 return false;
             }
             if self.exit_until.is_some_and(|t| t <= i.time) {
@@ -365,12 +419,11 @@ impl Overlay {
             }
             true
         });
-        if dev && self.taps != 0 {
+        let command = self.guard_command.take();
+        let pressed = self.taps | command.map_or(0, |(mask, _)| mask);
+        if dev && pressed != 0 {
             if let Some(attack) = self.attack {
-                eprintln!(
-                    "Dev Play touch {:?} input {:#06x}",
-                    attack.weapon, self.taps
-                );
+                eprintln!("Dev Play touch {:?} input {:#06x}", attack.weapon, pressed);
             }
         }
         let (buttons, movement) = self.state(&controls);
@@ -381,12 +434,30 @@ impl Overlay {
         shared
             .ctrl_ly
             .store((128. + 127. * movement.y).round() as u8, Relaxed);
+        let taps = std::mem::take(&mut self.taps);
+        if !active || !attack.is_some_and(|a| a.drawn) {
+            shared.guard_tap.clear();
+        } else if let Some((mask, timing)) = command {
+            shared.guard_tap.press(mask, timing);
+        } else if taps != 0 {
+            shared.guard_tap.clear();
+        }
+        let mask = std::mem::take(&mut self.chain_mask);
         if active {
+            let tag = if command.is_some()
+                || (attack.is_some_and(|a| a.drawn) && taps != 0 && mask != taps)
+            {
+                chain::CANCEL
+            } else if mask != 0 {
+                chain::ATTACK
+            } else {
+                0
+            };
+            shared.pending_tap_buttons.fetch_or(taps | tag, Relaxed);
+        } else {
             shared
                 .pending_tap_buttons
-                .fetch_or(std::mem::take(&mut self.taps), Relaxed);
-        } else {
-            shared.pending_tap_buttons.store(0, Relaxed);
+                .store(if attack.is_some() { chain::CANCEL } else { 0 }, Relaxed);
         }
         let drag = std::mem::take(&mut self.drag) * (110. / area.height().max(1.));
         shared.mouse.lock().unwrap().swipe(drag, active);
@@ -427,15 +498,18 @@ impl Overlay {
                 continue;
             }
             let held = self.fingers.iter().any(|f| f.role == c.role);
-            if let Action(slot, mask) = c.role {
+            if let (Action(slot, _), Some(profile)) = (c.role, self.attack) {
                 icons::button(
                     &p,
                     c.center,
                     c.r,
                     slot,
-                    mask,
                     c.label,
-                    self.attack.unwrap(),
+                    profile,
+                    self.icon
+                        .as_ref()
+                        .filter(|(w, _)| *w == profile.weapon)
+                        .map(|(_, t)| t.id()),
                     held,
                     area.height(),
                 );
@@ -529,6 +603,197 @@ mod tests {
         Rect::from_min_size(Pos2::ZERO, egui::vec2(960., 540.))
     }
     #[test]
+    fn live_weapon_texture_is_reused_only_for_matching_attack_buttons() {
+        use Weapon::*;
+        let ctx = egui::Context::default();
+        let mut overlay = Overlay::default();
+        for (weapon, drawn, expected) in [
+            (SwordShield, true, &[3, 4, 5, 9, 13][..]),
+            (SwordShield, false, &[3, 5]),
+            (HeavyBowgun, true, &[3, 5]),
+            (LightBowgun, true, &[3, 5]),
+            (Bow, true, &[3, 4, 5]),
+            (GreatSword, true, &[3, 4, 5, 9]),
+            (LongSword, true, &[3, 4, 5, 8]),
+            (Lance, true, &[3, 4, 5, 9, 13]),
+            (Hammer, true, &[3, 4, 8]),
+            (Gunlance, true, &[3, 4, 5, 9]),
+            (SwitchAxe, true, &[3, 4, 5, 8]),
+            (HuntingHorn, true, &[3, 4, 5, 8]),
+            (DualBlades, true, &[3, 4, 5, 8]),
+        ] {
+            let icon = psp_hle::ge::WeaponIcon {
+                weapon,
+                rgba: [255; 720],
+            };
+            overlay.sync_icon(&ctx, &icon);
+            let id = overlay.icon.as_ref().unwrap().1.id();
+            overlay.sync_icon(&ctx, &icon);
+            assert_eq!(overlay.icon.as_ref().unwrap().1.id(), id);
+            for current in [weapon, if weapon == Hammer { Lance } else { Hammer }] {
+                overlay.attack = Some(Attack {
+                    weapon: current,
+                    drawn,
+                });
+                let settings = Settings::default();
+                let controls = layout_for(screen(), settings, overlay.attack);
+                let output = ctx.run(Default::default(), |ctx| {
+                    overlay.paint(
+                        ctx.debug_painter(),
+                        screen(),
+                        &controls,
+                        settings,
+                        0,
+                        Vec2::ZERO,
+                    );
+                });
+                let slots: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| {
+                        let egui::Shape::Mesh(m) = &s.shape else {
+                            return None;
+                        };
+                        if m.texture_id != id {
+                            return None;
+                        }
+                        let center = m.calc_bounds().center();
+                        controls
+                            .iter()
+                            .position(|c| c.center.distance(center) < c.r * 0.3)
+                    })
+                    .collect();
+                assert_eq!(
+                    slots,
+                    if current == weapon { expected } else { &[] },
+                    "{weapon:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn held_sheathe_releases_square_when_the_weapon_is_put_away() {
+        let ctx = egui::Context::default();
+        let shared = RuntimeShared::new(false, 1, 0);
+        let mut overlay = Overlay::default();
+        let settings = Settings::default();
+        let drawn = Some(Attack::PREVIEW);
+        let pos = layout_for(screen(), settings, drawn)[7].center;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen()),
+                events: vec![egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: TouchId(1),
+                    phase: TouchPhase::Start,
+                    pos,
+                    force: None,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                overlay.frame(ctx, &shared, false, settings, drawn, false);
+            },
+        );
+        assert_eq!(shared.ctrl_buttons.load(Relaxed), 0x8000);
+        let sheathed = Some(Attack {
+            drawn: false,
+            ..Attack::PREVIEW
+        });
+        let _ = ctx.run(Default::default(), |ctx| {
+            overlay.frame(ctx, &shared, false, settings, sheathed, false);
+        });
+        assert_eq!(shared.ctrl_buttons.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn quick_guard_attacks_survive_the_guard_transition() {
+        use Weapon::*;
+        for (weapon, slot, mask, lead) in [
+            (SwordShield, 9, 0x1200, 0),
+            (SwordShield, 13, 0x2200, 0),
+            (GreatSword, 9, 0x1200, 0),
+            (Lance, 13, 0x2200, 0),
+            (Lance, 9, 0x3200, 32),
+            (Gunlance, 9, 0x3200, 32),
+            (Gunlance, 13, 0x2200, 32),
+        ] {
+            let ctx = egui::Context::default();
+            let mut overlay = Overlay::default();
+            let shared = RuntimeShared::new(false, 1, 0);
+            let settings = Settings::default();
+            let attack = Some(Attack {
+                weapon,
+                drawn: true,
+            });
+            let pos = layout_for(screen(), settings, attack)[slot].center;
+            let events = [TouchPhase::Start, TouchPhase::End].map(|phase| egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: TouchId(1),
+                pos,
+                phase,
+                force: None,
+            });
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen()),
+                    events: events.into(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    overlay.frame(ctx, &shared, false, settings, attack, false);
+                },
+            );
+            assert_eq!(shared.ctrl_buttons.load(Relaxed), 0);
+            let mut taps = crate::KeyboardTaps::default();
+            assert_eq!(taps.buttons_for_frame(&shared, false), 0);
+            assert_eq!(taps.chain_press, chain::CANCEL);
+            for _ in 0..lead {
+                assert_eq!(shared.guard_tap.next(), 0x200);
+            }
+            for _ in 0..9 {
+                assert_eq!(shared.guard_tap.next(), mask);
+            }
+            assert_eq!(shared.guard_tap.next(), 0);
+            shared
+                .guard_tap
+                .press(mask, guard::timing(weapon, mask).unwrap());
+            let _ = ctx.run(Default::default(), |ctx| {
+                overlay.frame(ctx, &shared, true, settings, attack, false);
+            });
+            assert_eq!(shared.guard_tap.next(), 0);
+        }
+    }
+
+    #[test]
+    fn holding_dash_does_not_skip_guard_or_delay_custom_combos() {
+        let mut overlay = Overlay::default();
+        overlay.attack = Some(Attack {
+            weapon: Weapon::Lance,
+            drawn: true,
+        });
+        let mut settings = Settings::default();
+        settings.combos[0] = 0x3200;
+        let controls = layout_for(screen(), settings, overlay.attack);
+        let pos = controls[9].center;
+        overlay.event(&controls, TouchId(1), TouchPhase::Start, pos, 0.);
+        assert_eq!(
+            overlay.guard_command.take(),
+            Some((0x3200, guard::Timing::GuardFirst))
+        );
+        assert_eq!(overlay.state(&controls).0, 0);
+        overlay.event(&controls, TouchId(1), TouchPhase::End, pos, 0.);
+        let combo = controls
+            .iter()
+            .find(|c| matches!(c.role, Role::Combo(_, 0x3200)))
+            .unwrap();
+        overlay.event(&controls, TouchId(2), TouchPhase::Start, combo.center, 1.);
+        assert_eq!(overlay.guard_command, None);
+        assert_eq!(overlay.state(&controls).0, 0x3200);
+    }
+
+    #[test]
     fn dedicated_actions_press_immediately_and_drag_never_changes_the_command() {
         use Weapon::*;
         for weapon in [
@@ -554,6 +819,23 @@ mod tests {
                     PRIMARY
                 };
                 assert_eq!(controls[3].role, Action(3, primary));
+                if drawn {
+                    assert_eq!(controls[7].label, "Sheathe");
+                } else {
+                    assert_eq!(profile.binding(7), None);
+                    assert_eq!(controls[7].r, 0.);
+                    assert_eq!(controls[4].label, "Interact");
+                    assert_eq!(controls[8].label, "Sprint");
+                    let mut overlay = Overlay::default();
+                    overlay.event(
+                        &controls,
+                        TouchId(2),
+                        TouchPhase::Start,
+                        controls[7].center,
+                        0.,
+                    );
+                    assert_eq!(overlay.state(&controls).0 & 0x8000, 0);
+                }
                 let ctx = egui::Context::default();
                 let _ = ctx.run(Default::default(), |ctx| {
                     Overlay {

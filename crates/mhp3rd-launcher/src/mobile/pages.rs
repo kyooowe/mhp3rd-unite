@@ -5,6 +5,31 @@ use crate::{
 };
 use egui::{RichText, Slider};
 
+fn editor_id() -> egui::Id {
+    egui::Id::new("control-editor")
+}
+
+pub(super) fn editing_layout(app: &mut LauncherApp, ui: &mut Ui) -> bool {
+    let id = editor_id();
+    let Some(mut editor) = ui.data_mut(|data| data.get_temp::<crate::touch::editor::Editor>(id))
+        .filter(|editor| editor.tab == 1) else { return false };
+    let previous = app.config.touch;
+    editor.arrange(ui, &mut app.config.touch);
+    save_controls(app, ui, editor, previous);
+    true
+}
+
+fn save_controls(app: &mut LauncherApp, ui: &Ui, mut editor: crate::touch::editor::Editor, previous: crate::touch::Settings) {
+    editor.dirty |= app.config.touch != previous;
+    if editor.dirty && !ui.input(|i| i.pointer.any_down()) {
+        if let Err(e) = app.config.save() {
+            app.error_msg = Some(e);
+        }
+        editor.dirty = false;
+    }
+    ui.data_mut(|data| data.insert_temp(editor_id(), editor));
+}
+
 pub(super) fn show(app: &mut LauncherApp, ui: &mut Ui, body: Rect) {
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(body.shrink2(vec2(24., 14.))),
@@ -42,7 +67,7 @@ pub(super) fn show(app: &mut LauncherApp, ui: &mut Ui, body: Rect) {
                 Tab::RecompLab => "Developer tools",
                 Tab::Home => return,
             };
-            let id = ui.id().with("control-editor");
+            let id = editor_id();
             let mut editor = ui.data_mut(|data| {
                 data.get_temp::<crate::touch::editor::Editor>(id)
                     .unwrap_or_default()
@@ -63,18 +88,11 @@ pub(super) fn show(app: &mut LauncherApp, ui: &mut Ui, body: Rect) {
                 Tab::Controls => {
                     let previous = app.config.touch;
                     match editor.tab {
-                        1 => editor.arrange(ui, &mut app.config.touch),
+                        1 => ui.ctx().request_repaint(),
                         2 => editor.combos(ui, &mut app.config.touch),
-                        _ => controls(app, ui),
+                        _ => controls(app, ui, &mut editor),
                     }
-                    editor.dirty |= app.config.touch != previous;
-                    if editor.dirty && !ui.input(|i| i.pointer.any_down()) {
-                        if let Err(e) = app.config.save() {
-                            app.error_msg = Some(e);
-                        }
-                        editor.dirty = false;
-                    }
-                    ui.data_mut(|data| data.insert_temp(id, editor));
+                    save_controls(app, ui, editor, previous);
                 }
                 Tab::Online => app.ui_online(ui),
                 Tab::RecompLab => app.ui_recomp_lab(ui),
@@ -350,7 +368,7 @@ fn graphics(app: &mut LauncherApp, ui: &mut Ui) {
     }
 }
 
-fn controls(app: &mut LauncherApp, ui: &mut Ui) {
+fn controls(app: &mut LauncherApp, ui: &mut Ui, editor: &mut crate::touch::editor::Editor) {
     use crate::touch::{Overlay, Settings};
 
     let settings = &mut app.config.touch;
@@ -374,18 +392,21 @@ fn controls(app: &mut LauncherApp, ui: &mut Ui) {
             },
         );
         ui.vertical(|ui| {
-            card(ui, "Live preview", |ui| {
+            card(ui, "Tap to move & resize", |ui| {
                 let w = ui.available_width();
-                let (area, _) = ui.allocate_exact_size(
+                let (area, response) = ui.allocate_exact_size(
                     vec2(w, w / ui.ctx().screen_rect().aspect_ratio()),
-                    Sense::hover(),
+                    Sense::click(),
                 );
+                if response.clicked() {
+                    editor.tab = 1;
+                }
                 ui.painter().rect_filled(area, 10., C::from_rgb(44, 69, 77));
                 Overlay::preview(ui.painter_at(area), area, *settings);
             });
             ui.colored_label(
                 MUTED,
-                "Press an action to use it. Hold to charge or guard. Labels change with your weapon.",
+                "Drag a button to move it. Tap it to adjust its size. Changes save on release.",
             );
         });
     });
