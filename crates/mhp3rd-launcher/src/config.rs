@@ -191,7 +191,7 @@ impl Default for LauncherConfig {
                 FpsTarget::Fps60
             },
             aspect_ratio: AspectRatio::Native16x9,
-            item_hud_percent: 50,
+            item_hud_percent: if cfg!(target_os = "android") { 75 } else { 50 },
             status_hud_percent: 50,
             buff_hud_percent: 60,
             map_hud_percent: 60,

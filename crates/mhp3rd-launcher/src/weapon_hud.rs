@@ -11,6 +11,7 @@ const X: u32 = 0x4000;
 const S: u32 = 0x8000;
 const R: u32 = 0x200;
 const SELECT: u32 = 1;
+const START: u32 = crate::PSP_START_BUTTON;
 type Hint = (&'static str, u32);
 
 // PSP commands only. A weapon mode that cannot be distinguished from the
@@ -271,7 +272,10 @@ fn guide_rows(c: Combat) -> [GuideRow; 4] {
             slots[2] = ("Arc Shot", T | O);
         }
         GreatSword if !charging && c.buttons & R != 0 => {
-            slots = [active[0], active[2], active[3], active[1]];
+            // Desktop reserves a separate, fixed Sheathe row. Keep the usual
+            // third move dimmed here while guarding.
+            let third = if cfg!(target_os = "android") { active[3] } else { slots[2] };
+            slots = [active[0], active[2], third, active[1]];
         }
         SwordShield | Lance | Gunlance if c.buttons & R != 0 => {
             slots = moves(Combat {
@@ -470,6 +474,7 @@ impl Input<'_> {
             X => k.cross.as_str(),
             S => k.square.as_str(),
             R => k.right_trigger.as_str(),
+            START => k.start.as_str(),
             _ => k.select.as_str(),
         };
         (key, button)
@@ -599,13 +604,55 @@ pub(crate) fn face_symbol(p: &Painter, at: egui::Pos2, r: f32, stroke: Stroke, b
 
 // Paint onto the final viewport, after interpolation. Keep the guide clear
 // of the native clock and the map on the right side of the quest HUD.
+#[cfg(not(target_os = "android"))]
+pub fn paint_desktop(
+    p: &Painter, rect: Rect, config: &LauncherConfig, scene: crate::scene::Scene,
+    combat: Option<Combat>, input: Input<'_>,
+) {
+    use crate::scene::Scene;
+    let hints: &[Hint] = match scene {
+        Scene::Loading => return,
+        Scene::Movie | Scene::Entrance => &[("Skip", START)],
+        Scene::ItemBox => &[("Select", O), ("Cancel", X)],
+        Scene::Controls => {
+            if let Some(c) = combat {
+                paint(p, rect, config, c, input);
+            }
+            return;
+        }
+    };
+    if config.weapon_hud && config.weapon_hints {
+        let rows = hints.iter().map(|&hint| GuideRow { hint, available: true, combo: false });
+        paint_rows(p, rect, config, None, input, rows);
+    }
+}
+
 pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input: Input<'_>) {
     if !config.weapon_hud {
         return;
     }
+    let mut rows = guide_rows(c);
+    let mut extra = None;
+    if cfg!(not(target_os = "android")) {
+        if !c.drawn {
+            rows[0].hint = ("Unsheathe", T);
+        } else {
+            // Keep Sheathe in the fifth slot even as guard and combo prompts change.
+            extra = Some(GuideRow { hint: ("Sheathe", S), available: true, combo: false });
+        }
+    }
+    paint_rows(p, rect, config, Some(c), input, rows.into_iter().chain(extra));
+}
+
+fn paint_rows(
+    p: &Painter, rect: Rect, config: &LauncherConfig, combat: Option<Combat>,
+    input: Input<'_>, rows: impl Iterator<Item=GuideRow>,
+) {
+    let count = rows.size_hint().0 as f32;
     let p = p.with_clip_rect(rect);
     let unit = rect.height().min(rect.width() * 0.5625);
-    let line = unit * 0.0305 * config.weapon_hud_percent.clamp(60, 150) as f32 / 100.;
+    let spacing = if count > 4. { 0.026 } else { 0.0305 };
+    let line = unit * spacing * config.weapon_hud_percent.clamp(60, 150) as f32 / 100.;
     let font = FontId::proportional(line * 0.78);
     let key_font = FontId::proportional(line * 0.66);
     let opacity = config.weapon_hud_opacity.clamp(20, 100) as f32 / 100.;
@@ -613,17 +660,17 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
     let map_inset =
         unit * (12. + 128. * config.map_hud_percent.clamp(50, 100) as f32 / 100.) / 272.;
     let right = rect.right()
-        - if line * 4. > unit * 0.13 {
+        - if line * count > unit * 0.131 {
             map_inset
         } else {
             unit * 0.03
         };
     let mut y = rect.top() + unit * 0.014 + line * 0.5;
-    // Anchor the readout below all four slots so combo changes never
+    // Anchor the readout below the move slots so combo changes never
     // move it. Inset just this row where it would meet the minimap.
-    if let Some(status) = readout(config, c) {
+    if let Some(status) = combat.and_then(|c| readout(config, c)) {
         let cy = if config.weapon_hints {
-            y + line * 4.2
+            y + line * (count + 0.2)
         } else {
             y
         };
@@ -637,9 +684,9 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
     if !config.weapon_hints {
         return;
     }
-    for (index, row) in guide_rows(c).into_iter().enumerate() {
+    for (index, row) in rows.enumerate() {
         let (name, mask) = row.hint;
-        let id = egui::Id::new(("weapon_hint", c.weapon as u8, c.drawn, index));
+        let id = egui::Id::new(("weapon_hint", combat.map(|c| (c.weapon as u8, c.drawn)), index));
         let brightness = p.ctx().animate_bool_with_time(id, row.available, 0.09);
         let gold =
             p.ctx()
@@ -653,7 +700,7 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
         let shadow = tint(Color32::from_black_alpha(210));
         let mut x = right;
         let mut first = true;
-        for button in [O, T, X, S, R, SELECT] {
+        for button in [O, T, X, S, R, SELECT, START] {
             if mask & button == 0 {
                 continue;
             }
@@ -674,13 +721,14 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
             let (label, physical) = input.label(button, config);
             #[cfg(target_os="android")]
             let (label,physical)={
+                let c = combat.unwrap();
                 let gun=c.drawn && matches!(c.weapon,HeavyBowgun|LightBowgun);
                 (match button {
                     T if gun=>"Reload", O if gun=>"ATK", T=>"ATK", O=>"Alt", X=>"Evade",
                     S if c.drawn && mask & R==0=>"Sheathe", S=>"Item", R=>"R", _=>"Select"
                 },button)
             };
-            let held = row.available && c.buttons & button != 0;
+            let held = row.available && combat.is_some_and(|c| c.buttons & button != 0);
             let color = if held {
                 Color32::from_rgb(255, 213, 121)
             } else {
@@ -801,6 +849,50 @@ mod tests {
                 c.followups = Some(Followups { listed, open });
                 assert_eq!(chain_window(c, button), Some(expected), "{weapon:?}");
             }
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn desktop_prompts_follow_scene_weapon_and_input_device() {
+        use crate::scene::Scene::*;
+        let ctx = egui::Context::default();
+        let mut keys = ResolvedKeyBindings::from_config(&KeyBindings::default()).keyboard_prompts();
+        keys.start = "F10".into();
+        keys.circle = "J".into();
+        keys.cross = "K".into();
+        keys.square = "L".into();
+        let cfg = LauncherConfig::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.,540.));
+        let labels = |scene,c,device,mouse| {
+            let out = ctx.run(egui::RawInput {screen_rect:Some(rect), ..Default::default()}, |ctx| {
+                paint_desktop(&ctx.debug_painter(),rect,&cfg,scene,Some(c),Input{keys:&keys,device,mouse});
+            });
+            if scene == Loading { assert!(out.shapes.is_empty()); }
+            out.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()), _=> None,
+            }).collect::<std::collections::BTreeSet<_>>()
+        };
+        let expected = |strings: &[&str]| strings.iter().map(|s|s.to_string()).collect::<std::collections::BTreeSet<_>>();
+        let c = combat(LongSword);
+        assert!(labels(Loading,c,KEYBOARD,false).is_empty());
+        for scene in [Movie,Entrance] {
+            for (device,key) in [(KEYBOARD,"F10"),(XBOX,"Menu"),(PLAYSTATION,"Options"),(NINTENDO,"+")] {
+                assert_eq!(labels(scene,c,device,false),expected(&["Skip",key]));
+            }
+        }
+        assert_eq!(labels(ItemBox,c,KEYBOARD,true),expected(&["Select","Cancel","J","K"]));
+        assert_eq!(labels(ItemBox,c,XBOX,false),expected(&["Select","Cancel","B","A"]));
+        for w in ALL {
+            let mut c=combat(w);
+            for buttons in [0,R] {
+                c.buttons=buttons;
+                let drawn=labels(Controls,c,KEYBOARD,false);
+                assert!(drawn.contains("Sheathe") && drawn.contains("L") && !drawn.contains("Unsheathe"));
+            }
+            c.drawn=false;
+            let hidden=labels(Controls,c,KEYBOARD,true);
+            assert!(hidden.contains("Unsheathe") && hidden.contains("LMB") && !hidden.contains("Sheathe"));
         }
     }
 
