@@ -1,5 +1,5 @@
 use eframe::egui;
-use psp_hle::ge::item_preview::{Preview, Previews};
+use psp_hle::ge::item_preview::{EdgePreviews, Preview, Previews};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -7,6 +7,7 @@ pub struct Wheel {
     pub offset: f32,
     frame: Option<egui::TextureHandle>,
     slots: [Option<(Arc<Preview>, egui::TextureHandle)>; 4],
+    edges: [Option<(Arc<Preview>, egui::TextureHandle)>; 2],
 }
 
 impl Wheel {
@@ -19,45 +20,36 @@ impl Wheel {
             ));
         }
         for (slot, preview) in self.slots.iter_mut().zip(previews) {
-            let Some(preview) = preview else {
-                *slot = None;
-                continue;
-            };
-            if slot
-                .as_ref()
-                .is_some_and(|(old, _)| Arc::ptr_eq(old, preview))
-            {
-                continue;
-            }
-            let image = egui::ColorImage::from_rgba_unmultiplied([24, 24], &preview.rgba);
-            let texture = ctx.load_texture("item preview", image, egui::TextureOptions::NEAREST);
-            *slot = Some((preview.clone(), texture));
+            sync_slot(ctx, slot, preview.as_ref());
+        }
+    }
+
+    pub fn sync_edges(&mut self, ctx: &egui::Context, previews: &EdgePreviews) {
+        for (slot, preview) in self.edges.iter_mut().zip(previews) {
+            sync_slot(ctx, slot, preview.as_ref());
         }
     }
 
     pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect, percent: u8) {
         let Some(frame) = &self.frame else { return };
         let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
-        // Paint all frames first so a sliding icon never passes behind its neighbor.
+        let has_outer = self.slots[2].is_some() || self.slots[3].is_some();
+        // Paint all populated frames at full alpha so left/right borders stay
+        // visible while the selected and adjacent items slide across slots.
         for (slot, x) in self.slots.iter().zip(CENTERS) {
             if slot.is_some() {
-                let fade = if (x - 392.).abs() == 41. {
-                    1. - (self.offset * (x - 392.).signum()).max(0.)
-                } else {
-                    1.
-                };
                 painter.image(
                     frame.id(),
                     bounds(rect, percent, x),
                     uv,
-                    egui::Color32::from_white_alpha((255. * fade) as u8),
+                    egui::Color32::WHITE,
                 );
             }
         }
         for (slot, x) in self.slots.iter().zip(CENTERS) {
             if let Some((_, texture)) = slot {
                 let outer = bounds(rect, percent, x);
-                let (dx, toward_center, fade) = travel(x, self.offset);
+                let (dx, toward_center, fade) = travel(x, self.offset, has_outer);
                 let center =
                     outer.center() + outer.size() * egui::vec2(dx, 2. * toward_center) / 32.;
                 let icon = egui::Rect::from_center_size(
@@ -72,16 +64,59 @@ impl Wheel {
                 );
             }
         }
+        // Slide the incoming outer item into whichever outer frame is being vacated.
+        for (edge, x, active) in [
+            (&self.edges[0], 318., self.offset > 0.),
+            (&self.edges[1], 466., self.offset < 0.),
+        ] {
+            if !active {
+                continue;
+            }
+            if let Some((_, texture)) = edge {
+                let outer = bounds(rect, percent, x);
+                let dir = (x - 392.).signum();
+                let dx = 33. * (self.offset + dir);
+                let center = outer.center() + outer.size() * egui::vec2(dx, 0.) / 32.;
+                let icon = egui::Rect::from_center_size(center, outer.size() * (20. / 32.));
+                let fade = self.offset.abs().clamp(0., 1.);
+                painter.image(
+                    texture.id(),
+                    icon,
+                    uv,
+                    egui::Color32::from_white_alpha((110. * fade) as u8),
+                );
+            }
+        }
     }
+}
+
+fn sync_slot(
+    ctx: &egui::Context,
+    slot: &mut Option<(Arc<Preview>, egui::TextureHandle)>,
+    preview: Option<&Arc<Preview>>,
+) {
+    let Some(preview) = preview else {
+        *slot = None;
+        return;
+    };
+    if slot
+        .as_ref()
+        .is_some_and(|(old, _)| Arc::ptr_eq(old, preview))
+    {
+        return;
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([24, 24], &preview.rgba);
+    let texture = ctx.load_texture("item preview", image, egui::TextureOptions::NEAREST);
+    *slot = Some((preview.clone(), texture));
 }
 
 const CENTERS: [f32; 4] = [351., 433., 318., 466.];
 
-fn travel(x: f32, offset: f32) -> (f32, f32, f32) {
+fn travel(x: f32, offset: f32, has_outer: bool) -> (f32, f32, f32) {
     let outward = offset * (x - 392.).signum();
     let inner = (x - 392.).abs() == 41.;
     let toward_center = if inner { (-outward).max(0.) } else { 0. };
-    let fade = if inner { 1. } else { 1. - outward.max(0.) };
+    let fade = if inner && has_outer { 1. } else { 1. - outward.max(0.) };
     let pitch = if toward_center > 0. { 41. } else { 33. };
     (pitch * offset, toward_center, fade)
 }
@@ -139,10 +174,49 @@ mod tests {
     #[test]
     fn outer_items_move_into_the_inner_frames_on_swipe() {
         for (inner, outer, direction) in [(351., 318., 1.), (433., 466., -1.)] {
-            assert_eq!(outer + travel(outer, direction).0, inner);
-            assert_eq!(inner + travel(inner, direction).0, 392.);
-            assert_eq!(inner + travel(inner, -direction).0, outer);
-            assert_eq!(travel(outer, -direction).2, 0.);
+            assert_eq!(outer + travel(outer, direction, true).0, inner);
+            assert_eq!(inner + travel(inner, direction, true).0, 392.);
+            assert_eq!(inner + travel(inner, -direction, true).0, outer);
+            assert_eq!(travel(outer, -direction, true).2, 0.);
+            assert_eq!(travel(inner, direction, true).2, 1.);
+            assert_eq!(travel(inner, -direction, true).2, 1.);
+            assert_eq!(travel(inner, -direction, false).2, 0.);
+        }
+    }
+
+    #[test]
+    fn swiping_keeps_every_slot_border_visible_and_fills_vacated_outer_slot() {
+        let ctx = egui::Context::default();
+        let preview = || Some(Arc::new(Preview::default()));
+        let previews = [preview(), preview(), preview(), preview()];
+        let edges = [preview(), preview()];
+        let mut wheel = Wheel::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 272.));
+        for offset in [-0.9_f32, 0.9] {
+            wheel.offset = offset;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    wheel.sync(ctx, &previews);
+                    wheel.sync_edges(ctx, &edges);
+                    let painter = ctx.layer_painter(egui::LayerId::background());
+                    wheel.paint(&painter, screen, 100);
+                },
+            );
+            let alphas: Vec<u8> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Mesh(mesh) => Some(mesh.vertices[0].color.a()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(alphas.len(), 9);
+            assert_eq!(&alphas[..4], &[255, 255, 255, 255]);
+            assert_eq!(alphas[8], (110. * 0.9) as u8);
         }
     }
 

@@ -61,7 +61,7 @@ impl MouseInput {
     }
 }
 
-fn guest_point(rect: egui::Rect, pos: egui::Pos2) -> Option<[i32; 2]> {
+pub(crate) fn guest_point(rect: egui::Rect, pos: egui::Pos2) -> Option<[i32; 2]> {
     if !rect.is_positive() || !rect.contains(pos) {
         return None;
     }

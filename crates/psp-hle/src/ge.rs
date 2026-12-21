@@ -798,7 +798,8 @@ impl GeState {
             let (x0, y0, x1, y1) = if self.centered_items && icon && rect == [378., 214., 406., 242.] {
                 let dx = self.item_drag * 41.;
                 let inset = self.item_drag.abs() * 4.;
-                (x0 + dx + inset, y0 + inset, x1 + dx - inset, y1 - inset)
+                let lift = self.item_drag.abs() * 2.;
+                (x0 + dx + inset, y0 + inset - lift, x1 + dx - inset, y1 - inset - lift)
             } else { (x0, y0, x1, y1) };
             let (x0, y0) = self.item_hud_point(x0, y0);
             let (x1, y1) = self.item_hud_point(x1, y1);

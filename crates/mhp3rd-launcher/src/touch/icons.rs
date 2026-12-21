@@ -1,5 +1,5 @@
 use super::{Attack, Weapon};
-use egui::{vec2, Align2, Color32, FontId, Painter, Pos2, Shape, Stroke};
+use egui::{vec2, Align2, Color32, FontId, Painter, Pos2, Shape, Stroke, Vec2};
 
 const GOLD: Color32 = Color32::from_rgb(255, 202, 108);
 
@@ -164,10 +164,349 @@ const CROUCH: [&str; 5] = [
     "...45554...",
     ".....3.....",
 ];
+const OPTION: [&str; 15] = [
+    "......554......",
+    ".54...543...43.",
+    ".554.55443.432.",
+    "..54443333322..",
+    "...543322232...",
+    "..5432...3432..",
+    "55432.....43221",
+    "54332.....43211",
+    "43322.....32211",
+    "..4323...4321..",
+    "...333444322...",
+    "..33222222221..",
+    ".322.33221.221.",
+    ".21...321...21.",
+    "......321......",
+];
+const CONFIRM: [&str; 15] = [
+    "...............",
+    "...............",
+    "............54.",
+    "...........554.",
+    "..........5543.",
+    ".........55432.",
+    ".54.....55432..",
+    ".554...55432...",
+    "..554.55432....",
+    "...5555432.....",
+    "....55432......",
+    ".....432.......",
+    "......2........",
+    "...............",
+    "...............",
+];
+const CANCEL: [&str; 15] = [
+    "...............",
+    "...............",
+    "..54.......43..",
+    "..554.....432..",
+    "...554...432...",
+    "....554.432....",
+    ".....55432.....",
+    "......432......",
+    ".....54332.....",
+    "....543.322....",
+    "...543...321...",
+    "..432.....221..",
+    "..32.......11..",
+    "...............",
+    "...............",
+];
+const EXIT: [&str; 15] = [
+    "....555543.....",
+    "..554433221....",
+    ".55421.........",
+    ".543...........",
+    "543......54....",
+    "542......554...",
+    "542..55555543..",
+    "432..544444443.",
+    "431..43333321..",
+    "321......332...",
+    "321......32....",
+    ".321...........",
+    ".33211.........",
+    "..222211111....",
+    "....222111.....",
+];
+const ARROW_UP: [&str; 5] = ["...5...", "..554..", ".55432.", "5543211", "..432.."];
+const ARROW_DOWN: [&str; 5] = ["..543..", "5543211", ".44321.", "..321..", "...2..."];
+const ARROW_LEFT: [&str; 7] = ["...5.", "..54.", ".5434", "55432", ".4322", "..32.", "...1."];
+const ARROW_RIGHT: [&str; 7] = [".5...", ".54..", "5543.", "44321", "3321.", ".22..", ".1..."];
+const STICK_BASE: [&str; 25] = [
+    "........111111111........",
+    "......1133444443311......",
+    "....11344000000044311....",
+    "...1340000000000000431...",
+    "..134000000020000000431..",
+    "..140000000232000000041..",
+    ".13400000000000000000431.",
+    ".13000000000000000000031.",
+    "1340000000000000000000431",
+    "1300000000000000000000031",
+    "1400000000000000000000041",
+    "1400200000000000000020041",
+    "1402300000002000000032041",
+    "1400200000000000000020041",
+    "1400000000000000000000041",
+    "1300000000000000000000031",
+    "1340000000000000000000431",
+    ".13000000000000000000031.",
+    ".13400000000000000000431.",
+    "..140000000232000000041..",
+    "..134000000020000000431..",
+    "...1340000000000000431...",
+    "....11344000000044311....",
+    "......1122333332211......",
+    "........111111111........",
+];
+const STICK_KNOB: [&str; 13] = [
+    "....11111....",
+    "..114555411..",
+    ".14555554431.",
+    ".15543334431.",
+    "1454355433221",
+    "1553554432221",
+    "1553544332221",
+    "1543443322221",
+    "1443333222221",
+    ".13432222221.",
+    ".13322222211.",
+    "..112222211..",
+    "....11111....",
+];
+
+fn weapon_rows(weapon: Weapon) -> &'static [&'static str; 15] {
+    use Weapon::*;
+    match weapon {
+        GreatSword => &[
+            "...........555.",
+            "..........5544.",
+            ".........55443.",
+            "........55443..",
+            ".......55443...",
+            "......55443....",
+            "..5..55443.....",
+            "..5455443......",
+            "...54443.......",
+            "...43344.......",
+            "..43..321......",
+            ".43............",
+            "32.............",
+            "...............",
+            "...............",
+        ],
+        LongSword => &[
+            ".............55",
+            "............54.",
+            "...........543.",
+            "..........543..",
+            ".........543...",
+            "........543....",
+            ".......543.....",
+            "......543......",
+            "...5.543.......",
+            "...4543........",
+            "...343.........",
+            "..43.4.........",
+            ".43............",
+            "32.............",
+            "...............",
+        ],
+        SwordShield => &[
+            ".............5.",
+            ".5555.......54.",
+            "544432.....543.",
+            "545432....543..",
+            "544332...543...",
+            "533322.5.43....",
+            ".43321.453.....",
+            ".3322...43.....",
+            "..32...3.4.....",
+            "..2...32.......",
+            "...............",
+            "...............",
+            "...............",
+            "...............",
+            "...............",
+        ],
+        DualBlades => &[
+            ".5...........5.",
+            ".54.........54.",
+            "..54.......54..",
+            "..543.....543..",
+            "...543...543...",
+            "....543.543....",
+            ".....54543.....",
+            "....5.543.3....",
+            "...4543.432....",
+            "..432.....321..",
+            ".32.........21.",
+            "...............",
+            "...............",
+            "...............",
+            "...............",
+        ],
+        Hammer => &[
+            ".....5554......",
+            "....554443.....",
+            "...55444432....",
+            "...544444321...",
+            "....34444321...",
+            ".....333321....",
+            "......54.2.....",
+            ".....543.......",
+            "....543........",
+            "...543.........",
+            "..543..........",
+            ".432...........",
+            "321............",
+            "...............",
+            "...............",
+        ],
+        HuntingHorn => &[
+            ".......554.....",
+            "......55443....",
+            ".....5544321...",
+            ".....54432.1...",
+            "......5432.....",
+            ".......543.....",
+            "......543......",
+            ".....543.......",
+            "....543...43...",
+            "...543...432...",
+            "..543...4321...",
+            "..43222321.....",
+            "...332221......",
+            "...............",
+            "...............",
+        ],
+        Lance => &[
+            "............555",
+            "..........55543",
+            "........5554432",
+            ".......5544332.",
+            "......5543321..",
+            ".....544321....",
+            "..5.54321......",
+            "..54321........",
+            "...432.........",
+            "..43.32........",
+            ".43............",
+            "32.............",
+            "...............",
+            "...............",
+            "...............",
+        ],
+        Gunlance => &[
+            "..........54.55",
+            ".........554543",
+            "........554443.",
+            ".......554432..",
+            "......554332...",
+            "....5554321....",
+            "...543321......",
+            "..54321........",
+            ".5432.32.......",
+            "4321..21.......",
+            "...............",
+            "...............",
+            "...............",
+            "...............",
+            "...............",
+        ],
+        SwitchAxe => &[
+            ".....55554.....",
+            "....5544432....",
+            "...55433321....",
+            "..5543..554....",
+            "..543..5443....",
+            "...3..5432.....",
+            "......543......",
+            ".....543.......",
+            "....543........",
+            "...543.........",
+            "..432..........",
+            ".321...........",
+            "...............",
+            "...............",
+            "...............",
+        ],
+        Bow => &[
+            "..55.........55",
+            ".54.2.......54.",
+            "54...2.....54..",
+            "53....2...54...",
+            "43.....2.54....",
+            ".43.....54.....",
+            "..43...54.2....",
+            "...43.54...2...",
+            "....454.....2..",
+            "....543......32",
+            "...54.43....32.",
+            "..54...433321..",
+            "...............",
+            "...............",
+            "...............",
+        ],
+        LightBowgun => &[
+            ".............5.",
+            "......554...54.",
+            ".....54.3..54..",
+            "....54...554...",
+            "...54...5432...",
+            "..555555432....",
+            "....544321.....",
+            "...543.32......",
+            "..543..21......",
+            ".432...........",
+            "321............",
+            "...............",
+            "...............",
+            "...............",
+            "...............",
+        ],
+        HeavyBowgun => &[
+            "............55.",
+            ".....5554..554.",
+            "....54432.554..",
+            "...54..555543..",
+            "..55555544321..",
+            "..4444443321...",
+            "...43322321....",
+            "..5432..32.....",
+            ".5432...21.....",
+            "4321...........",
+            "...............",
+            "...............",
+            "...............",
+            "...............",
+            "...............",
+        ],
+    }
+}
+
+pub(crate) fn weapon_logo(p: &Painter, center: Pos2, step: f32, weapon: Weapon, sweep: bool) {
+    pixel_art(p, center, step, weapon_rows(weapon), sweep);
+}
 
 // Batch horizontal pixel runs into one mesh per symbol. Nearest, square
 // edges stay consistent with the equipped texture at every touch scale.
 fn pixel_art(p: &Painter, center: Pos2, step: f32, rows: &[&str], sweep: bool) {
+    pixel_art_grid(p, center, step, rows, sweep, None);
+}
+
+fn pixel_art_grid(
+    p: &Painter,
+    center: Pos2,
+    step: f32,
+    rows: &[&str],
+    sweep: bool,
+    bg: Option<Color32>,
+) {
     let palette = if sweep {
         [0x461919, 0x782a2b, 0x985421, 0xe89934, 0xffda7a]
     } else {
@@ -187,211 +526,56 @@ fn pixel_art(p: &Painter, center: Pos2, step: f32, rows: &[&str], sweep: bool) {
             while x < bytes.len() && bytes[x] == value {
                 x += 1;
             }
-            if value == b'.' {
-                continue;
-            }
+            let color = match value {
+                b'.' => continue,
+                b'0' => match bg {
+                    Some(c) => c,
+                    None => continue,
+                },
+                b'1'..=b'5' => palette[(value - b'1') as usize],
+                _ => continue,
+            };
             let min = origin + vec2(start as f32, y as f32) * step;
             let max = origin + vec2(x as f32, (y + 1) as f32) * step;
-            mesh.add_colored_rect(
-                egui::Rect::from_two_pos(min, max),
-                palette[(value - b'1') as usize],
-            );
+            mesh.add_colored_rect(egui::Rect::from_two_pos(min, max), color);
         }
     }
     p.add(Shape::mesh(mesh));
 }
 
-// All silhouettes use the same 40-unit grid so the editor and gameplay scale together.
-#[derive(Clone, Copy)]
-struct Glyph<'a> {
-    p: &'a Painter,
-    center: Pos2,
-    unit: f32,
-    color: Color32,
+pub(super) fn stick(p: &Painter, center: Pos2, r: f32, movement: Vec2, held: bool) {
+    let fill = Color32::from_rgba_unmultiplied(18, 12, 10, if held { 172 } else { 132 });
+    pixel_art_grid(p, center, r * 0.08, &STICK_BASE, false, Some(fill));
+    let knob = center + movement * (r * 0.54);
+    pixel_art(p, knob, r * 0.068, &STICK_KNOB, held);
 }
-impl Glyph<'_> {
-    fn at(&self, x: f32, y: f32) -> Pos2 {
-        self.center + vec2(x, y) * self.unit
-    }
-    fn line(&self, points: &[(f32, f32)], width: f32) {
-        self.p.add(Shape::line(
-            points.iter().map(|&(x, y)| self.at(x, y)).collect(),
-            Stroke::new((self.unit * width).max(1.), self.color),
-        ));
-    }
-    fn solid(&self, points: &[(f32, f32)]) {
-        self.p.add(Shape::convex_polygon(
-            points.iter().map(|&(x, y)| self.at(x, y)).collect(),
-            self.color,
-            Stroke::NONE,
-        ));
-    }
-    fn blade(&self, side: f32) {
-        self.solid(&[
-            (-5. * side, 2.),
-            (11. * side, -11.),
-            (9. * side, -5.),
-            (-2. * side, 5.),
-        ]);
-        self.line(&[(-9. * side, 9.), (-3. * side, 3.)], 2.);
-        self.line(&[(-8. * side, 0.), (0., 8.)], 1.8);
-    }
-    fn inset(&self) -> Self {
-        Self {
-            color: Color32::from_rgb(53, 34, 25),
-            ..*self
-        }
-    }
 
-    fn shield(&self) {
-        self.solid(&[
-            (-11., -3.),
-            (-5., -5.),
-            (1., -3.),
-            (0., 5.),
-            (-5., 10.),
-            (-10., 5.),
-        ]);
-        self.inset().solid(&[
-            (-9., -1.5),
-            (-5., -3.),
-            (-1., -1.5),
-            (-2., 4.),
-            (-5., 7.),
-            (-8., 4.),
-        ]);
-        pixel_art(
-            self.p,
-            self.at(-5., 2.),
-            self.unit * 1.4,
-            &["..5..", ".554.", "55443", ".443.", "..3.."],
-            true,
-        );
-    }
+pub(super) fn option(p: &Painter, center: Pos2, r: f32) {
+    pixel_art(p, center, r * 0.088, &OPTION, false);
+}
 
-    fn rising(&self) {
-        // The upright sword and the crescent both travel from heel to tip.
-        self.solid(&[(-4., 4.), (-3., -8.), (0., -14.), (2., -8.), (0., 4.)]);
-        self.line(&[(-8., 4.), (-2., 6.), (5., 4.)], 2.3);
-        self.line(&[(-2., 6.), (-3., 12.)], 3.);
-        self.line(&[(-9., 1.), (-9., -6.)], 1.4);
-    }
+pub(super) fn confirm(p: &Painter, center: Pos2, r: f32) {
+    pixel_art(p, center, r * 0.088, &CONFIRM, false);
+}
 
-    fn leap(&self) {
-        self.p
-            .circle_filled(self.at(2., -8.), 2.6 * self.unit, self.color);
-        self.solid(&[(-3., -5.), (4., -4.), (0., 2.), (-6., 1.)]);
-        self.line(&[(-4., 0.), (-8., 6.), (-13., 7.)], 2.8);
-        self.line(&[(-3., 1.), (4., 2.), (4., 8.)], 2.8);
-        self.line(&[(1., -3.), (7., -1.), (10., -5.)], 2.3);
-        self.solid(&[(8., -6.), (10., -5.), (13., -14.)]);
-    }
-    fn weapon(&self, w: Weapon) {
-        use Weapon::*;
-        match w {
-            GreatSword => {
-                self.solid(&[(-6., 1.), (6., -11.), (12., -12.), (10., -5.), (-1., 6.)]);
-                self.line(&[(-9., -1.), (1., 9.)], 2.);
-                self.line(&[(-10., 10.), (-4., 4.)], 3.);
-            }
-            LongSword => {
-                self.line(
-                    &[(-10., 10.), (-4., 4.), (3., -2.), (8., -7.), (11., -12.)],
-                    2.4,
-                );
-                self.line(&[(-7., 0.), (0., 7.)], 2.);
-            }
-            SwordShield => {
-                self.shield();
-                self.line(&[(3., 2.), (11., -11.)], 3.);
-                self.line(&[(1., -2.), (7., 2.)], 2.);
-            }
-            DualBlades => {
-                self.blade(1.);
-                self.blade(-1.);
-            }
-            Hammer => {
-                self.line(&[(-10., 10.), (3., -3.)], 3.);
-                self.solid(&[(-6., -7.), (0., -13.), (12., -1.), (6., 5.)]);
-                self.line(&[(-9., -7.), (-1., -15.)], 2.);
-            }
-            Lance | Gunlance => {
-                self.line(&[(-10., 10.), (0., 0.)], 2.5);
-                self.line(&[(-7., -2.), (2., 7.)], 2.);
-                if w == Lance {
-                    self.solid(&[(-6., -1.), (12., -12.), (1., 6.)]);
-                } else {
-                    self.line(&[(-3., 1.), (7., -9.)], 5.);
-                    self.line(&[(2., 3.), (11., -6.)], 2.);
-                    self.line(&[(4., -12.), (10., -6.)], 2.);
-                }
-            }
-            HuntingHorn => {
-                self.solid(&[(-5., 3.), (1., -9.), (9., -1.), (-3., 5.)]);
-                self.line(&[(-1., -12.), (12., 1.)], 2.5);
-                self.line(&[(-4., 4.), (-10., 10.), (-6., 12.), (0., 9.)], 2.);
-            }
-            SwitchAxe => {
-                self.line(&[(-11., 11.), (7., -7.)], 2.5);
-                self.solid(&[(-7., -6.), (5., -10.), (11., -4.), (7., 7.), (2., 0.)]);
-                self.line(&[(-9., -4.), (-1., -12.)], 2.);
-            }
-            Bow => {
-                self.line(
-                    &[(-12., -6.), (-5., -6.), (3., -3.), (6., 5.), (6., 12.)],
-                    2.2,
-                );
-                self.line(&[(-12., -6.), (-8., 8.), (6., 12.)], 1.);
-                self.line(&[(-10., 10.), (11., -11.)], 1.8);
-                self.solid(&[(12., -12.), (4., -10.), (10., -4.)]);
-            }
-            HeavyBowgun | LightBowgun => {
-                self.line(
-                    &[(-11., 8.), (-3., 0.), (5., -8.)],
-                    if w == HeavyBowgun { 6. } else { 3.5 },
-                );
-                self.line(&[(3., -5.), (10., -12.)], 2.5);
-                self.line(&[(-2., -12.), (10., 0.)], 2.);
-                self.line(&[(-4., 3.), (1., 8.)], 3.);
-                if w == HeavyBowgun {
-                    self.line(&[(2., 3.), (11., -6.)], 3.);
-                }
-            }
-        }
-    }
+pub(super) fn cancel(p: &Painter, center: Pos2, r: f32) {
+    pixel_art(p, center, r * 0.088, &CANCEL, false);
+}
 
-    // A tapered brush stroke, built from convex strips along a quadratic curve.
-    fn trail(&self, a: (f32, f32), b: (f32, f32), c: (f32, f32), width: f32) {
-        let (a, b, c) = (self.at(a.0, a.1), self.at(b.0, b.1), self.at(c.0, c.1));
-        let mut mesh = egui::Mesh::default();
-        for i in 0..=16 {
-            let t = i as f32 / 16.;
-            let left = a.lerp(b, t);
-            let right = b.lerp(c, t);
-            let edge = left.lerp(right, t);
-            let normal = (right - left).normalized().rot90() * self.unit * width * (1. - t);
-            mesh.colored_vertex(edge, self.color);
-            mesh.colored_vertex(edge + normal, self.color);
-            if i > 0 {
-                let j = i * 2;
-                mesh.add_triangle(j - 2, j - 1, j);
-                mesh.add_triangle(j, j - 1, j + 1);
-            }
-        }
-        self.p.add(Shape::mesh(mesh));
-    }
+pub(super) fn exit(p: &Painter, center: Pos2, r: f32, confirm: bool) {
+    pixel_art(p, center, r * 0.088, &EXIT, confirm);
+}
 
-    fn slash(&self, light: bool) {
-        pixel_art(self.p, self.at(2., -9.), -self.unit * 1.2, &SWEEP, true);
-        self.trail(
-            (4., 5.),
-            (-11., -4.),
-            (-13., -14.),
-            if light { 2.6 } else { 5. },
-        );
-        self.line(&[(1., 8.), (8., 0.)], 1.9);
-        self.line(&[(6., 6.), (12., 11.)], 3.4);
-        self.line(&[(10., 12.), (13., 9.)], 2.1);
+pub(super) fn dpad(p: &Painter, center: Pos2, r: f32, buttons: u32) {
+    let step = r * 0.088;
+    let offset = r * 0.54;
+    for (mask, dx, dy, rows) in [
+        (0x10_u32, 0., -offset, &ARROW_UP[..]),
+        (0x20, offset, 0., &ARROW_RIGHT[..]),
+        (0x40, 0., offset, &ARROW_DOWN[..]),
+        (0x80, -offset, 0., &ARROW_LEFT[..]),
+    ] {
+        pixel_art(p, center + vec2(dx, dy), step, rows, buttons & mask != 0);
     }
 }
 
@@ -408,11 +592,6 @@ pub(super) fn button(
 ) {
     let featured = slot == 8;
     let warm = Color32::from_rgb(232, 215, 181);
-    let color = if held {
-        GOLD
-    } else {
-        Color32::from_rgb(250, 233, 201)
-    };
     let rim = if held {
         GOLD
     } else {
@@ -458,12 +637,8 @@ pub(super) fn button(
             Stroke::new((r * 0.055).max(1.), Color32::from_rgb(255, 169, 97)),
         );
     }
-    let g = Glyph {
-        p,
-        center,
-        unit: r / if featured { 21. } else { 18. },
-        color,
-    };
+    let unit = r / if featured { 21. } else { 18. };
+    let at = |x: f32, y: f32| center + vec2(x, y) * unit;
     use Weapon::*;
     // Keep utility glyphs independent of which hand holds the weapon.
     let weapon_action = match slot {
@@ -479,7 +654,7 @@ pub(super) fn button(
         13 => matches!(profile.weapon, SwordShield | Lance),
         _ => false,
     };
-    if let Some(texture) = icon.filter(|_| weapon_action) {
+    if weapon_action {
         // Keep the native 12:15 aspect ratio and leave space for each accent.
         let (x, y, size) = match slot {
             3 => (0., 0., 1.43),
@@ -490,77 +665,19 @@ pub(super) fn button(
             13 => (2., 0., 1.12),
             _ => (0., 0., 1.),
         };
-        p.image(
-            texture,
-            egui::Rect::from_center_size(g.at(x, y), vec2(0.8, 1.) * (r * size)),
-            egui::Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
-            Color32::WHITE,
-        );
-    } else {
-        match slot {
-            3 => match profile.weapon {
-                GreatSword | LongSword => g.slash(profile.weapon == LongSword),
-                SwordShield => {
-                    g.slash(false);
-                    let small = Glyph {
-                        p,
-                        center: g.at(-4., 5.),
-                        unit: g.unit * 0.7,
-                        color,
-                    };
-                    small.shield();
-                }
-                w => g.weapon(w),
-            },
-            4 if !profile.drawn => pixel_art(p, center, r * 0.09, &INTERACT, false),
-            4 if label == "Thrust" || label == "High Thrust" => {
-                g.solid(&[(-6., 1.), (13., -9.), (9., -4.), (-5., 4.)]);
-                g.line(&[(-8., -1.), (-4., 7.)], 2.);
-                g.line(&[(-6., 3.), (-12., 6.)], 2.5);
-            }
-            4 if profile.weapon == SwordShield => {
-                g.blade(-1.);
-            }
-            6 => pixel_art(p, center, r * 0.092, &EVADE, false),
-            7 => pixel_art(p, center, r * 0.085, &SHEATHE, false),
-            8 if !profile.drawn => pixel_art(p, center, r * 0.076, &SPRINT, false),
-            8 if matches!(profile.weapon, SwordShield | Lance | Gunlance | GreatSword) => {
-                pixel_art(p, center, r * 0.082, &GUARD, false);
-            }
-            8 if matches!(profile.weapon, Bow | LightBowgun | HeavyBowgun) => {
-                pixel_art(p, center, r * 0.082, &AIM, false);
-            }
-            8 => {
-                g.weapon(profile.weapon);
-            }
-
-            5 if !profile.drawn || profile.weapon == SwordShield => g.leap(),
-            9 if profile.weapon == SwordShield => g.rising(),
-            13 if profile.weapon == SwordShield => {
-                g.shield();
-                g.solid(&[(2., 3.), (3., -2.), (12., -11.), (11., -5.)]);
-                g.line(&[(1., -1.), (7., 5.)], 1.9);
-            }
-            5 => {
-                g.weapon(profile.weapon);
-            }
-            9 => {
-                g.weapon(profile.weapon);
-            }
-            13 if profile.weapon != Gunlance => {
-                g.shield();
-                g.blade(1.);
-            }
-            _ if label == "Reload" => pixel_art(p, center, r * 0.09, &RELOAD, false),
-            _ => {
-                g.weapon(profile.weapon);
-            }
+        if let Some(texture) = icon {
+            p.image(
+                texture,
+                egui::Rect::from_center_size(at(x, y), vec2(0.8, 1.) * (r * size)),
+                egui::Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        } else {
+            weapon_logo(p, at(x, y), r * 0.064 * size, profile.weapon, false);
         }
-    }
-    // Apply identical pixel accents to the live texture and fallback artwork.
-    if weapon_action {
+        // Apply identical pixel accents to the live texture and fallback artwork.
         let effect = |x, y, scale: f32, rows: &[&str]| {
-            pixel_art(p, g.at(x, y), g.unit * scale, rows, true);
+            pixel_art(p, at(x, y), unit * scale, rows, true);
         };
         match slot {
             4 => effect(0., 9., 1.68, &SWEEP),
@@ -587,6 +704,21 @@ pub(super) fn button(
                 effect(1., 10., 1.42, &SWEEP);
             }
             _ => {}
+        }
+    } else {
+        match slot {
+            4 if !profile.drawn => pixel_art(p, center, r * 0.09, &INTERACT, false),
+            6 => pixel_art(p, center, r * 0.092, &EVADE, false),
+            7 => pixel_art(p, center, r * 0.085, &SHEATHE, false),
+            8 if !profile.drawn => pixel_art(p, center, r * 0.076, &SPRINT, false),
+            8 if matches!(profile.weapon, SwordShield | Lance | Gunlance | GreatSword) => {
+                pixel_art(p, center, r * 0.082, &GUARD, false);
+            }
+            8 if matches!(profile.weapon, Bow | LightBowgun | HeavyBowgun) => {
+                pixel_art(p, center, r * 0.082, &AIM, false);
+            }
+            _ if label == "Reload" => pixel_art(p, center, r * 0.09, &RELOAD, false),
+            _ => weapon_logo(p, center, r * 0.082, profile.weapon, false),
         }
     }
     let size = (height * 0.026).min(r * 0.49).max(7.);
@@ -686,5 +818,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn menu_icons_use_shaded_pixel_runs() {
+        let ctx = egui::Context::default();
+        for w in Weapon::ALL {
+            let output = ctx.run(Default::default(), |ctx| {
+                weapon_logo(&ctx.debug_painter(), egui::pos2(40., 40.), 2., w, false);
+            });
+            assert!(!output.shapes.is_empty(), "{w:?} logo empty");
+        }
+        for draw in [option, confirm, cancel] {
+            let output = ctx.run(Default::default(), |ctx| {
+                draw(&ctx.debug_painter(), egui::pos2(40., 40.), 26.);
+            });
+            for shade in [
+                Color32::from_rgb(248, 88, 88),
+                Color32::from_rgb(205, 73, 73),
+                Color32::from_rgb(141, 50, 50),
+            ] {
+                assert!(output.shapes.iter().any(|s| {
+                    let Shape::Mesh(m) = &s.shape else {
+                        return false;
+                    };
+                    m.vertices.len() % 4 == 0
+                        && m.vertices.chunks_exact(4).any(|q| {
+                            q.iter().all(|v| v.color == shade)
+                                && q[0].pos.y == q[1].pos.y
+                                && q[0].pos.x == q[2].pos.x
+                        })
+                }));
+            }
+        }
+        let exit_idle = ctx.run(Default::default(), |ctx| {
+            exit(&ctx.debug_painter(), egui::pos2(40., 40.), 26., false);
+        });
+        assert!(exit_idle.shapes.iter().any(|s| {
+            let Shape::Mesh(m) = &s.shape else {
+                return false;
+            };
+            m.vertices
+                .iter()
+                .any(|v| v.color == Color32::from_rgb(248, 88, 88))
+        }));
+        let exit_confirm = ctx.run(Default::default(), |ctx| {
+            exit(&ctx.debug_painter(), egui::pos2(40., 40.), 26., true);
+        });
+        assert!(exit_confirm.shapes.iter().any(|s| {
+            let Shape::Mesh(m) = &s.shape else {
+                return false;
+            };
+            m.vertices
+                .iter()
+                .any(|v| v.color == Color32::from_rgb(255, 218, 122))
+        }));
+        let dpad_out = ctx.run(Default::default(), |ctx| {
+            dpad(&ctx.debug_painter(), egui::pos2(40., 40.), 26., 0x10);
+        });
+        assert!(dpad_out.shapes.iter().any(|s| {
+            let Shape::Mesh(m) = &s.shape else {
+                return false;
+            };
+            m.vertices
+                .iter()
+                .any(|v| v.color == Color32::from_rgb(255, 218, 122))
+        }));
+        let stick_idle = ctx.run(Default::default(), |ctx| {
+            stick(&ctx.debug_painter(), egui::pos2(60., 60.), 40., Vec2::ZERO, false);
+        });
+        assert!(stick_idle.shapes.iter().all(|s| matches!(s.shape, Shape::Mesh(_))));
+        assert!(stick_idle.shapes.iter().any(|s| {
+            let Shape::Mesh(m) = &s.shape else {
+                return false;
+            };
+            m.vertices
+                .iter()
+                .any(|v| v.color == Color32::from_rgb(248, 88, 88))
+        }));
+        let stick_held = ctx.run(Default::default(), |ctx| {
+            stick(
+                &ctx.debug_painter(),
+                egui::pos2(60., 60.),
+                40.,
+                Vec2::new(1., 0.),
+                true,
+            );
+        });
+        assert!(stick_held.shapes.iter().any(|s| {
+            let Shape::Mesh(m) = &s.shape else {
+                return false;
+            };
+            m.vertices
+                .iter()
+                .any(|v| v.color == Color32::from_rgb(255, 218, 122))
+        }));
     }
 }

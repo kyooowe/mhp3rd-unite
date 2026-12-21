@@ -5,8 +5,8 @@ pub mod editor;
 pub mod guard;
 pub mod items;
 pub mod scene;
-mod icons;
-use crate::{weapon_hud, RuntimeShared};
+pub(crate) mod icons;
+use crate::RuntimeShared;
 use psp_hle::weapon::Weapon;
 
 const PRIMARY: u32 = 0x1000;
@@ -100,7 +100,7 @@ struct Control {
     label: &'static str,
 }
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-struct Placement {
+pub(crate) struct Placement {
     center: Option<[f32; 2]>,
     size: u8,
 }
@@ -120,6 +120,7 @@ pub struct Settings {
     pub opacity: u8,
     positions: [Placement; TOTAL],
     combos: [u32; SLOTS],
+    weapon_positions: [[Placement; 8]; 12],
 }
 
 impl Default for Settings {
@@ -129,9 +130,12 @@ impl Default for Settings {
             opacity: 82,
             positions: [Placement::default(); TOTAL],
             combos: [0; SLOTS],
+            weapon_positions: [[Placement::default(); 8]; 12],
         }
     }
 }
+
+const ACTION_SLOTS: [usize; 8] = [3, 4, 5, 6, 7, 8, 9, 13];
 
 impl Settings {
     pub const SIZE: std::ops::RangeInclusive<u8> = 60..=125;
@@ -144,6 +148,42 @@ impl Settings {
             .clamp(*Self::OPACITY.start(), *Self::OPACITY.end()) as f32
             / 100.
     }
+    fn action_index(slot: usize) -> Option<usize> {
+        ACTION_SLOTS.iter().position(|&s| s == slot)
+    }
+    pub(crate) fn placement(&self, weapon: Option<Weapon>, slot: usize) -> Placement {
+        if let (Some(w), Some(idx)) = (weapon, Self::action_index(slot)) {
+            let custom = self.weapon_positions[w.index()][idx];
+            if custom != Placement::default() {
+                return custom;
+            }
+        }
+        self.positions[slot]
+    }
+    fn placement_mut(&mut self, weapon: Option<Weapon>, slot: usize) -> &mut Placement {
+        if let (Some(w), Some(idx)) = (weapon, Self::action_index(slot)) {
+            let entry = &mut self.weapon_positions[w.index()][idx];
+            if *entry == Placement::default() && self.positions[slot] != Placement::default() {
+                *entry = self.positions[slot];
+            }
+            return entry;
+        }
+        &mut self.positions[slot]
+    }
+    fn reset_slot(&mut self, weapon: Option<Weapon>, slot: usize) {
+        if let (Some(w), Some(idx)) = (weapon, Self::action_index(slot)) {
+            self.weapon_positions[w.index()][idx] = Placement::default();
+        } else {
+            self.positions[slot] = Placement::default();
+        }
+    }
+    fn reset_weapon(&mut self, weapon: Weapon) {
+        self.weapon_positions[weapon.index()] = [Placement::default(); 8];
+    }
+    fn reset_all_layouts(&mut self) {
+        self.positions = [Placement::default(); TOTAL];
+        self.weapon_positions = [[Placement::default(); 8]; 12];
+    }
 }
 
 #[cfg(test)]
@@ -151,6 +191,14 @@ fn layout(area: Rect, settings: Settings) -> [Control; TOTAL] {
     layout_for(area, settings, None)
 }
 fn layout_for(area: Rect, settings: Settings, profile: Option<Attack>) -> [Control; TOTAL] {
+    layout_for_state(area, settings, profile, false)
+}
+fn layout_for_state(
+    area: Rect,
+    settings: Settings,
+    profile: Option<Attack>,
+    in_menu: bool,
+) -> [Control; TOTAL] {
     let h = area.height().min(area.width() / 1.65);
     let at = |x: f32, y: f32, r: f32, role, label| Control {
         role,
@@ -167,23 +215,23 @@ fn layout_for(area: Rect, settings: Settings, profile: Option<Attack>) -> [Contr
     };
     let mut standard = [
         at(0.26, 0.74, 0.15, Stick, ""),
-        at(0.49, 0.40, 0.14, Dpad, ""),
-        at(0.115, 0.51, 0.063, Key(0x100), "L"),
-        at(-0.32, 0.60, 0.091, Key(0x1000), "Tri"),
-        at(-0.32, 0.39, 0.064, Key(0x2000), "O"),
-        at(-0.51, 0.47, 0.068, Key(0x3000), "Tri+O"),
-        at(-0.51, 0.69, 0.07, Key(0x4000), "X"),
-        at(-0.685, 0.76, 0.06, Key(0x8000), "Sq"),
-        at(-0.118, 0.45, 0.061, Key(0x200), "R"),
-        at(-0.118, 0.645, 0.061, Key(0x1200), "R+Tri"),
-        at(0.53, 0.895, 0.057, Key(1), "Select"),
-        at(0.69, 0.895, 0.057, Key(8), "Start"),
+        at(0., 0., 0., Dpad, ""),
+        at(0., 0., 0., Key(0x100), ""),
+        at(0., 0., 0., Key(0x1000), ""),
+        at(0., 0., 0., Key(0x2000), ""),
+        at(0., 0., 0., Key(0x3000), ""),
+        at(0., 0., 0., Key(0x4000), ""),
+        at(0., 0., 0., Key(0x8000), ""),
+        at(0., 0., 0., Key(0x200), ""),
+        at(0., 0., 0., Key(0x1200), ""),
+        at(0., 0., 0., Key(1), ""),
+        at(0.53, 0.895, 0.057, Key(8), "Option"),
         at(0.09, 0.25, 0.05, Exit, "Exit"),
-        at(-0.315, 0.785, 0.055, Key(0x2200), "R+O"),
+        at(0., 0., 0., Key(0x2200), ""),
     ];
     if let Some(profile) = profile {
-        // Stack Start above Select so the bottom-center wheel stays reachable.
-        standard[11] = at(0.53, 0.725, 0.057, Key(8), "Start");
+        // Keep Option clear of the bottom-center item wheel in quests.
+        standard[11] = at(0.53, 0.725, 0.057, Key(8), "Option");
         // The featured action sits above the primary attack, with compact side actions.
         for (slot, x, y, r) in [
             (3, -0.32, 0.632, 0.104),
@@ -204,30 +252,23 @@ fn layout_for(area: Rect, settings: Settings, profile: Option<Attack>) -> [Contr
                 label,
             );
         }
+    } else if in_menu {
+        standard[1] = at(0.26, 0.39, 0.115, Dpad, "");
+        standard[4] = at(-0.22, 0.74, 0.082, Key(0x2000), "Confirm");
+        standard[6] = at(-0.44, 0.80, 0.068, Key(0x4000), "Cancel");
     }
     std::array::from_fn(|i| {
         let mut control = if i < BASE {
             standard[i]
         } else {
-            let slot = i - BASE;
-            let mask = settings.combos[slot] & 0xf3f9;
-            let mut key = at(
-                0.,
-                0.16,
-                0.05,
-                Combo(slot, mask),
-                ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10"][slot],
-            );
-            key.center.x = area.center().x + (slot as f32 - 4.5) * h * 0.135;
-            if mask == 0 {
-                key.r = 0.;
-            }
-            key
+            at(0., 0., 0., Combo(i - BASE, 0), "")
         };
-        let placement = settings.positions[i];
-        control.r *= placement.size.clamp(60, 160) as f32 / 100.;
-        if let Some([x, y]) = placement.center {
-            control.center = area.min + area.size() * egui::vec2(x, y);
+        if profile.is_some() || !matches!(i, 1 | 4 | 6) {
+            let placement = settings.placement(profile.map(|p| p.weapon), i);
+            control.r *= placement.size.clamp(60, 160) as f32 / 100.;
+            if let Some([x, y]) = placement.center {
+                control.center = area.min + area.size() * egui::vec2(x, y);
+            }
         }
         control.center = area.shrink(control.r).clamp(control.center);
         control
@@ -245,11 +286,25 @@ pub struct Overlay {
     icon: Option<(Weapon, egui::TextureHandle)>,
     fingers: Vec<Finger>,
     attack: Option<Attack>,
+    in_menu: bool,
+    viewport: Option<Rect>,
+    tap: Option<(TouchId, Pos2)>,
     drag: Vec2,
     taps: u32,
     chain_mask: u32,
     guard_command: Option<(u32, guard::Timing)>,
     exit_until: Option<f64>,
+}
+impl Overlay {
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn set_viewport(&mut self, rect: Rect) {
+        self.viewport = Some(rect);
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn set_in_menu(&mut self, in_menu: bool) {
+        self.in_menu = in_menu;
+    }
 }
 fn directions(v: Vec2) -> u32 {
     if v.length() < 0.18 {
@@ -386,12 +441,7 @@ impl Overlay {
         dev: bool,
     ) -> bool {
         let area = ctx.screen_rect();
-        let mut controls = layout_for(area, settings, attack);
-        if attack.is_none() {
-            for c in &mut controls[BASE..] {
-                c.r = 0.;
-            }
-        }
+        let controls = layout_for_state(area, settings, attack, self.in_menu);
         if dev && self.attack != attack {
             eprintln!("Dev Play attack pad: {attack:?}");
         }
@@ -405,35 +455,104 @@ impl Overlay {
         }
         self.attack = attack;
         let mut exit = false;
+        let mut screen_tap = None;
+        let mut back_pressed = false;
         let active = ctx.input(|i| {
             if blocked || !i.focused {
                 *self = Self {
                     icon: self.icon.take(),
+                    in_menu: self.in_menu,
+                    viewport: self.viewport,
                     ..Default::default()
                 };
                 return false;
             }
+            back_pressed = i.key_pressed(egui::Key::Escape);
             if self.exit_until.is_some_and(|t| t <= i.time) {
                 self.exit_until = None;
             }
             for event in &i.events {
                 if let egui::Event::Touch { id, phase, pos, .. } = event {
-                    // At maximum wheel size the outer frames can reach Select
-                    // or a custom button. Only claim touches that start off a button.
+                    // At maximum wheel size the outer frames can reach Option.
+                    // Only claim touches that start off a button.
                     let on_button = *phase == TouchPhase::Start && controls.iter().any(|c| {
                         c.r > 0. && c.center.distance(*pos) <= c.r
                     });
+                    let prev_drag = self.items.drag;
                     if on_button {
                         exit |= self.event(&controls, *id, *phase, *pos, i.time);
                     } else if let Some(command) = self.items.event(*id, *phase, *pos) {
+                        if command & (items::NEXT | items::PREVIOUS) != 0
+                            && self.items.drag == 0.
+                            && prev_drag != 0.
+                        {
+                            shared
+                                .item_release_drag
+                                .store(prev_drag.to_bits(), std::sync::atomic::Ordering::Release);
+                        }
                         self.taps |= command;
                     } else {
+                        let prev_len = self.fingers.len();
                         exit |= self.event(&controls, *id, *phase, *pos, i.time);
+                        if self.attack.is_none() {
+                            match phase {
+                                TouchPhase::Start
+                                    if self.fingers.len() > prev_len
+                                        && self.fingers.last().is_some_and(|f| f.role == Camera) =>
+                                {
+                                    self.tap = Some((*id, *pos));
+                                }
+                                TouchPhase::Move => {
+                                    if self.tap.is_some_and(|(tid, start)| {
+                                        tid == *id && start.distance(*pos) > 14.
+                                    }) {
+                                        self.tap = None;
+                                    }
+                                }
+                                TouchPhase::End => {
+                                    if let Some((_, start)) = self.tap.take_if(|(tid, _)| *tid == *id) {
+                                        if start.distance(*pos) <= 14. {
+                                            screen_tap = Some(*pos);
+                                        }
+                                    }
+                                }
+                                TouchPhase::Cancel => {
+                                    self.tap.take_if(|(tid, _)| *tid == *id);
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            self.tap = None;
+                        }
                     }
                 }
             }
             true
         });
+        if active {
+            let viewport = self.viewport.unwrap_or(area);
+            let mut mouse = shared.mouse.lock().unwrap();
+            let drag = std::mem::take(&mut self.drag) * (110. / area.height().max(1.));
+            mouse.swipe(drag, true);
+            if back_pressed {
+                if mouse.navigation.menu.is_some() {
+                    mouse.navigation.cancel();
+                    mouse.navigation.pointer(None, false, false, false, true);
+                } else {
+                    self.taps |= 0x4000;
+                }
+            } else if let Some(pos) = screen_tap {
+                let point = crate::mouse::guest_point(viewport, pos);
+                if mouse.navigation.menu.is_some() {
+                    mouse.navigation.tap(point);
+                } else if point.is_some() {
+                    self.taps |= 0x2000;
+                }
+            }
+        } else {
+            self.drag = Vec2::ZERO;
+            shared.mouse.lock().unwrap().swipe(Vec2::ZERO, false);
+        }
         shared.item_drag.store(self.items.drag.to_bits(), std::sync::atomic::Ordering::Release);
         let command = self.guard_command.take();
         let pressed = self.taps | command.map_or(0, |(mask, _)| mask);
@@ -475,8 +594,6 @@ impl Overlay {
                 .pending_tap_buttons
                 .store(if attack.is_some() { chain::CANCEL } else { 0 }, Relaxed);
         }
-        let drag = std::mem::take(&mut self.drag) * (110. / area.height().max(1.));
-        shared.mouse.lock().unwrap().swipe(drag, active);
         if !active {
             return false;
         }
@@ -488,10 +605,19 @@ impl Overlay {
         exit
     }
 
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
     pub fn preview(p: egui::Painter, area: Rect, settings: Settings) {
-        let controls = layout_for(area, settings, Some(Attack::PREVIEW));
+        Self::preview_weapon(p, area, settings, Attack::PREVIEW.weapon);
+    }
+
+    pub fn preview_weapon(p: egui::Painter, area: Rect, settings: Settings, weapon: Weapon) {
+        let attack = Attack {
+            weapon,
+            drawn: true,
+        };
+        let controls = layout_for(area, settings, Some(attack));
         Self {
-            attack: Some(Attack::PREVIEW),
+            attack: Some(attack),
             ..Self::default()
         }
         .paint(p, area, &controls, settings, 0, Vec2::ZERO);
@@ -531,71 +657,25 @@ impl Overlay {
                 );
                 continue;
             }
-            let fill = if held {
+            if matches!(c.role, Stick) {
+                icons::stick(&p, c.center, c.r, movement, held);
+                continue;
+            }
+            let confirm = c.role == Exit && self.exit_until.is_some();
+            let fill = if held || confirm {
                 Color32::from_rgba_unmultiplied(190, 145, 65, 178)
             } else {
                 Color32::from_black_alpha(98)
             };
             p.circle(c.center, c.r, fill, line);
             match c.role {
-                Stick => {
-                    p.circle_filled(
-                        c.center + movement * c.r * 0.70,
-                        c.r * 0.43,
-                        Color32::from_white_alpha(189),
-                    );
-                }
-                Dpad => {
-                    for d in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y] {
-                        let col = if directions(d) & buttons != 0 {
-                            Color32::GOLD
-                        } else {
-                            white
-                        };
-                        p.arrow(
-                            c.center + d * c.r * 0.24,
-                            d * c.r * 0.55,
-                            Stroke::new(line.width * 1.6, col),
-                        );
-                    }
-                }
-                Key(mask) if mask & 0xf000 != 0 => {
-                    let both = mask.count_ones() > 1;
-                    let r = if both { c.r * 0.29 } else { c.r * 0.50 };
-                    let spaced = Vec2::X * c.r * 0.43;
-                    if both {
-                        if mask & 0x200 != 0 {
-                            p.text(
-                                c.center - spaced,
-                                egui::Align2::CENTER_CENTER,
-                                "R",
-                                egui::FontId::proportional(c.r * 0.85),
-                                white,
-                            );
-                        } else {
-                            weapon_hud::face_symbol(&p, c.center - spaced, r, line, 0x1000);
-                        }
-                    }
-                    let at = if both { c.center + spaced } else { c.center };
-                    weapon_hud::face_symbol(
-                        &p,
-                        at,
-                        r,
-                        line,
-                        if mask == 0x3000 {
-                            0x2000
-                        } else {
-                            mask & 0xf000
-                        },
-                    );
-                }
+                Dpad => icons::dpad(&p, c.center, c.r, buttons),
+                Key(8) => icons::option(&p, c.center, c.r),
+                Key(0x2000) => icons::confirm(&p, c.center, c.r),
+                Key(0x4000) => icons::cancel(&p, c.center, c.r),
+                Exit => icons::exit(&p, c.center, c.r, confirm),
                 _ => {
-                    let label = if c.role == Exit && self.exit_until.is_some() {
-                        "Sure?"
-                    } else {
-                        c.label
-                    };
-                    let font = if label.len() <= 3 {
+                    let font = if c.label.len() <= 3 {
                         c.r * 0.83
                     } else {
                         c.r * 0.51
@@ -603,7 +683,7 @@ impl Overlay {
                     p.text(
                         c.center,
                         egui::Align2::CENTER_CENTER,
-                        label,
+                        c.label,
                         egui::FontId::proportional(font),
                         white,
                     );
@@ -689,14 +769,15 @@ mod tests {
     }
 
     #[test]
-    fn enlarged_item_wheel_does_not_steal_select() {
+    fn enlarged_item_wheel_does_not_steal_buttons() {
         let ctx = egui::Context::default();
         let shared = RuntimeShared::new(false, 1, 0);
         let mut overlay = Overlay::default();
         let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(891., 540.));
-        let settings = Settings::default();
+        let mut settings = Settings::default();
+        settings.positions[11].center = Some([0.38, 0.90]);
         let attack = Some(Attack::PREVIEW);
-        let pos = layout_for(area, settings, attack)[10].center;
+        let pos = layout_for(area, settings, attack)[11].center;
         overlay.items.visible = true;
         overlay.items.layout(area, 100);
         let _ = ctx.run(egui::RawInput {
@@ -710,7 +791,7 @@ mod tests {
             }],
             ..Default::default()
         }, |ctx| { overlay.frame(ctx, &shared, false, settings, attack, false); });
-        assert_eq!(shared.ctrl_buttons.load(Relaxed), 1);
+        assert_eq!(shared.ctrl_buttons.load(Relaxed), 8);
     }
 
     #[test]
@@ -808,14 +889,13 @@ mod tests {
     }
 
     #[test]
-    fn holding_dash_does_not_skip_guard_or_delay_custom_combos() {
+    fn holding_dash_does_not_skip_guard() {
         let mut overlay = Overlay::default();
         overlay.attack = Some(Attack {
             weapon: Weapon::Lance,
             drawn: true,
         });
-        let mut settings = Settings::default();
-        settings.combos[0] = 0x3200;
+        let settings = Settings::default();
         let controls = layout_for(screen(), settings, overlay.attack);
         let pos = controls[9].center;
         overlay.event(&controls, TouchId(1), TouchPhase::Start, pos, 0.);
@@ -825,13 +905,7 @@ mod tests {
         );
         assert_eq!(overlay.state(&controls).0, 0);
         overlay.event(&controls, TouchId(1), TouchPhase::End, pos, 0.);
-        let combo = controls
-            .iter()
-            .find(|c| matches!(c.role, Role::Combo(_, 0x3200)))
-            .unwrap();
-        overlay.event(&controls, TouchId(2), TouchPhase::Start, combo.center, 1.);
-        assert_eq!(overlay.guard_command, None);
-        assert_eq!(overlay.state(&controls).0, 0x3200);
+        assert!(controls[BASE..].iter().all(|c| c.r == 0.));
     }
 
     #[test]
@@ -918,7 +992,7 @@ mod tests {
         }
     }
     #[test]
-    fn dedicated_layout_fits_phone_and_tablet_with_all_combo_slots() {
+    fn dedicated_layout_fits_phone_and_tablet() {
         let profile = Attack::PREVIEW;
         for ratio in [1.33, 1.65, 1.78, 2.22] {
             let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(540. * ratio, 540.));
@@ -933,9 +1007,16 @@ mod tests {
             );
             assert_eq!(controls[7].role, Action(7, 0x8000));
             assert_eq!(controls[8].role, Action(8, R));
+            assert!(controls[BASE..].iter().all(|c| c.r == 0.));
             for (i, c) in controls.iter().enumerate() {
+                if c.r == 0. {
+                    continue;
+                }
                 assert!(area.shrink(c.r).contains(c.center));
                 for (j, other) in controls.iter().enumerate().skip(i + 1) {
+                    if other.r == 0. {
+                        continue;
+                    }
                     assert!(
                         c.center.distance(other.center) > c.r + other.r,
                         "{i} overlaps {j} at {ratio}"
@@ -946,40 +1027,170 @@ mod tests {
     }
 
     #[test]
-    fn ten_combo_slots_are_independent_even_with_duplicate_masks() {
-        let mut settings = Settings {
-            combos: [0x3200; SLOTS],
-            ..Default::default()
-        };
-        settings.positions[BASE].center = Some([0.47, 0.6]);
-        settings.positions[BASE].size = 120;
-        let settings: Settings =
-            toml::from_str(&toml::to_string_pretty(&settings).unwrap()).unwrap();
-        let controls = layout(screen(), settings);
+    fn menus_hide_face_keys_and_screen_tap_navigates() {
+        let ctx = egui::Context::default();
         let mut o = Overlay::default();
-        for i in 0..SLOTS {
-            let c = controls[BASE + i];
-            o.event(
-                &controls,
-                TouchId(i as u64),
-                TouchPhase::Start,
-                c.center,
-                0.,
-            );
-            assert_eq!(o.fingers.last().unwrap().role, Combo(i, 0x3200));
+        let shared = RuntimeShared::new(false, 2, 0);
+        let controls = layout(screen(), Settings::default());
+        for slot in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13] {
+            assert_eq!(controls[slot].r, 0.);
         }
-        for i in 0..SLOTS {
-            assert_eq!(o.state(&controls).0, 0x3200);
-            o.event(
-                &controls,
-                TouchId(i as u64),
-                TouchPhase::End,
-                controls[BASE + i].center,
-                0.2,
+        assert!(controls[0].r > 0.);
+        assert!(controls[11].r > 0.);
+        assert!(controls[12].r > 0.);
+
+        for ratio in [1.33, 1.77, 2.22] {
+            let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(540. * ratio, 540.));
+            let menu_controls = layout_for_state(area, Settings { size: 125, ..Default::default() }, None, true);
+            assert_eq!(menu_controls[1].role, Dpad);
+            assert!(menu_controls[1].r > 0.);
+            assert_eq!(menu_controls[4].role, Key(0x2000));
+            assert_eq!(menu_controls[4].label, "Confirm");
+            assert!(menu_controls[4].r > 0.);
+            assert_eq!(menu_controls[6].role, Key(0x4000));
+            assert_eq!(menu_controls[6].label, "Cancel");
+            assert!(menu_controls[6].r > 0.);
+            for (i, c) in menu_controls.iter().enumerate() {
+                if c.r == 0. {
+                    continue;
+                }
+                assert!(area.shrink(c.r).contains(c.center));
+                for (j, other) in menu_controls.iter().enumerate().skip(i + 1) {
+                    if other.r == 0. {
+                        continue;
+                    }
+                    assert!(c.center.distance(other.center) > c.r + other.r, "{i} overlaps {j}");
+                }
+            }
+        }
+
+        // Pressing Dpad, Confirm, or Cancel when in_menu sends directions / Circle / Cross.
+        o.set_in_menu(true);
+        let menu_controls = layout_for_state(screen(), Settings::default(), None, true);
+        for (dir, mask) in [
+            (-Vec2::Y, 0x10_u32),
+            (Vec2::X, 0x20),
+            (Vec2::Y, 0x40),
+            (-Vec2::X, 0x80),
+        ] {
+            let c = menu_controls[1];
+            let pos = c.center + dir * c.r * 0.6;
+            let events = [TouchPhase::Start, TouchPhase::End].map(|phase| egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: TouchId(9),
+                phase,
+                pos,
+                force: None,
+            });
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen()),
+                    events: vec![events[0].clone()],
+                    ..Default::default()
+                },
+                |ctx| {
+                    o.frame(ctx, &shared, false, Settings::default(), None, false);
+                },
+            );
+            assert_eq!(shared.ctrl_buttons.load(Relaxed), mask);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen()),
+                    events: vec![events[1].clone()],
+                    ..Default::default()
+                },
+                |ctx| {
+                    o.frame(ctx, &shared, false, Settings::default(), None, false);
+                },
             );
         }
-        assert_eq!(o.state(&controls).0, 0);
-        assert_eq!(o.taps, 0x3200);
+        for (slot, mask) in [(4, 0x2000), (6, 0x4000)] {
+            let pos = menu_controls[slot].center;
+            let events = [TouchPhase::Start, TouchPhase::End].map(|phase| egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: TouchId(slot as u64),
+                phase,
+                pos,
+                force: None,
+            });
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen()),
+                    events: events.into(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    o.frame(ctx, &shared, false, Settings::default(), None, false);
+                },
+            );
+            assert_eq!(shared.pending_tap_buttons.swap(0, Relaxed), mask);
+        }
+        o.set_in_menu(false);
+
+        let tap_pos = screen().center();
+        let tap_events = [TouchPhase::Start, TouchPhase::End].map(|phase| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: TouchId(1),
+            phase,
+            pos: tap_pos,
+            force: None,
+        });
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen()),
+                events: tap_events.into(),
+                ..Default::default()
+            },
+            |ctx| {
+                o.frame(ctx, &shared, false, Settings::default(), None, false);
+            },
+        );
+        // Non-navigation menus / dialogs tap confirms (Circle).
+        assert_eq!(shared.pending_tap_buttons.swap(0, Relaxed), 0x2000);
+
+        // Structured menus (Pause / Item Box / Supply Box) tap through navigation.
+        let mut cues = psp_hle::mouse_menu::MenuCues::default();
+        cues.rows = Some(psp_hle::mouse_menu::Rows {
+            left: 100,
+            top: 40,
+            right: 260,
+            step: 20,
+            count: 5,
+        });
+        shared
+            .mouse
+            .lock()
+            .unwrap()
+            .navigation
+            .advance(Some(psp_hle::mouse_menu::Menu::Start), cues, false, None);
+        let outside = pos2(800., 270.);
+        let out_events = [TouchPhase::Start, TouchPhase::End].map(|phase| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: TouchId(2),
+            phase,
+            pos: outside,
+            force: None,
+        });
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen()),
+                events: out_events.into(),
+                ..Default::default()
+            },
+            |ctx| {
+                o.frame(ctx, &shared, false, Settings::default(), None, false);
+            },
+        );
+        // Tapping outside active menu rows sends Back (Cross).
+        assert_eq!(
+            shared
+                .mouse
+                .lock()
+                .unwrap()
+                .navigation
+                .advance(Some(psp_hle::mouse_menu::Menu::Start), cues, false, None),
+            0x4000
+        );
     }
 
     #[test]
@@ -1000,7 +1211,16 @@ mod tests {
                 .shapes
                 .iter()
                 .find_map(|shape| match &shape.shape {
-                    egui::Shape::Circle(c) => Some((c.radius, c.stroke.color.a())),
+                    egui::Shape::Mesh(m) => {
+                        let bounds = m.calc_bounds();
+                        let alpha = m
+                            .vertices
+                            .iter()
+                            .map(|v| v.color.a())
+                            .max()
+                            .unwrap_or(0);
+                        Some((bounds.width().round(), alpha))
+                    }
                     _ => None,
                 })
                 .unwrap()
@@ -1023,8 +1243,14 @@ mod tests {
                 };
                 let controls = layout(area, settings);
                 for (i, c) in controls.iter().enumerate() {
+                    if c.r == 0. {
+                        continue;
+                    }
                     assert!(area.shrink(c.r).contains(c.center));
                     for other in &controls[i + 1..] {
+                        if other.r == 0. {
+                            continue;
+                        }
                         assert!(c.center.distance(other.center) > c.r + other.r);
                     }
                     if c.role != Exit {
@@ -1041,22 +1267,24 @@ mod tests {
                 }
             }
         }
-        let small = layout(
-            screen(),
-            Settings {
-                size: 60,
-                ..Default::default()
-            },
-        );
-        let big = layout(
+        let big = layout_for(
             screen(),
             Settings {
                 size: 125,
                 ..Default::default()
             },
+            Some(Attack::PREVIEW),
+        );
+        let small = layout_for(
+            screen(),
+            Settings {
+                size: 60,
+                ..Default::default()
+            },
+            Some(Attack::PREVIEW),
         );
         let point = big[3].center + Vec2::X * big[3].r * 0.8;
-        for (controls, expected) in [(small, Camera), (big, Key(0x1000))] {
+        for (controls, expected) in [(small, Camera), (big, Action(3, PRIMARY))] {
             let mut overlay = Overlay::default();
             overlay.event(&controls, TouchId(1), TouchPhase::Start, point, 0.);
             assert_eq!(overlay.fingers[0].role, expected);
@@ -1080,14 +1308,54 @@ mod tests {
     }
 
     #[test]
+    fn attack_button_placements_customize_independently_per_weapon() {
+        let mut settings = Settings::default();
+        settings.placement_mut(Some(Weapon::GreatSword), 3).center = Some([0.75, 0.45]);
+        settings.placement_mut(Some(Weapon::GreatSword), 3).size = 135;
+        let gs = layout_for(
+            screen(),
+            settings,
+            Some(Attack {
+                weapon: Weapon::GreatSword,
+                drawn: true,
+            }),
+        );
+        let bow = layout_for(
+            screen(),
+            settings,
+            Some(Attack {
+                weapon: Weapon::Bow,
+                drawn: true,
+            }),
+        );
+        assert!(gs[3].center.distance(egui::pos2(960. * 0.75, 540. * 0.45)) < 0.1);
+        assert_ne!(gs[3].center, bow[3].center);
+        assert!(gs[3].r > bow[3].r);
+
+        let restored: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored, settings);
+
+        settings.reset_weapon(Weapon::GreatSword);
+        let gs_reset = layout_for(
+            screen(),
+            settings,
+            Some(Attack {
+                weapon: Weapon::GreatSword,
+                drawn: true,
+            }),
+        );
+        assert_eq!(gs_reset[3].center, bow[3].center);
+    }
+
+    #[test]
     fn stick_guard_attack_and_camera_have_independent_fingers() {
         let mut overlay = Overlay::default();
-        let controls = layout(screen(), Settings::default());
+        let controls = layout_for(screen(), Settings::default(), Some(Attack::PREVIEW));
         let point = |role| controls.iter().find(|c| c.role == role).unwrap().center;
         for (id, position) in [
             (1, point(Stick)),
-            (2, point(Key(0x200))),
-            (3, point(Key(0x1000))),
+            (2, point(Action(8, R))),
+            (3, point(Action(3, PRIMARY))),
             (4, screen().center()),
         ] {
             overlay.event(&controls, TouchId(id), TouchPhase::Start, position, 0.);
@@ -1112,7 +1380,7 @@ mod tests {
             &controls,
             TouchId(3),
             TouchPhase::End,
-            point(Key(0x1000)),
+            point(Action(3, PRIMARY)),
             0.,
         );
         assert_eq!(overlay.state(&controls), (0x200, Vec2::X));
@@ -1120,12 +1388,20 @@ mod tests {
         assert_eq!(overlay.state(&controls), (0x200, Vec2::ZERO));
     }
     #[test]
-    fn touch_actions_cover_every_psp_button_and_fit_landscape() {
+    fn touch_actions_cover_menu_and_quest_controls_in_landscape() {
         for ratio in [1.33, 1.77, 2.22] {
             let r = Rect::from_min_size(Pos2::ZERO, egui::vec2(540. * ratio, 540.));
             let controls = layout(r, Settings::default());
+            assert_eq!(controls[1].r, 0.);
+            assert_eq!(controls[2].r, 0.);
+            assert_eq!(controls[10].r, 0.);
+            assert!(controls[11].r > 0.);
+            assert_eq!(controls[11].label, "Option");
             let mut keys = 0;
             for c in controls {
+                if c.r == 0. {
+                    continue;
+                }
                 assert!(r.shrink(c.r).contains(c.center));
                 let mut o = Overlay::default();
                 o.event(&controls, TouchId(2), TouchPhase::Start, c.center, 0.);
@@ -1134,7 +1410,7 @@ mod tests {
                     assert_eq!(o.state(&controls).0, mask);
                 }
             }
-            assert_eq!(keys, 0xf309);
+            assert_eq!(keys, 8);
         }
         assert_eq!(directions(egui::vec2(-1., 1.)), 0xc0);
         assert_eq!(directions(-Vec2::Y), 0x10);
@@ -1147,7 +1423,7 @@ mod tests {
         let shared = RuntimeShared::new(false, 2, 0);
         let pos = layout(screen(), Settings::default())
             .into_iter()
-            .find(|c| c.role == Key(0x3000))
+            .find(|c| c.role == Key(8))
             .unwrap()
             .center;
         let events = [TouchPhase::Start, TouchPhase::End].map(|phase| egui::Event::Touch {
@@ -1167,7 +1443,7 @@ mod tests {
                 o.frame(ctx, &shared, false, Settings::default(), None, false);
             },
         );
-        assert_eq!(shared.pending_tap_buttons.load(Relaxed), 0x3000);
+        assert_eq!(shared.pending_tap_buttons.load(Relaxed), 8);
         assert_eq!(shared.ctrl_buttons.load(Relaxed), 0);
         let _ = ctx.run(Default::default(), |ctx| {
             o.frame(ctx, &shared, true, Settings::default(), None, false);

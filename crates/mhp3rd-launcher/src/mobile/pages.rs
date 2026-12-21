@@ -89,7 +89,6 @@ pub(super) fn show(app: &mut LauncherApp, ui: &mut Ui, body: Rect) {
                     let previous = app.config.touch;
                     match editor.tab {
                         1 => ui.ctx().request_repaint(),
-                        2 => editor.combos(ui, &mut app.config.touch),
                         _ => controls(app, ui, &mut editor),
                     }
                     save_controls(app, ui, editor, previous);
@@ -383,6 +382,17 @@ fn controls(app: &mut LauncherApp, ui: &mut Ui, editor: &mut crate::touch::edito
                     ui.add(Slider::new(&mut settings.size, Settings::SIZE).suffix("%"));
                     ui.label(RichText::new("Opacity").size(18.).color(GOLD));
                     ui.add(Slider::new(&mut settings.opacity, Settings::OPACITY).suffix("%"));
+                    ui.label(RichText::new("Weapon").size(18.).color(GOLD));
+                    let weapons = psp_hle::weapon::Weapon::ALL;
+                    let selected = weapons[editor.weapon.min(weapons.len() - 1)];
+                    egui::ComboBox::from_id_salt("mobile-controls-weapon")
+                        .width(ui.available_width())
+                        .selected_text(selected.name())
+                        .show_ui(ui, |ui| {
+                            for (i, w) in weapons.iter().enumerate() {
+                                ui.selectable_value(&mut editor.weapon, i, w.name());
+                            }
+                        });
                     ui.add_space(6.);
                     if ui.button("Reset to defaults").clicked() {
                         settings.size = Settings::default().size;
@@ -402,7 +412,9 @@ fn controls(app: &mut LauncherApp, ui: &mut Ui, editor: &mut crate::touch::edito
                     editor.tab = 1;
                 }
                 ui.painter().rect_filled(area, 10., C::from_rgb(44, 69, 77));
-                Overlay::preview(ui.painter_at(area), area, *settings);
+                let weapons = psp_hle::weapon::Weapon::ALL;
+                let selected = weapons[editor.weapon.min(weapons.len() - 1)];
+                Overlay::preview_weapon(ui.painter_at(area), area, *settings, selected);
             });
             ui.colored_label(
                 MUTED,

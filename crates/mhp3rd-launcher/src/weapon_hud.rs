@@ -445,6 +445,7 @@ pub const XBOX: u8 = 1;
 pub const PLAYSTATION: u8 = 2;
 pub const NINTENDO: u8 = 3;
 
+#[derive(Clone, Copy)]
 pub struct Input<'a> {
     pub keys: &'a KeyboardPrompts,
     pub device: u8,
@@ -644,6 +645,48 @@ pub fn paint(p: &Painter, rect: Rect, config: &LauncherConfig, c: Combat, input:
     paint_rows(p, rect, config, Some(c), input, rows.into_iter().chain(extra));
 }
 
+#[cfg(not(target_os = "android"))]
+pub fn preview_moves(weapon: psp_hle::weapon::Weapon, drawn: bool) -> Vec<(&'static str, u32)> {
+    let base = Combat {
+        weapon,
+        drawn,
+        buttons: 0,
+        moving: false,
+        followups: None,
+        state: WeaponState::Unknown,
+        gauge: None,
+    };
+    let mut list: Vec<Hint> = moves(base)
+        .into_iter()
+        .filter(|(name, mask)| !name.is_empty() && *mask != 0)
+        .collect();
+    if drawn {
+        for (name, mask) in moves(Combat { buttons: R, ..base }) {
+            if !name.is_empty()
+                && mask & R != 0
+                && mask != R
+                && !list.iter().any(|(_, m)| *m == mask)
+            {
+                list.push((name, mask));
+            }
+        }
+        if !list.iter().any(|(_, m)| *m == S) {
+            list.push(("Sheathe", S));
+        }
+    }
+    list
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn mask_label(mask: u32, input: Input<'_>, config: &LauncherConfig) -> String {
+    [START, SELECT, R, S, X, T, O]
+        .into_iter()
+        .filter(|&button| mask & button != 0)
+        .map(|button| input.label(button, config).0)
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
 fn paint_rows(
     p: &Painter, rect: Rect, config: &LauncherConfig, combat: Option<Combat>,
     input: Input<'_>, rows: impl Iterator<Item=GuideRow>,
@@ -684,6 +727,34 @@ fn paint_rows(
     if !config.weapon_hints {
         return;
     }
+    #[cfg(target_os = "android")]
+    let right = if let Some(c) = combat {
+        let badge_size = line * 1.55;
+        let badge = Rect::from_min_size(
+            pos2(right - badge_size, rect.top() + unit * 0.014),
+            vec2(badge_size, badge_size),
+        );
+        let tint = |col: Color32| col.gamma_multiply(opacity);
+        p.rect_filled(
+            badge.translate(vec2(0., 1.)),
+            line * 0.22,
+            tint(Color32::from_black_alpha(180)),
+        );
+        p.rect(
+            badge,
+            line * 0.22,
+            tint(Color32::from_rgba_unmultiplied(18, 12, 10, 196)),
+            Stroke::new(
+                (line * 0.055).max(0.8),
+                tint(Color32::from_rgb(232, 215, 181).gamma_multiply(0.65)),
+            ),
+            StrokeKind::Inside,
+        );
+        crate::touch::icons::weapon_logo(&p, badge.center(), badge_size * 0.052, c.weapon, false);
+        right - badge_size - line * 0.35
+    } else {
+        right
+    };
     for (index, row) in rows.enumerate() {
         let (name, mask) = row.hint;
         let id = egui::Id::new(("weapon_hint", combat.map(|c| (c.weapon as u8, c.drawn)), index));
@@ -720,14 +791,7 @@ fn paint_rows(
             #[cfg(not(target_os="android"))]
             let (label, physical) = input.label(button, config);
             #[cfg(target_os="android")]
-            let (label,physical)={
-                let c = combat.unwrap();
-                let gun=c.drawn && matches!(c.weapon,HeavyBowgun|LightBowgun);
-                (match button {
-                    T if gun=>"Reload", O if gun=>"ATK", T=>"ATK", O=>"Alt", X=>"Evade",
-                    S if c.drawn && mask & R==0=>"Sheathe", S=>"Item", R=>"R", _=>"Select"
-                },button)
-            };
+            let (label, physical) = (android_button_label(combat.unwrap(), button, mask), button);
             let held = row.available && combat.is_some_and(|c| c.buttons & button != 0);
             let color = if held {
                 Color32::from_rgb(255, 213, 121)
@@ -794,6 +858,46 @@ fn paint_rows(
         }
         p.galley(origin, text, ink);
         y += line;
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_button_label(c: Combat, button: u32, mask: u32) -> &'static str {
+    let gun = c.drawn && matches!(c.weapon, HeavyBowgun | LightBowgun);
+    let secondary = match c.weapon {
+        GreatSword => "Wide Slash",
+        SwordShield | SwitchAxe => "Side Slash",
+        Hammer => "Side Smash",
+        Lance => "High Thrust",
+        HeavyBowgun | LightBowgun => "Reload",
+        LongSword => "Thrust",
+        Gunlance => "Shell",
+        Bow => "Melee",
+        DualBlades => "Spin Slash",
+        HuntingHorn => "Right Swing",
+    };
+    let special = match c.weapon {
+        GreatSword | SwordShield | Lance | Gunlance => "Guard",
+        Hammer => "Charge",
+        HeavyBowgun | LightBowgun | Bow => "Aim",
+        LongSword => "Spirit",
+        SwitchAxe => "Morph",
+        DualBlades => "Demon",
+        HuntingHorn => "Perform",
+    };
+    match button {
+        T if gun => "Reload",
+        O if gun => "Fire",
+        T => "Basic Attack",
+        O if !c.drawn => "Interact",
+        O => secondary,
+        X => "Evade",
+        S if c.drawn && mask & R == 0 => "Sheathe",
+        S => "Item",
+        R if c.drawn => special,
+        R => "Sprint",
+        SELECT if c.weapon == LightBowgun => "Melee",
+        _ => "Select",
     }
 }
 
@@ -1147,5 +1251,55 @@ mod tests {
                 .1,
             T | O
         );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn preview_moves_and_mask_labels_sync_with_weapon_and_bindings() {
+        let mut bindings = KeyBindings::default();
+        bindings
+            .bindings
+            .insert("Triangle (Attack)".into(), "J".into());
+        bindings
+            .bindings
+            .insert("Circle (Gather / Cancel)".into(), "K".into());
+        bindings
+            .bindings
+            .insert("R Trigger (Sprint / Guard)".into(), "Shift".into());
+        let keys = ResolvedKeyBindings::from_config(&bindings).keyboard_prompts();
+        let mut config = LauncherConfig::default();
+        config.controls = bindings;
+
+        for w in psp_hle::weapon::Weapon::ALL {
+            let drawn = preview_moves(w, true);
+            assert!(drawn.iter().any(|(name, _)| *name == "Sheathe"), "{w:?}");
+            let sheathed = preview_moves(w, false);
+            assert!(sheathed[0].0.starts_with("Draw "), "{w:?}");
+        }
+
+        let gs_drawn = preview_moves(GreatSword, true);
+        let rising = gs_drawn
+            .iter()
+            .find(|(name, _)| *name == "Rising Slash")
+            .unwrap()
+            .1;
+        let kb_input = Input {
+            keys: &keys,
+            device: KEYBOARD,
+            mouse: false,
+        };
+        assert_eq!(mask_label(rising, kb_input, &config), "J + K");
+        let mouse_input = Input {
+            keys: &keys,
+            device: KEYBOARD,
+            mouse: true,
+        };
+        assert_eq!(mask_label(rising, mouse_input, &config), "LMB + K");
+        let kick = gs_drawn
+            .iter()
+            .find(|(name, _)| *name == "Kick")
+            .unwrap()
+            .1;
+        assert_eq!(mask_label(kick, mouse_input, &config), "Shift + LMB");
     }
 }

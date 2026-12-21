@@ -70,18 +70,28 @@ impl Gestures {
         let threshold = (center.width() * 0.4).clamp(14., 32.);
         let horizontal = d.x.abs() > d.y.abs() * 1.3;
         if phase == TouchPhase::Move {
+            let active_horizontal = horizontal || self.drag != 0.;
             self.moved |= d.length() >= threshold * 0.65;
-            self.drag = if horizontal {
+            if active_horizontal && d.x.abs() >= self.pitch * 1.75 {
+                let step = d.x.signum();
+                let shifted = egui::pos2(start.x + step * self.pitch, start.y);
+                let rem = d.x - step * self.pitch;
+                self.finger = Some((owner, shifted, true));
+                self.moved = true;
+                self.drag = (rem / self.pitch).clamp(-1., 1.);
+                return Some(if step < 0. { NEXT } else { PREVIOUS });
+            }
+            self.drag = if active_horizontal {
                 (d.x / self.pitch).clamp(-1., 1.)
             } else {
                 0.
             };
-            if !horizontal && d.y.abs() >= threshold {
+            if !active_horizontal && d.y.abs() >= threshold {
                 self.finger = Some((owner, start, false));
             }
             return Some(0);
         }
-        Some(if horizontal && d.x.abs() >= threshold {
+        Some(if (horizontal || self.drag != 0.) && d.x.abs() >= threshold {
             if d.x < 0. {
                 NEXT
             } else {
@@ -107,7 +117,14 @@ pub struct Input {
 }
 
 impl Input {
-    pub fn advance(&mut self, mem: &mut PspMemory, request: u32, buttons: u32, drag: f32) -> u32 {
+    pub fn advance(
+        &mut self,
+        mem: &mut PspMemory,
+        request: u32,
+        buttons: u32,
+        drag: f32,
+        release_drag: f32,
+    ) -> u32 {
         if buttons & 0xf309 != 0 {
             *self = Self::default();
             return 0;
@@ -115,8 +132,14 @@ impl Input {
         if matches!(request, NEXT | PREVIOUS) {
             let direction = if request == NEXT { 1. } else { -1. };
             if psp_hle::ge::item_preview::select_neighbor(mem, request == PREVIOUS) {
-                // Rebase on the newly selected icon, preserving finger travel.
-                self.offset = (self.offset + direction).clamp(-0.85, 0.85);
+                if drag != 0. {
+                    // Continuous drag step already rebased the finger delta onto the new slot.
+                    self.offset = drag;
+                } else {
+                    // Rebase on the newly selected icon, preserving finger travel.
+                    let base = if release_drag != 0. { release_drag } else { self.offset };
+                    self.offset = (base + direction).clamp(-0.85, 0.85);
+                }
             } else {
                 self.offset = 0.;
             }
@@ -126,10 +149,10 @@ impl Input {
         }
         self.offset = if drag != 0. {
             drag
-        } else if self.offset.abs() < 0.025 {
+        } else if self.offset.abs() < 0.012 {
             0.
         } else {
-            self.offset * 0.65
+            self.offset * 0.74
         };
         if request != USE && self.tick == 0 {
             return 0;
@@ -239,5 +262,49 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn quick_flick_preserves_release_drag_and_long_drag_steps_continuously() {
+        let mut m = PspMemory::new();
+        let player = 0x09f4_f450;
+        let hunter = 0x09ab_0000;
+        let table = 0x09ab_2000;
+        let vt = 0x09ab_3000;
+        m.write_u32(0x08ab_3640, player);
+        m.write_u32(0x09fb_e794, table);
+        m.write_u32(0x088b_6b68, 0x8c42_0008);
+        m.write_u32(0x088e_49c8, 0x3042_0008);
+        m.write_u32(table + 8, hunter);
+        m.write_u32(hunter, vt);
+        m.write_u32(vt + 0xa8, 0x088a_58dc);
+        m.write_u8(player + 0x60b86, 4);
+        for (slot, id) in [1_u16, 2, 3, 4].into_iter().enumerate() {
+            let addr = player + 0x603ae + slot as u32 * 4;
+            m.write_u16(addr, id);
+            m.write_u16(addr + 2, 5);
+            m.write_u8(0x089d_0fa4 + id as u32 * 20 + 3, 8);
+            m.write_u8(0x089d_0fa4 + id as u32 * 20 + 4, id as u8);
+            m.write_u32(0x089f_e63c + id as u32 * 4, id as u32);
+            m.write_u32(0x089f_ef24 + id as u32 * 8 + 4, 0x0018_0018);
+        }
+        m.write_u16(hunter + 0xbec, 0);
+
+        let mut input = Input::default();
+        // Quick flick right: finger reached +0.6 before emu sampled, then lifted.
+        input.advance(&mut m, PREVIOUS, 0, 0., 0.6);
+        assert!((input.offset - (-0.4)).abs() < 0.001);
+        input.advance(&mut m, 0, 0, 0., 0.);
+        assert!((input.offset - (-0.4 * 0.74)).abs() < 0.001);
+
+        // Long continuous drag past 1.75x pitch advances mid-drag and keeps dragging.
+        let mut g = Gestures::default();
+        g.visible = true;
+        g.layout(Rect::from_min_size(Pos2::ZERO, vec2(960., 544.)), 50);
+        let c = g.center.unwrap().center();
+        let id = TouchId(3);
+        assert_eq!(g.event(id, Start, c), Some(0));
+        assert_eq!(g.event(id, Move, c + vec2(76., 0.)), Some(PREVIOUS));
+        assert!(g.drag > 0.);
     }
 }

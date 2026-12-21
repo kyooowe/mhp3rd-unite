@@ -19,6 +19,55 @@ pub enum Weapon {
 }
 
 impl Weapon {
+    pub const ALL: [Self; 12] = [
+        Self::GreatSword,
+        Self::LongSword,
+        Self::SwordShield,
+        Self::DualBlades,
+        Self::Hammer,
+        Self::HuntingHorn,
+        Self::Lance,
+        Self::Gunlance,
+        Self::SwitchAxe,
+        Self::Bow,
+        Self::LightBowgun,
+        Self::HeavyBowgun,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::GreatSword => "Great Sword",
+            Self::LongSword => "Long Sword",
+            Self::SwordShield => "Sword & Shield",
+            Self::DualBlades => "Dual Blades",
+            Self::Hammer => "Hammer",
+            Self::HuntingHorn => "Hunting Horn",
+            Self::Lance => "Lance",
+            Self::Gunlance => "Gunlance",
+            Self::SwitchAxe => "Switch Axe",
+            Self::Bow => "Bow",
+            Self::LightBowgun => "Light Bowgun",
+            Self::HeavyBowgun => "Heavy Bowgun",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::GreatSword => 0,
+            Self::LongSword => 1,
+            Self::SwordShield => 2,
+            Self::DualBlades => 3,
+            Self::Hammer => 4,
+            Self::HuntingHorn => 5,
+            Self::Lance => 6,
+            Self::Gunlance => 7,
+            Self::SwitchAxe => 8,
+            Self::Bow => 9,
+            Self::LightBowgun => 10,
+            Self::HeavyBowgun => 11,
+        }
+    }
+
     fn from_kind(kind: u8) -> Option<Self> {
         Some(match kind {
             5 => Self::GreatSword,

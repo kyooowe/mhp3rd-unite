@@ -20,7 +20,7 @@ const ICONS: u32 = 0x089f_e63c;
 const PALETTES: u32 = 0x089f_e758;
 const RECTS: u32 = 0x089f_ef24;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 struct Icon {
     u: u32,
     v: u32,
@@ -95,7 +95,7 @@ pub fn select_neighbor(m: &mut PspMemory, left: bool) -> bool {
     true
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct Atlas {
     base: u32,
     swizzled: bool,
@@ -105,6 +105,16 @@ pub struct Preview {
     pub rgba: [u8; 24 * 24 * 4],
     atlas: Atlas,
     icon: Icon,
+}
+
+impl Default for Preview {
+    fn default() -> Self {
+        Self {
+            rgba: [0; 24 * 24 * 4],
+            atlas: Atlas::default(),
+            icon: Icon::default(),
+        }
+    }
 }
 
 impl Preview {
@@ -144,6 +154,8 @@ impl Preview {
 
 // Inner left/right, then outer left/right. The desktop wheel only uses the inner pair.
 pub type Previews = [Option<Arc<Preview>>; 4];
+// Next item past the outer left/right edges, slid in during a five-slot swipe.
+pub type EdgePreviews = [Option<Arc<Preview>>; 2];
 
 fn preview_icons(m: &PspMemory, player: u32, selected: u32, centered: bool) -> [Option<Icon>; 4] {
     let mut icons = [None; 4];
@@ -165,11 +177,31 @@ fn preview_icons(m: &PspMemory, player: u32, selected: u32, centered: bool) -> [
     icons
 }
 
+fn edge_icons(m: &PspMemory, player: u32, selected: u32, centered: bool) -> [Option<Icon>; 2] {
+    let mut icons = [None; 2];
+    if !centered {
+        return icons;
+    }
+    for (side, left) in [true, false].into_iter().enumerate() {
+        let Some((first, _)) = neighbor(m, player, selected, left) else {
+            continue;
+        };
+        let Some((second, _)) = neighbor(m, player, first as u32, left) else {
+            continue;
+        };
+        if second as u32 != selected {
+            icons[side] = neighbor(m, player, second as u32, left).map(|(_, icon)| icon);
+        }
+    }
+    icons
+}
+
 #[derive(Default)]
 pub(super) struct Wheel {
     atlas: Option<Atlas>,
     expanded: bool,
     cache: Previews,
+    edge_cache: EdgePreviews,
 }
 
 impl Wheel {
@@ -188,31 +220,47 @@ impl Wheel {
 }
 
 impl GeState {
-    pub fn item_previews(&mut self, m: &PspMemory) -> Previews {
-        let wheel = &mut self.wheel;
-        let Some(atlas) = wheel.atlas.filter(|_| !wheel.expanded) else {
-            return Default::default();
-        };
+    fn wheel_context(&self, m: &PspMemory) -> Option<(Atlas, u32, u32)> {
+        let atlas = self.wheel.atlas.filter(|_| !self.wheel.expanded)?;
         let player = m.read_u32(PLAYER);
-        let Some(hunter) = crate::weapon::hunter(m) else {
+        let hunter = crate::weapon::hunter(m)?;
+        if player < 0x0880_0000 || m.read_slice(player, 0x60b87).is_none() {
+            return None;
+        }
+        Some((atlas, player, m.read_u16(hunter + 0xbec) as u32))
+    }
+
+    pub fn item_previews(&mut self, m: &PspMemory) -> Previews {
+        let Some((atlas, player, selected)) = self.wheel_context(m) else {
             return Default::default();
         };
-        if player < 0x0880_0000 || m.read_slice(player, 0x60b87).is_none() {
-            return Default::default();
-        }
-        let selected = m.read_u16(hunter + 0xbec) as u32;
         let icons = preview_icons(m, player, selected, self.centered_items);
-        std::array::from_fn(|side| {
-            let icon = icons[side]?;
-            let cached = &mut wheel.cache[side];
-            if !cached
-                .as_ref()
-                .is_some_and(|p| p.atlas == atlas && p.icon == icon)
-            {
-                *cached = Some(Arc::new(Preview::decode(m, atlas, icon)));
-            }
-            cached.clone()
-        })
+        let cache = &mut self.wheel.cache;
+        std::array::from_fn(|side| Self::decode_cached(m, atlas, icons[side]?, &mut cache[side]))
+    }
+
+    pub fn item_edge_previews(&mut self, m: &PspMemory) -> EdgePreviews {
+        let Some((atlas, player, selected)) = self.wheel_context(m) else {
+            return Default::default();
+        };
+        let icons = edge_icons(m, player, selected, self.centered_items);
+        let cache = &mut self.wheel.edge_cache;
+        std::array::from_fn(|side| Self::decode_cached(m, atlas, icons[side]?, &mut cache[side]))
+    }
+
+    fn decode_cached(
+        m: &PspMemory,
+        atlas: Atlas,
+        icon: Icon,
+        cached: &mut Option<Arc<Preview>>,
+    ) -> Option<Arc<Preview>> {
+        if !cached
+            .as_ref()
+            .is_some_and(|p| p.atlas == atlas && p.icon == icon)
+        {
+            *cached = Some(Arc::new(Preview::decode(m, atlas, icon)));
+        }
+        cached.clone()
     }
 }
 
@@ -253,8 +301,13 @@ mod tests {
         let slots = |m: &PspMemory, mobile| {
             preview_icons(m, player, 0, mobile).map(|i| i.map(|v| v.u / 24))
         };
+        let edges = |m: &PspMemory, mobile| {
+            edge_icons(m, player, 0, mobile).map(|i| i.map(|v| v.u / 24))
+        };
         assert_eq!(slots(&m, true), [Some(5), Some(4), Some(4), Some(5)]);
+        assert_eq!(edges(&m, true), [Some(1), Some(1)]);
         assert_eq!(slots(&m, false), [Some(5), Some(4), None, None]);
+        assert_eq!(edges(&m, false), [None, None]);
         m.write_u32(player + 0x603ae + 4, 0x0001_0002);
         m.write_u32(player + 0x603ae + 8, 0x0001_0006);
         m.write_u8(ITEMS + 6 * 20 + 3, 8);
@@ -263,8 +316,10 @@ mod tests {
         m.write_u16(RECTS + 48, 144);
         m.write_u32(RECTS + 52, 0x0018_0018);
         assert_eq!(slots(&m, true), [Some(5), Some(2), Some(4), Some(6)]);
+        assert_eq!(edges(&m, true), [Some(6), Some(4)]);
         m.write_u8(player + 0x60b86, 2);
         assert_eq!(slots(&m, true), [Some(2), Some(2), None, None]);
+        assert_eq!(edges(&m, true), [None, None]);
         m.write_u32(player + 0x603ae + 4, 0);
         m.write_u32(player + 0x603ae + 8, 0);
         m.write_u8(player + 0x60b86, 4);

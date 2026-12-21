@@ -58,27 +58,55 @@ impl Navigation {
         double: bool,
         back: bool,
     ) {
+        let _ = self.try_pointer(point, moved, click, double, back);
+    }
+
+    pub fn tap(&mut self, point: Option<[i32; 2]>) -> bool {
+        if self.try_pointer(point, false, true, false, false) {
+            return true;
+        }
+        let has_cues = self.cues.rows.is_some()
+            || self.cues.grid.is_some()
+            || self.cues.supply.is_some()
+            || self.cues.box_result;
+        if self.menu.is_some() && has_cues {
+            self.cancel();
+            self.set(Target::Direct, BACK);
+        } else if self.menu.is_some() && point.is_some() {
+            self.set(Target::Direct, CONFIRM);
+        }
+        false
+    }
+
+    fn try_pointer(
+        &mut self,
+        point: Option<[i32; 2]>,
+        moved: bool,
+        click: bool,
+        double: bool,
+        back: bool,
+    ) -> bool {
         let Some(menu) = self.menu else {
-            return;
+            return false;
         };
         if back {
             self.cancel();
             self.set(Target::Direct, BACK);
-            return;
+            return true;
         }
         let Some([x, y]) = point else {
-            return;
+            return false;
         };
         if double && menu == Menu::Box {
             if let Some((from, _, quick)) = &mut self.withdrawal {
                 if slot([x, y]) == Some(*from) {
                     *quick = true;
-                    return;
+                    return true;
                 }
             }
         }
         if !click && (!moved || self.request.is_some_and(|r| r.action != 0)) {
-            return;
+            return false;
         }
         self.request = None;
         let cues = self.cues;
@@ -86,30 +114,37 @@ impl Navigation {
             if cues.supply.is_some() {
                 if let Some(at) = supply_slot([x, y]) {
                     self.set(Target::Slot(at), if click { CONFIRM } else { 0 });
+                    return true;
                 }
             }
-            return;
+            return false;
         }
         if menu == Menu::Box && cues.box_result {
             if click && (6..232).contains(&x) && (112..172).contains(&y) {
                 self.set(Target::Direct, CONFIRM);
+                return true;
             }
-            return;
+            return false;
         }
         if click {
             if let Some([a, b]) = cues.page_arrows {
                 if (26..43).contains(&y) && (a - 5..b + 5).contains(&x) {
                     self.set(Target::Direct, if x < (a + b) / 2 { LEFT } else { RIGHT });
-                    return;
+                    return true;
                 }
             }
             if menu == Menu::Box && cues.grid.is_some() && (18..37).contains(&y) {
                 match x {
-                    377..=399 => self.set(Target::Direct, 0x100),
-                    430..=452 => self.set(Target::Direct, 0x200),
+                    377..=399 => {
+                        self.set(Target::Direct, 0x100);
+                        return true;
+                    }
+                    430..=452 => {
+                        self.set(Target::Direct, 0x200);
+                        return true;
+                    }
                     _ => {}
                 }
-                return;
             }
         }
         if let Some(rows) = cues.rows {
@@ -131,6 +166,7 @@ impl Navigation {
                     CONFIRM
                 };
                 self.set(Target::Row(rows, row), action);
+                return true;
             }
         } else if menu == Menu::Box && cues.grid.is_some() {
             if let Some(at) = slot([x, y]) {
@@ -138,8 +174,10 @@ impl Navigation {
                 if click {
                     self.withdrawal = Some((at, 100, double));
                 }
+                return true;
             }
         }
+        false
     }
 
     fn set(&mut self, target: Target, action: u32) {

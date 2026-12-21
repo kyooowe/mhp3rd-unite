@@ -74,8 +74,12 @@ struct SharedFramebuffer {
     #[cfg(target_os = "android")]
     wheel_visible: bool,
     #[cfg(target_os = "android")]
+    menu_open: bool,
+    #[cfg(target_os = "android")]
     wheel_offset: f32,
     previews: psp_hle::ge::item_preview::Previews,
+    #[cfg(target_os = "android")]
+    edge_previews: psp_hle::ge::item_preview::EdgePreviews,
     quest: Option<Arc<quest_hud::Panel>>,
     combat: Option<psp_hle::weapon::Combat>,
     size: [usize; 2],
@@ -107,6 +111,8 @@ struct RuntimeShared {
     resolution_scale: AtomicU32,
     #[cfg(any(test, target_os = "android"))]
     item_drag: AtomicU32,
+    #[cfg(any(test, target_os = "android"))]
+    item_release_drag: AtomicU32,
     item_hud_percent: AtomicU8,
     status_hud_percent: AtomicU8,
     buff_hud_percent: AtomicU8,
@@ -144,6 +150,8 @@ impl RuntimeShared {
             resolution_scale: AtomicU32::new(resolution_scale),
             #[cfg(any(test, target_os = "android"))]
             item_drag: AtomicU32::new(0),
+            #[cfg(any(test, target_os = "android"))]
+            item_release_drag: AtomicU32::new(0),
             item_hud_percent: AtomicU8::new(100),
             status_hud_percent: AtomicU8::new(100),
             buff_hud_percent: AtomicU8::new(100),
@@ -159,8 +167,12 @@ impl RuntimeShared {
                 #[cfg(target_os = "android")]
                 wheel_visible: false,
                 #[cfg(target_os = "android")]
+                menu_open: false,
+                #[cfg(target_os = "android")]
                 wheel_offset: 0.,
                 previews: Default::default(),
+                #[cfg(target_os = "android")]
+                edge_previews: Default::default(),
                 quest: None,
                 combat: None,
                 size: [480, 272],
@@ -633,7 +645,12 @@ fn spawn_emulation_worker(
                     buttons |= shared.guard_tap.next();
                     buttons |= chain.advance(&mem, keyboard_taps.chain_press, buttons);
                     let drag = f32::from_bits(shared.item_drag.load(Ordering::Acquire));
-                    buttons |= item_input.advance(&mut mem, keyboard_taps.item_press, buttons, drag);
+                    let release_drag = if keyboard_taps.item_press != 0 {
+                        f32::from_bits(shared.item_release_drag.swap(0, Ordering::AcqRel))
+                    } else {
+                        0.
+                    };
+                    buttons |= item_input.advance(&mut mem, keyboard_taps.item_press, buttons, drag, release_drag);
                 } else {
                     item_input = Default::default();
                     chain = Default::default();
@@ -1015,8 +1032,14 @@ fn spawn_emulation_worker(
                         guard.previews = if show_hud { cpu.ge.item_previews(&mem) } else { Default::default() };
                         #[cfg(target_os = "android")]
                         {
+                            guard.edge_previews = if show_hud { cpu.ge.item_edge_previews(&mem) } else { Default::default() };
                             guard.wheel_offset = item_input.offset;
                             guard.wheel_visible = show_hud && cpu.ge.item_hud_visible() && playing;
+                            guard.menu_open = !playing
+                                && !in_movie
+                                && !in_movie_now
+                                && !loading_screen
+                                && cpu.osk.request.is_none();
                         }
                         #[cfg(target_os = "android")]
                         if let Some(icon) = &cpu.ge.weapon_icon {
@@ -1180,6 +1203,10 @@ struct LauncherApp {
     mods_list: Vec<ModEntry>,
     save_slots: Vec<SaveSlot>,
     rebinding_action: Option<String>,
+    #[cfg(not(target_os = "android"))]
+    controls_weapon: usize,
+    #[cfg(not(target_os = "android"))]
+    controls_drawn: bool,
     status_msg: Option<String>,
     error_msg: Option<String>,
     lab_filter: String,
@@ -1234,6 +1261,10 @@ impl LauncherApp {
             mods_list: mods::scan_mods(),
             save_slots: saves::scan_saves(),
             rebinding_action: None,
+            #[cfg(not(target_os = "android"))]
+            controls_weapon: psp_hle::weapon::Weapon::SwordShield.index(),
+            #[cfg(not(target_os = "android"))]
+            controls_drawn: true,
             status_msg: None,
             error_msg: None,
             lab_filter: String::new(),
@@ -2029,9 +2060,12 @@ impl LauncherApp {
                             #[cfg(target_os = "android")]
                             {
                                 rt.touch.items.visible = guard.wheel_visible;
+                                rt.touch.set_in_menu(guard.menu_open);
                                 rt.wheel.offset = guard.wheel_offset;
                             }
                             rt.wheel.sync(ctx, &guard.previews);
+                            #[cfg(target_os = "android")]
+                            rt.wheel.sync_edges(ctx, &guard.edge_previews);
                             #[cfg(target_os = "android")]
                             if let Some(icon) = &guard.weapon_icon {
                                 rt.touch.sync_icon(ctx, icon);
@@ -2092,7 +2126,10 @@ impl LauncherApp {
                     }
                     if show_overlay && text_request.is_none() {
                         #[cfg(target_os = "android")]
-                        rt.touch.items.layout(rect, self.config.item_hud_percent);
+                        {
+                            rt.touch.set_viewport(rect);
+                            rt.touch.items.layout(rect, self.config.item_hud_percent);
+                        }
                         rt.wheel.paint(ui.painter(), rect, self.config.item_hud_percent);
                     }
                     if self.config.weapon_hud && text_request.is_none() {
@@ -2763,6 +2800,64 @@ impl LauncherApp {
 
             settings_card(ui, card_w, "Controller", |ui| {
                 changed |= self.config.controller.ui(ui);
+            });
+            ui.add_space(6.0);
+            settings_card(ui, card_w, "Weapon Attack Keys", |ui| {
+                let weapons = psp_hle::weapon::Weapon::ALL;
+                self.controls_weapon = self.controls_weapon.min(weapons.len() - 1);
+                let weapon = weapons[self.controls_weapon];
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Weapon").weak());
+                    egui::ComboBox::from_id_salt("pc_controls_weapon")
+                        .selected_text(weapon.name())
+                        .show_ui(ui, |ui| {
+                            for (i, w) in weapons.iter().enumerate() {
+                                ui.selectable_value(&mut self.controls_weapon, i, w.name());
+                            }
+                        });
+                    ui.add_space(8.0);
+                    ui.selectable_value(&mut self.controls_drawn, true, "Drawn");
+                    ui.selectable_value(&mut self.controls_drawn, false, "Sheathed");
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(if self.config.mouse_camera {
+                        "Synced with the weapon HUD and your live keyboard + mouse bindings."
+                    } else {
+                        "Synced with the weapon HUD and your live keyboard bindings."
+                    })
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(8.0);
+                let input = weapon_hud::Input {
+                    keys: &self.weapon_keys,
+                    device: weapon_hud::KEYBOARD,
+                    mouse: self.config.mouse_camera,
+                };
+                egui::Grid::new("pc_weapon_attack_keys")
+                    .num_columns(2)
+                    .spacing([18.0, 6.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (name, mask) in weapon_hud::preview_moves(weapon, self.controls_drawn) {
+                            ui.label(name);
+                            ui.label(
+                                egui::RichText::new(weapon_hud::mask_label(
+                                    mask,
+                                    weapon_hud::Input {
+                                        keys: input.keys,
+                                        device: input.device,
+                                        mouse: input.mouse,
+                                    },
+                                    &self.config,
+                                ))
+                                .monospace()
+                                .strong(),
+                            );
+                            ui.end_row();
+                        }
+                    });
             });
             ui.add_space(6.0);
             settings_card(ui, card_w, "Keyboard Bindings", |ui| {
