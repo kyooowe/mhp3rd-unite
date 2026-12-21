@@ -34,6 +34,7 @@ pub fn run_frame(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> u
             cpu.yield_thread();
         }
     }
+    crate::skill_descriptions::maybe_patch_guest_memory(cpu, mem);
     if let Some(cues) = &mut cpu.ge.confirmation_cues {
         cpu.character_save_flow.advance(
             std::mem::take(cues),

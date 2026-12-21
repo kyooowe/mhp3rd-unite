@@ -11,6 +11,7 @@ pub mod weapon;
 pub mod mpeg;
 pub mod nid;
 mod savedata;
+mod skill_descriptions;
 mod vfpu;
 pub mod utility;
 
