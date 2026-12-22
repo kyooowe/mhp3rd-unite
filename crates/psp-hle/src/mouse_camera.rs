@@ -25,14 +25,60 @@ pub fn gameplay(mem: &PspMemory) -> bool {
     }
 }
 
+// Advance on actual guest follow-camera updates (normally 30 Hz), independent
+// of input polling and the launcher's interpolated display frame rate.
+#[derive(Default)]
+struct Recenter {
+    step: u8,
+    duration: u8,
+}
+
+impl Recenter {
+    fn advance(&mut self, yaw: f32, pitch: f32) -> f32 {
+        if self.duration == 0 {
+            self.duration = (6. + yaw.abs() / 20.).max(pitch.abs() / 4.).ceil() as u8;
+        }
+        // Smoothstep expressed as a share of the remaining angle. Recompute
+        // that angle against the moving monster, never the original bearing.
+        let ease = |step: u8| {
+            let t = f32::from(step) / f32::from(self.duration);
+            t * t * (3. - 2. * t)
+        };
+        let previous = ease(self.step);
+        self.step += 1;
+        (ease(self.step) - previous) / (1. - previous)
+    }
+}
+
 #[derive(Default)]
 pub struct MouseCamera {
     pending: Option<[f32; 2]>,
     pitch: Option<f32>,
     age: u8,
+    target: Option<[f32; 3]>,
+    recenter: Option<Recenter>,
+    follow_speed: [f32; 2],
 }
 
 impl MouseCamera {
+    /// An absent target also signals a manual override from the input layer.
+    pub fn update_target(
+        &mut self,
+        motion: Option<[f32; 2]>,
+        target: Option<[f32; 3]>,
+        recenter: bool,
+        follow: bool,
+    ) {
+        self.update(motion.or(target.map(|_| [0.; 2])));
+        if recenter || target.is_none() {
+            self.recenter = target.map(|_| Recenter::default());
+        }
+        if !follow || target.is_none() || recenter {
+            self.follow_speed = [0.; 2];
+        }
+        self.target = target.filter(|_| follow || self.recenter.is_some());
+    }
+
     // Guest camera ticks can be less frequent than input polls.
     pub fn update(&mut self, degrees: Option<[f32; 2]>) {
         let Some([x, y]) = degrees.filter(|v| v.iter().all(|d| d.is_finite())) else {
@@ -52,7 +98,7 @@ impl MouseCamera {
         if r[31] != RETURN {
             return;
         }
-        let Some([dx, dy]) = self.pending.take() else {
+        let Some([mut dx, mut dy]) = self.pending.take() else {
             return;
         };
         self.age = 0;
@@ -88,6 +134,43 @@ impl MouseCamera {
             self.pitch = None;
             return;
         }
+        if let Some([tx, ty, tz]) = self.target.take() {
+            // The eye orbits the game's follow point, looking down -Z at yaw zero.
+            let x = read(cam + 0x10) - tx;
+            let depth = read(cam + 0x18) - tz;
+            let height = read(cam + 0x14) - ty - 120.;
+            let distance = x.hypot(depth);
+            if (50.0..100_000.).contains(&distance) && height.is_finite() {
+                let yaw = mem.read_u16(cam + 0x82);
+                let goal =
+                    (x.atan2(depth) * (65536. / std::f32::consts::TAU)).round() as i32 as u16;
+                let delta = yaw.wrapping_sub(goal) as i16 as f32 * (360. / 65536.);
+                let pitch = self.pitch.unwrap_or_else(|| (y - h).atan2(z.abs()));
+                // Compensate for the follow camera's vertical offset, while
+                // keeping the hunter visible when a monster passes overhead.
+                let tilt = (height.atan2(distance).to_degrees() * 1.15 + 1.).clamp(-30., 42.);
+                let vertical = tilt - pitch.to_degrees();
+                if let Some(turn) = &mut self.recenter {
+                    let weight = turn.advance(delta, vertical);
+                    // Limit late corrections if a monster dashes past the hunter.
+                    dx = (delta * weight).clamp(-18., 18.);
+                    dy = (vertical * weight).clamp(-6., 6.);
+                    if turn.step == turn.duration {
+                        self.recenter = None;
+                    }
+                } else {
+                    // Ease back into continuous tracking after a swipe or stick turn.
+                    let steer = |speed: f32, error: f32, limit: f32| {
+                        let next = (speed * 0.36 + error * 0.16).clamp(-limit, limit);
+                        next.clamp(speed - limit * 0.25, speed + limit * 0.25)
+                            .clamp(error.min(0.), error.max(0.))
+                    };
+                    dx = steer(self.follow_speed[0], delta, 12.);
+                    dy = steer(self.follow_speed[1], vertical, 3.);
+                    self.follow_speed = [dx, dy];
+                }
+            }
+        }
         if dx != 0. {
             let turn = (dx * 65536. / 360.).round() as i32;
             let yaw = mem.read_u16(cam + 0x82).wrapping_sub(turn as u16);
@@ -113,10 +196,7 @@ impl MouseCamera {
 mod tests {
     use super::*;
 
-    #[test]
-    fn follow_camera_consumes_accumulated_turn_once_and_preserves_pitch() {
-        let mut mem = PspMemory::default();
-        let mut mouse = MouseCamera::default();
+    fn follow_camera(mem: &mut PspMemory) -> [u32; 32] {
         let (cam, sp, preset) = (0x09f4_e320, 0x083d_f940, 0x0900_0000);
         let mut r = [0; 32];
         r[31] = RETURN;
@@ -129,6 +209,88 @@ mod tests {
         mem.write_u32(cam + 0x70, preset);
         mem.write_u32(sp + 0x38, 100f32.to_bits());
         mem.write_u8(cam + 0x91, 255);
+        r
+    }
+
+    #[test]
+    fn recenter_eases_both_axes_once_and_then_leaves_the_camera_alone() {
+        let mut mem = PspMemory::new();
+        let mut camera = MouseCamera::default();
+        let r = follow_camera(&mut mem);
+        let cam = r[17];
+        let right = Some([1000., 300., 0.]);
+        camera.update_target(None, right, true, false);
+        let mut turns = Vec::new();
+        let mut previous = 0u16;
+        for _ in 0..11 {
+            let pitch = camera.pitch.unwrap_or_default();
+            camera.update_target(None, right, false, false);
+            camera.apply(&mut mem, &r);
+            let yaw = mem.read_u16(cam + 0x82);
+            let step = previous.wrapping_sub(yaw);
+            assert!((1..=3277).contains(&step));
+            turns.push(step);
+            previous = yaw;
+            let tilt = (pitch - camera.pitch.unwrap()).to_degrees();
+            assert!(tilt > 0. && tilt <= 6.01);
+        }
+        assert!(turns[0] < turns[5] && turns[10] < turns[5]);
+        assert!(camera.recenter.is_none());
+        assert_eq!(mem.read_u16(cam + 0x82), 0xc000);
+        let ahead = Some([0., 0., -1000.]);
+        camera.update_target(None, ahead, false, false);
+        camera.apply(&mut mem, &r);
+        assert_eq!(mem.read_u16(cam + 0x82), 0xc000);
+        camera.update_target(None, ahead, false, true);
+        camera.apply(&mut mem, &r);
+        assert!((0xc001..0xd000).contains(&mem.read_u16(cam + 0x82)));
+    }
+
+    #[test]
+    fn manual_motion_cancels_a_turn_and_follow_resumes_gradually() {
+        let mut mem = PspMemory::new();
+        let mut camera = MouseCamera::default();
+        let r = follow_camera(&mut mem);
+        let yaw = r[17] + 0x82;
+        let right = Some([1000., 0., 0.]);
+        camera.update_target(None, right, true, true);
+        camera.apply(&mut mem, &r);
+        let before = mem.read_u16(yaw);
+        camera.update_target(Some([-45., 0.]), None, false, false);
+        camera.apply(&mut mem, &r);
+        let manual = before.wrapping_add(8192);
+        assert_eq!(mem.read_u16(yaw), manual);
+        camera.update_target(None, right, false, false);
+        camera.apply(&mut mem, &r);
+        assert_eq!(mem.read_u16(yaw), manual);
+        camera.update_target(None, right, false, true);
+        camera.apply(&mut mem, &r);
+        assert!((1..=547).contains(&manual.wrapping_sub(mem.read_u16(yaw))));
+    }
+
+    #[test]
+    fn recenter_uses_short_path_across_zero_and_tracks_a_moving_target() {
+        let mut mem = PspMemory::new();
+        let mut camera = MouseCamera::default();
+        let r = follow_camera(&mut mem);
+        let yaw = r[17] + 0x82;
+        mem.write_u16(yaw, 0x1000);
+        for tick in 0..12 {
+            let x = if tick < 3 { 300. } else { 1000. };
+            let before = mem.read_u16(yaw);
+            camera.update_target(None, Some([x, 0., -1000.]), tick == 0, false);
+            camera.apply(&mut mem, &r);
+            assert!(before.wrapping_sub(mem.read_u16(yaw)) <= 3277);
+        }
+        assert_eq!(mem.read_u16(yaw), 0xe000);
+    }
+
+    #[test]
+    fn follow_camera_consumes_accumulated_turn_once_and_preserves_pitch() {
+        let mut mem = PspMemory::default();
+        let mut mouse = MouseCamera::default();
+        let r = follow_camera(&mut mem);
+        let (cam, sp) = (r[17], r[29]);
         mouse.update(Some([45., 15.]));
         mouse.update(Some([45., 15.]));
         mouse.apply(&mut mem, &r);

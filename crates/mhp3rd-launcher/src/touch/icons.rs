@@ -181,6 +181,23 @@ const OPTION: [&str; 15] = [
     ".21...321...21.",
     "......321......",
 ];
+const BEACON: [&str; 15] = [
+    "...............",
+    "...54.....43...",
+    "..54.......43..",
+    ".54..54.43..43.",
+    ".5..54...43..3.",
+    "54..5.555.3..32",
+    "54.54.543.32.32",
+    "43..4.432.2..21",
+    ".4..32.3.21..2.",
+    ".32..2.3.1..21.",
+    "..32..54...21..",
+    "...2..543..1...",
+    "......432......",
+    ".....54321.....",
+    "....4322211....",
+];
 const CONFIRM: [&str; 15] = [
     "...............",
     "...............",
@@ -554,6 +571,10 @@ pub(super) fn option(p: &Painter, center: Pos2, r: f32) {
     pixel_art(p, center, r * 0.088, &OPTION, false);
 }
 
+pub(super) fn beacon(p: &Painter, center: Pos2, r: f32) {
+    pixel_art(p, center, r * 0.088, &BEACON, false);
+}
+
 pub(super) fn confirm(p: &Painter, center: Pos2, r: f32) {
     pixel_art(p, center, r * 0.088, &CONFIRM, false);
 }
@@ -829,7 +850,7 @@ mod tests {
             });
             assert!(!output.shapes.is_empty(), "{w:?} logo empty");
         }
-        for draw in [option, confirm, cancel] {
+        for draw in [option, beacon, confirm, cancel] {
             let output = ctx.run(Default::default(), |ctx| {
                 draw(&ctx.debug_painter(), egui::pos2(40., 40.), 26.);
             });

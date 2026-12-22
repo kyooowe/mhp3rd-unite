@@ -334,13 +334,12 @@ fn graphics(app: &mut LauncherApp, ui: &mut Ui) {
                 .changed();
         }
     });
-    card(ui, "Weapon guide", |ui| {
+    card(ui, "Weapon status", |ui| {
         changed |= ui
-            .checkbox(&mut c.weapon_hud, "Show weapon guide")
+            .checkbox(&mut c.weapon_hud, "Show weapon status")
             .changed();
         ui.add_enabled_ui(c.weapon_hud, |ui| {
             ui.horizontal_wrapped(|ui| {
-                changed |= ui.checkbox(&mut c.weapon_hints, "Move hints").changed();
                 changed |= ui.checkbox(&mut c.weapon_gauges, "Gauges").changed();
                 changed |= ui.checkbox(&mut c.weapon_ammo, "Ammo").changed();
             });
@@ -402,6 +401,11 @@ fn controls(app: &mut LauncherApp, ui: &mut Ui, editor: &mut crate::touch::edito
             },
         );
         ui.vertical(|ui| {
+            editor.dirty |= ui.checkbox(&mut app.config.target_camera_lock, "Target camera").changed();
+            editor.dirty |= ui.add_enabled(
+                app.config.target_camera_lock,
+                egui::Checkbox::new(&mut app.config.target_camera_follow, "Follow selected monster"),
+            ).changed();
             card(ui, "Tap to move & resize", |ui| {
                 let w = ui.available_width();
                 let (area, response) = ui.allocate_exact_size(

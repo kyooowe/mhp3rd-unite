@@ -18,15 +18,18 @@ pub fn run_frame(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> u
     };
     let mut steps = 0usize;
     while cpu.running && !cpu.vblank_wait && steps < max_steps {
+        fire_due_vtimers(cpu, mem);
         let chunk = (max_steps - steps)
             .min(300_000)
             .min(cpu.steps_until_scheduler_event());
         if chunk == 0 {
             cpu.yield_thread();
+            fire_due_vtimers(cpu, mem);
             continue;
         }
         let ran = crate::jit_x64::run_chunk(cpu, mem, chunk);
         steps += ran;
+        fire_due_vtimers(cpu, mem);
         if cpu.running
             && !cpu.vblank_wait
             && (ran == 300_000 || cpu.steps_until_scheduler_event() == 0)
@@ -74,6 +77,37 @@ pub fn call_guest_fn3(
     let _ = call_guest_fn3_ret(cpu, mem, fn_addr, a0, a1, a2);
 }
 
+fn fire_due_vtimers(cpu: &mut CpuState, mem: &mut PspMemory) {
+    loop {
+        let now = cpu.scheduler_tick();
+        let due = cpu
+            .vtimers
+            .iter()
+            .filter(|(_, vt)| vt.active && vt.handler != 0 && now >= vt.next_tick)
+            .min_by_key(|(&id, vt)| (vt.next_tick, id))
+            .map(|(&id, vt)| (id, vt.handler, vt.common, vt.next_tick));
+        let Some((id, handler, common, scheduled)) = due else {
+            break;
+        };
+        let next_us = call_guest_fn4_ret(cpu, mem, handler, id, 0, 0, common);
+        let now_after = cpu.scheduler_tick();
+        if let Some(vt) = cpu.vtimers.get_mut(&id) {
+            if next_us == 0 {
+                vt.handler = 0;
+            } else {
+                let period = u64::from(next_us).saturating_mul(crate::cpu::SCHEDULER_TICKS_PER_US);
+                let next = scheduled.saturating_add(period);
+                vt.next_tick = if next <= now_after {
+                    now_after.saturating_add(period)
+                } else {
+                    next
+                };
+            }
+        }
+        cpu.refresh_next_vtimer_tick();
+    }
+}
+
 /// Executes a guest function `fn_addr(a0, a1, a2)` synchronously and returns its `$v0`.
 pub fn call_guest_fn3_ret(
     cpu: &mut CpuState,
@@ -82,6 +116,19 @@ pub fn call_guest_fn3_ret(
     a0: u32,
     a1: u32,
     a2: u32,
+) -> u32 {
+    call_guest_fn4_ret(cpu, mem, fn_addr, a0, a1, a2, 0)
+}
+
+/// Executes a guest function `fn_addr(a0, a1, a2, a3)` synchronously and returns its `$v0`.
+pub fn call_guest_fn4_ret(
+    cpu: &mut CpuState,
+    mem: &mut PspMemory,
+    fn_addr: u32,
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    a3: u32,
 ) -> u32 {
     let saved_pc = cpu.pc;
     let saved_gpr = cpu.gpr;
@@ -100,6 +147,7 @@ pub fn call_guest_fn3_ret(
     cpu.gpr[4] = a0;
     cpu.gpr[5] = a1;
     cpu.gpr[6] = a2;
+    cpu.gpr[7] = a3;
     cpu.running = true;
 
     for _ in 0..200_000 {

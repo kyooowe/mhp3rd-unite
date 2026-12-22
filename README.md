@@ -41,8 +41,10 @@ MHP3rd Unite is an independent Rust-based launcher, PSP disc and ELF inspector, 
 | Vulkan graphics | GPU-accelerated 3D/2D rendering at 1×–8× internal resolution, optional adaptive resolution, and cached Scale2x/Scale3x texture upscaling. |
 | Display settings | Custom window resolution, 16:9 / 21:9 / Stretch, fullscreen, borderless, windowed, and VSync. |
 | Smooth presentation | Native 30 FPS and interpolated 60/90/120 FPS modes at normal game speed, plus separate fast-forward modes and 1 ms Windows timer pacing. |
-| Modern controls | Captured mouse camera, left-click attack, right-stick analog camera, target-camera toggle, keyboard/gamepad remapping, and Yukumo-themed pointer navigation with left-click confirm and right-click back in menus and boxes. |
-| Custom HUD | Independent 50%–100% Item, Status, Map, and Select Box HUD sliders (default 50%), keyboard button prompts, and an optional weapon controls overlay. |
+| Game audio | Real-time 44.1 kHz stereo audio (`sceAudio`), pure-Rust ATRAC3 (`0x0270`) BGM decoding (`sceAtrac3plus`), 32-voice VAG ADPCM SFX synthesis (`__sceSasCore`), Windows `waveOut` + Android `AAudio` output, and live Master/BGM/SFX volume sliders. |
+| Modern controls | Captured mouse camera, left-click attack, right-stick analog camera, keyboard/gamepad remapping, and Yukumo-themed pointer navigation with left-click confirm and right-click back in menus and boxes. |
+| Target camera | In NPJB40001 hunts on PC, use a controller to show monster icons above the combo guide. **R3** cycles targets and clears selection after the last monster. Tap **L** to center or hold it for items. Custom R3 bindings take priority. Keyboard or mouse input hides the icons and disables targeting. **Follow selected monster** enables continuous tracking. |
+| Custom HUD | Independent Item, Status, Map, and Select Box HUD sliders. PC move hints include Cycle Target and Center Camera when a large monster is present. Android keeps weapon gauges and ammo counts without the combo key list. |
 | Skill descriptions | On `NPJB40001`, runtime improvements to all 433 Armor Skill Trees (101), Active Armor Skills (210), Felyne Drink Skills (70), and Comrade Skills (52) with verified values and fixed mistranslations. |
 | Mods & saves | Virtual `./mods/` packages with `mod.toml` manifests, PSP/PPSSPP save import/export, and timestamped backups in `./savedata/`. |
 | Recomp Lab | Timestamped dev logs, decrypted ELF/NID inspection, entry-point Rust lifting preview, and a filterable ISO9660 file tree. |
@@ -76,17 +78,17 @@ See the [Android installation, touch controls, and APK build guide](android/READ
 
 ## Development Status
 
-**Status:** ✅ Done · 🚧 In Progress · ⏳ Planned
+**Status:** 🚧 In Progress · ✅ Done · ⏳ Planned
 
 ### Platform features
 
 | Platform | Feature | Status | Details |
 | :--- | :--- | :---: | :--- |
+| Android | Camera controls | 🚧 In Progress | Refine touch-drag sensitivity, smoothing, and target-lock handling. |
+| Android | Performance | 🚧 In Progress | Improve frame pacing, resolution scaling, and CPU/GPU overhead across mobile chipsets. |
 | Android | APK builds | ✅ Done | Verified `arm64-v8a` and `x86_64` builds. |
 | Android | Per-weapon custom controls | ✅ Done | Independent touch-button size and placement for each weapon with synced pixel-art weapon icons, movement stick, and menu/exit controls. |
 | Android | Custom HUD | ✅ Done | Adjustable touch overlay scale/opacity, swipeable item wheel (75%–100%), and move-hint HUD with synced attack-key pills. |
-| Android | Camera controls | 🚧 In Progress | Refine touch-drag sensitivity, smoothing, and target-lock handling. |
-| Android | Performance | 🚧 In Progress | Improve frame pacing, resolution scaling, and CPU/GPU overhead across mobile chipsets. |
 | PC | Native desktop build | ✅ Done | Release builds via Cargo and launch with `cargo start`. |
 | PC | Controller support | ✅ Done | `gilrs` gamepad support, Xbox/PlayStation/Nintendo prompt styles, analog camera, target camera, and keyboard/mouse controls. |
 | PC | Custom HUD | ✅ Done | Independent HUD sizing, configurable Weapon HUD, and live-synced Weapon Attack Keys view. |
@@ -95,6 +97,7 @@ See the [Android installation, touch controls, and APK build guide](android/READ
 
 | Component | Status | Priority | Details |
 | :--- | :---: | :---: | :--- |
+| MHFU Content Integration | 🚧 In Progress | High | Integration roadmap: monsters (models, animations, AI, hitboxes, quests); maps (zones, collision, gathering, minimaps); equipment (trees, armor, stats, skills, recipes); materials (carves, rewards, icons, descriptions, drop tables). Asset/data pipeline via virtual mods or runtime asset loaders. |
 | ISO / CSO & Disc Inspector (`psp-iso`) | ✅ Done | — | ISO9660 & compressed `.cso` reader, `PARAM.SFO` parser, `ICON0.PNG` preview, `DATA.BIN` & system extraction |
 | `~PSP` Decrypter (`psp-decrypt`) | ✅ Done | — | Pure-Rust KIRK CMD1/CMD7 + PRX Type 2 decryption & gzip decompression for `EBOOT.BIN` |
 | ELF & NID Parser (`psp-elf`) | ✅ Done | — | 32-bit LE MIPS ELF loader, `.rodata.sceModuleInfo`, `.lib.stub` NID import resolution |
@@ -105,12 +108,40 @@ See the [Android installation, touch controls, and APK build guide](android/READ
 | Modern Controls & Weapon HUD | ✅ Done | — | Captured mouse camera + Left-Click attack, mouse menu/box/supply navigation (`navigation.rs`), live Weapon Controls HUD (`weapon_hud.rs`) |
 | Fast Boot, FMV Playback & Save Automation | ✅ Done | — | Direct-to-menu fast boot (`FastBoot`), PSMF/MPEG opening movie & VBlank pacing (`mpeg.rs`), New Game / Continue save flow (`character_save.rs`, `savedata.rs`), OSK name entry (`utility.rs`) |
 | Improved Skill Descriptions | ✅ Done | — | Runtime `NPJB40001` patch (`skill_descriptions.rs`) updating all 433 Armor Skill Trees, Active Armor Skills, Felyne Drink Skills, and Comrade Skills with verified mechanics and fixed reversed descriptions |
+| Audio (`sceAudio` / `sceAtrac3plus` / `sceSasCore`) | ✅ Done | — | 8-channel `sceAudio` hardware mixer, pure-Rust ATRAC3 (`0x0270`) BGM decoder, 32-voice VAG ADPCM `__sceSasCore` SFX synthesizer, Windows `waveOut` & Android `AAudio` playback, and live Master/BGM/SFX volume controls |
 | Launcher & Frame Pacing (`mhp3rd-launcher`) | ✅ Done | — | Normal-speed 30/60/90/120 FPS modes, Vulkan geometry interpolation, separate fast-forward presets, adaptive resolution, and Windows 1 ms timer |
-| MHFU Content Integration | 🚧 In Progress | High | Integration roadmap: monsters (models, animations, AI, hitboxes, quests); maps (zones, collision, gathering, minimaps); equipment (trees, armor, stats, skills, recipes); materials (carves, rewards, icons, descriptions, drop tables). Asset/data pipeline via virtual mods or runtime asset loaders. |
 | Native gameplay above 30 FPS | ⏳ Planned | High | Validate game-side animation, timers, and combat at higher render rates; reduce CPU/GPU overhead at high internal resolutions. |
-| Audio (`sceAudio` / `sceAtrac3plus`) | ⏳ Planned | Medium | Host audio output, BGM/SFX decoding, and launcher volume mixing |
 | Graphics Polish (MSAA / AF) | ⏳ Planned | Medium | UI settings wired in config; hardware MSAA, anisotropic filtering, and further Vulkan shader/readback optimizations pending. |
 | Ad-Hoc Multiplayer | ⏳ Planned | Low | Local/relay `sceNetAdhoc` support for Gathering Hall |
+
+### Planned Gameplay & Community Features
+
+| Feature | Description | Priority | Status |
+| :--- | :--- | :---: | :---: |
+| Seamless Area Transitions | Preload adjacent zones to minimize loading screens. | High | ✅ Done |
+| Transmog | Change armor appearance without affecting equipment stats. | High | ⏳ Planned |
+| Weapon Transmog | Change weapon appearance while retaining its stats and moveset. | High | ⏳ Planned |
+| Equipment Presets | Save armor, weapons, decorations, and item loadouts together. | High | ⏳ Planned |
+| Improved Hitboxes | Improve collision accuracy while preserving combat difficulty. | Very High | ⏳ Planned |
+| Dynamic Field of View | Customize the gameplay camera's field of view. | Medium | ⏳ Planned |
+| Damage Numbers | Display optional floating damage indicators during combat. | Medium | ⏳ Planned |
+| Training Arena | Practice weapon combos against a stationary training target. | High | ⏳ Planned |
+| Quick Item Wheel | Access and use items through a customizable radial menu. | Low | ⏳ Planned |
+| Account System | Register, sign in, and manage your personal hunter account. | High | ⏳ Planned |
+| Cloud Saves | Automatically back up and synchronize save data across PC and Android. | High | ⏳ Planned |
+| Leaderboards | Compete for the fastest quest completion times across global, regional, and weapon-specific rankings. | High | ⏳ Planned |
+| Hunter Profiles | Showcase hunter rank, equipment, achievements, and hunting statistics. | Medium | ⏳ Planned |
+| Mod Hub | Browse, search, and discover community-created mods directly from the launcher. | High | ⏳ Planned |
+| Mod Upload | Publish and manage community-created mods with descriptions, screenshots, and version history. | High | ⏳ Planned |
+| Mod Download | Download, install, and update mods directly from the launcher. | High | ⏳ Planned |
+| Mod Manager | Enable, disable, organize, and manage mod compatibility and load order. | High | ⏳ Planned |
+| Friends System | Add friends, view online status, and invite hunters to multiplayer sessions. | Medium | ⏳ Planned |
+| Achievement System | Unlock achievements through hunting milestones, challenges, and equipment collection. | Medium | ⏳ Planned |
+| Hunt Analytics | View detailed post-hunt statistics, damage dealt, critical hits, and completion times. | Medium | ⏳ Planned |
+| Cross-Platform Multiplayer | Hunt together across supported PC and Android devices. | Very High | ⏳ Planned |
+| Automatic Updates | Automatically check for and install new launcher releases. | Medium | ⏳ Planned |
+
+More features to come! MHP3rd Unite is under active development. Additional gameplay enhancements, quality-of-life improvements, customization options, and community-driven features will be introduced in future updates while preserving the classic Monster Hunter experience.
 
 ## Frame Rate & Speed Pacing
 
@@ -177,6 +208,9 @@ mhp3rd-unite/
     ├── psp-hle/
     │   ├── src/
     │   │   ├── lib.rs                    # HLE crate root
+    │   │   ├── audio.rs                  # sceAudio hardware channels, mixer & Windows/Android audio output
+    │   │   ├── atrac3.rs                 # Pure-Rust ATRAC3 (0x0270) decoder & sceAtrac3plus HLE
+    │   │   ├── sas.rs                    # __sceSasCore 32-voice VAG ADPCM synthesizer & reverb
     │   │   ├── cpu.rs                    # CpuState, threads, sleep/wakeup, disc flags & NID lookup
     │   │   ├── memory.rs                 # RAM/VRAM/Scratchpad & page write tracking
     │   │   ├── interp.rs                 # Frame scheduler, VBlank sub-intr dispatch & interpreter loop
@@ -187,7 +221,7 @@ mhp3rd-unite/
     │   │   ├── vulkan_presentation.rs    # GPU snapshots for the game window
     │   │   ├── geometry_interpolation.rs # Vulkan replay of intermediate monster/world geometry
     │   │   ├── vulkan_raster.wgsl        # WGSL vertex/fragment shaders
-    │   │   ├── mpeg.rs                   # PSMF/MPEG opening movie & audio VBlank pacing
+    │   │   ├── mpeg.rs                   # PSMF/MPEG video, ATRAC3+ stereo audio via libatrac, and VBlank pacing
     │   │   ├── character_save.rs         # Character creation & Memory Stick save automation
     │   │   ├── keyboard_prompts.rs       # Keyboard glyph prompt overrides (L/R/D-pad/face buttons)
     │   │   ├── mouse_camera.rs           # Live follow-camera pitch/yaw & gameplay detection

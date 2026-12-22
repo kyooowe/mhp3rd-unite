@@ -61,6 +61,7 @@ impl Navigation {
         let _ = self.try_pointer(point, moved, click, double, back);
     }
 
+    #[cfg(any(test, target_os = "android"))]
     pub fn tap(&mut self, point: Option<[i32; 2]>) -> bool {
         if self.try_pointer(point, false, true, false, false) {
             return true;

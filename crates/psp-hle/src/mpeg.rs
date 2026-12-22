@@ -4,6 +4,8 @@ use crate::memory::PspMemory;
 
 pub const SCE_MPEG_ERROR_NO_DATA: u32 = 0x8061_8001;
 const PACKET_SIZE: usize = 2048;
+pub(crate) const ATRAC_ES_SIZE: usize = 2112;
+pub(crate) const ATRAC_PCM_SIZE: usize = 2048 * 2 * 2;
 
 #[derive(Clone)]
 pub struct Yuv420Frame {
@@ -20,6 +22,7 @@ struct AvcAccessUnit {
 
 struct AtracAccessUnit {
     pts: u32,
+    data: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -144,7 +147,11 @@ impl PsDemuxer {
                 .iter()
                 .find(|(offset, _)| *offset == consumed)
                 .map_or_else(|| self.last_atrac_pts.wrapping_add(4180), |(_, pts)| *pts);
-            self.atrac_queue.push_back(AtracAccessUnit { pts });
+            // Strip the eight-byte PSMF header after reassembling the whole frame.
+            self.atrac_queue.push_back(AtracAccessUnit {
+                pts,
+                data: self.atrac_es[consumed + 8..consumed + frame_len].to_vec(),
+            });
             self.last_atrac_pts = pts;
             consumed += frame_len;
         }
@@ -263,6 +270,7 @@ pub struct MpegState {
     pub next_stream_id: u32,
     pub next_es_buf: u32,
     demuxer: PsDemuxer,
+    atrac_decoder: Option<libatrac::Atrac3PlusDecoder>,
     decoder: H264Decoder,
     decoded_frames: VecDeque<Yuv420Frame>,
     last_frame: Option<Yuv420Frame>,
@@ -288,6 +296,7 @@ impl Default for MpegState {
             next_stream_id: 1,
             next_es_buf: 0x09F0_0000,
             demuxer: PsDemuxer::default(),
+            atrac_decoder: None,
             decoder: H264Decoder::new(),
             decoded_frames: VecDeque::new(),
             last_frame: None,
@@ -302,6 +311,7 @@ impl Default for MpegState {
 impl MpegState {
     pub fn reset_stream(&mut self) {
         self.demuxer.reset();
+        self.atrac_decoder = None;
         self.decoder.reset();
         self.decoded_frames.clear();
         self.last_frame = None;
@@ -397,6 +407,14 @@ impl MpegState {
     pub fn pop_atrac_au(&mut self, mem: &mut PspMemory, au_addr: u32) -> bool {
         if let Some(au) = self.demuxer.atrac_queue.pop_front() {
             if au_addr != 0 {
+                let es = mem.read_u32(au_addr + 16);
+                let len = au.data.len();
+                if len <= ATRAC_ES_SIZE && mem.is_valid_range(es, len) {
+                    mem.write_bytes(es, &au.data);
+                    mem.write_u32(au_addr + 20, len as u32);
+                } else {
+                    mem.write_u32(au_addr + 20, 0);
+                }
                 mem.write_u32(au_addr, 0);
                 mem.write_u32(au_addr + 4, au.pts);
                 mem.write_u32(au_addr + 8, 0);
@@ -408,6 +426,7 @@ impl MpegState {
             let pts = self.demuxer.last_atrac_pts.wrapping_add(4180);
             self.demuxer.last_atrac_pts = pts;
             if au_addr != 0 {
+                mem.write_u32(au_addr + 20, 0);
                 mem.write_u32(au_addr, 0);
                 mem.write_u32(au_addr + 4, pts);
                 mem.write_u32(au_addr + 8, 0);
@@ -417,6 +436,40 @@ impl MpegState {
         } else {
             false
         }
+    }
+
+    pub fn decode_atrac(&mut self, mem: &mut PspMemory, au: u32, out: u32, init: bool) {
+        if init {
+            self.atrac_decoder = None;
+        }
+        if !mem.is_valid_range(out, ATRAC_PCM_SIZE) {
+            return;
+        }
+        let mut pcm = [0i16; ATRAC_PCM_SIZE / 2];
+        if !self.skip_requested && self.decode_atrac_frame(mem, au, &mut pcm).is_some() {
+            mem.write_bytes(out, bytemuck::cast_slice(&pcm));
+        } else {
+            self.atrac_decoder = None;
+            mem.fill_bytes(out, 0, ATRAC_PCM_SIZE);
+        }
+    }
+
+    fn decode_atrac_frame(&mut self, mem: &PspMemory, au: u32, pcm: &mut [i16]) -> Option<()> {
+        if !mem.is_valid_range(au, 24) {
+            return None;
+        }
+        let es = mem.read_u32(au + 16);
+        let len = mem.read_u32(au + 20) as usize;
+        if !(8..=ATRAC_ES_SIZE).contains(&len) || len % 8 != 0 {
+            return None;
+        }
+        let frame = mem.read_slice(es, len)?;
+        // Keep synthesis history across consecutive stereo frames.
+        if self.atrac_decoder.as_ref().map(|d| d.frame_bytes()) != Some(len) {
+            self.atrac_decoder = libatrac::Atrac3PlusDecoder::new(2, len).ok();
+        }
+        self.atrac_decoder.as_mut()?.decode_i16(frame, pcm).ok()?;
+        Some(())
     }
 
     pub fn take_decoded_frame(&mut self) -> Option<Yuv420Frame> {
@@ -917,6 +970,40 @@ mod tests {
         cpu.dispatch_nid(nid::NID_SCE_MPEG_QUERY_STREAM_SIZE, &mut mem);
         assert_eq!(cpu.gpr[2], 0);
         assert_eq!(mem.read_u32(out + 4), 0x0123_4000);
+    }
+
+    #[test]
+    fn mpeg_atrac_decodes_stereo_and_clears_invalid_output() {
+        let mut cpu = CpuState::new();
+        let mut mem = PspMemory::new();
+        let au = RAM_BASE + 0x100;
+        let es = RAM_BASE + 0x200;
+        let out = RAM_BASE + 0x1000;
+        // Synthetic stereo frame with a single active quantization unit on the right.
+        let mut packet = vec![0, 0, 0, 0, 0x0f, 0xd0, 0x28, 0x5c, 0, 0, 0, 0];
+        packet.extend_from_slice(&[0x20, 0, 0x20, 4, 0xd6, 2, 0x22, 0x20, 3]);
+        packet.resize(12 + 744, 0);
+        cpu.mpeg.demuxer.feed_atrac(&packet, Some(90_000));
+        cpu.gpr[5] = es;
+        cpu.gpr[6] = au;
+        cpu.dispatch_nid(nid::NID_SCE_MPEG_INIT_AU, &mut mem);
+        cpu.dispatch_nid(nid::NID_SCE_MPEG_GET_ATRAC_AU, &mut mem);
+        assert_eq!(mem.read_u32(au + 20), 744);
+        assert_eq!(mem.read_u8(es), 0x20);
+        cpu.gpr[5] = au;
+        cpu.gpr[6] = out;
+        cpu.gpr[7] = 1;
+        cpu.dispatch_nid(nid::NID_SCE_MPEG_ATRAC_DECODE, &mut mem);
+        cpu.gpr[7] = 0;
+        cpu.dispatch_nid(nid::NID_SCE_MPEG_ATRAC_DECODE, &mut mem);
+        assert_eq!(cpu.mpeg.atrac_decoder.as_ref().unwrap().frame_index(), 2);
+        let pcm = mem.read_slice(out, ATRAC_PCM_SIZE).unwrap();
+        assert!(pcm.chunks_exact(4).all(|lr| lr[..2] == [0, 0]));
+        assert!(pcm.chunks_exact(4).any(|lr| lr[2..] != [0, 0]));
+        mem.write_u32(au + 20, 0);
+        cpu.dispatch_nid(nid::NID_SCE_MPEG_ATRAC_DECODE, &mut mem);
+        assert!(mem.read_slice(out, ATRAC_PCM_SIZE).unwrap().iter().all(|&b| b == 0));
+        assert!(cpu.mpeg.atrac_decoder.is_none());
     }
 
     #[test]

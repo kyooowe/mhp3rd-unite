@@ -14,7 +14,7 @@ pub const RETURN_SENTINEL: u32 = 0xFFFF_FFF0;
 pub const HEAP_START: u32 = 0x0A30_0000;
 pub const HEAP_END: u32 = 0x0BF0_0000;
 // The runtime budgets 1.5 million guest instructions per 60 Hz frame.
-const SCHEDULER_TICKS_PER_US: u64 = 90;
+pub(crate) const SCHEDULER_TICKS_PER_US: u64 = 90;
 const VBLANK_TICKS: u64 = 1_500_000;
 
 #[derive(Clone, Copy, Default)]
@@ -48,6 +48,7 @@ pub struct PspThread {
     pub hi: u32,
     pub pc: u32,
     pub started: bool,
+    pub priority: i32,
     pub waiting_sema: Option<(u32, i32)>,
     pub waiting_ef: Option<(u32, u32, u32, u32)>,
     pub waiting_mutex: Option<(u32, u32)>,
@@ -63,6 +64,14 @@ pub struct PspMutex {
     pub owner: Option<usize>,
     pub count: u32,
     pub recursive: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PspVTimer {
+    pub active: bool,
+    pub handler: u32,
+    pub common: u32,
+    pub next_tick: u64,
 }
 
 pub struct OpenFile {
@@ -87,10 +96,12 @@ pub struct CpuState {
     pub running: bool,
     pub vblank_wait: bool,
     pub switched_thread: bool,
+    pub dispatch_suspended: bool,
     pub insn_count: u64,
     idle_ticks: u64,
     next_vblank_tick: Option<u64>,
     next_delay_tick: Option<u64>,
+    pub(crate) next_vtimer_tick: Option<u64>,
     pub display_fb_addr: u32,
     pub display_buf_width: u32,
     pub display_pixel_format: u32,
@@ -114,6 +125,7 @@ pub struct CpuState {
     pub semas: HashMap<u32, i32>,
     pub event_flags: HashMap<u32, u32>,
     pub mutexes: HashMap<u32, PspMutex>,
+    pub vtimers: HashMap<u32, PspVTimer>,
     pub callbacks: HashMap<u32, (u32, u32)>,
     pub sub_intrs: HashMap<(u32, u32), SubIntrHandler>,
     pub savedata_status: u32,
@@ -125,6 +137,9 @@ pub struct CpuState {
     pub open_files: HashMap<u32, OpenFile>,
     pub next_fd: u32,
     pub ge: GeState,
+    pub audio_mixer: std::sync::Arc<crate::audio::AudioMixer>,
+    pub atrac: crate::atrac3::AtracState,
+    pub sas: crate::sas::SasState,
     pub mouse_camera: crate::mouse_camera::MouseCamera,
     pub hle_logs: Vec<String>,
     pub logging_enabled: bool,
@@ -153,10 +168,12 @@ impl Default for CpuState {
             running: false,
             vblank_wait: false,
             switched_thread: false,
+            dispatch_suspended: false,
             insn_count: 0,
             idle_ticks: 0,
             next_vblank_tick: None,
             next_delay_tick: None,
+            next_vtimer_tick: None,
             display_fb_addr: VRAM_BASE,
             display_flip_count: 0,
             display_buf_width: 512,
@@ -180,6 +197,7 @@ impl Default for CpuState {
             semas: HashMap::new(),
             event_flags: HashMap::new(),
             mutexes: HashMap::new(),
+            vtimers: HashMap::new(),
             callbacks: HashMap::new(),
             sub_intrs: HashMap::new(),
             savedata_status: 0,
@@ -191,6 +209,9 @@ impl Default for CpuState {
             open_files: HashMap::new(),
             next_fd: 10,
             ge: GeState::new(),
+            audio_mixer: crate::audio::AudioMixer::new(),
+            atrac: crate::atrac3::AtracState::default(),
+            sas: crate::sas::SasState::default(),
             mouse_camera: Default::default(),
             hle_logs: Vec::new(),
             logging_enabled: true,
@@ -305,7 +326,7 @@ impl CpuState {
         nid::dispatch(nid_val, self, mem);
     }
 
-    fn scheduler_tick(&self) -> u64 {
+    pub(crate) fn scheduler_tick(&self) -> u64 {
         self.insn_count.saturating_add(self.idle_ticks)
     }
 
@@ -344,8 +365,21 @@ impl CpuState {
         }
     }
 
+    pub(crate) fn refresh_next_vtimer_tick(&mut self) {
+        self.next_vtimer_tick = self
+            .vtimers
+            .values()
+            .filter(|vt| vt.active && vt.handler != 0)
+            .map(|vt| vt.next_tick)
+            .min();
+    }
+
     pub(crate) fn delay_due_before_vblank(&self) -> bool {
-        self.next_delay_tick
+        let next_wake = match (self.next_delay_tick, self.next_vtimer_tick) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        next_wake
             .zip(self.next_vblank_tick)
             .is_some_and(|(deadline, vblank)| deadline < vblank && self.scheduler_tick() < vblank)
     }
@@ -354,6 +388,7 @@ impl CpuState {
         let deadline = self
             .next_delay_tick
             .unwrap_or(u64::MAX)
+            .min(self.next_vtimer_tick.unwrap_or(u64::MAX))
             .min(self.next_vblank_tick.unwrap_or(u64::MAX));
         deadline
             .saturating_sub(self.scheduler_tick())
@@ -406,21 +441,40 @@ impl CpuState {
         let Some(cur) = self.current_thread_idx else {
             return false;
         };
+        let cur_runnable = Self::is_runnable(&self.threads[cur]);
+        if cur_runnable && self.dispatch_suspended {
+            return false;
+        }
         let n = self.threads.len();
         let next_runnable = |threads: &[PspThread]| {
             (1..=n)
                 .map(|step| (cur + step) % n)
-                .find(|&idx| Self::is_runnable(&threads[idx]))
+                .filter(|&idx| {
+                    let t = &threads[idx];
+                    if !Self::is_runnable(t) {
+                        return false;
+                    }
+                    if cur_runnable {
+                        t.priority <= threads[cur].priority
+                    } else {
+                        true
+                    }
+                })
+                .min_by_key(|&idx| threads[idx].priority)
         };
         let mut next = next_runnable(&self.threads);
-        if next.is_none() && !self.vblank_wait && self.delay_due_before_vblank() {
-            if let Some(tick) = self.next_delay_tick {
+        if next.is_none() && !cur_runnable && !self.vblank_wait && self.delay_due_before_vblank() {
+            let next_wake = match (self.next_delay_tick, self.next_vtimer_tick) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(tick) = next_wake {
                 self.advance_scheduler_to(tick);
                 self.wake_delayed_threads();
                 next = next_runnable(&self.threads);
             }
         }
-        if next.is_none() {
+        if next.is_none() && !cur_runnable {
             let mut woke_frame = false;
             let mut woke_vblank = false;
             for t in &mut self.threads {
@@ -439,8 +493,10 @@ impl CpuState {
             }
         }
         let Some(next_idx) = next else {
-            if self.next_delay_tick.is_some()
-                || self.threads.iter().any(|t| t.started && t.wait_vblanks > 0)
+            if !cur_runnable
+                && (self.next_delay_tick.is_some()
+                    || self.next_vtimer_tick.is_some()
+                    || self.threads.iter().any(|t| t.started && t.wait_vblanks > 0))
             {
                 self.vblank_wait = true;
             }

@@ -1,5 +1,7 @@
 use eframe::egui;
-use psp_hle::ge::item_preview::{EdgePreviews, Preview, Previews};
+#[cfg(any(test, target_os = "android"))]
+use psp_hle::ge::item_preview::EdgePreviews;
+use psp_hle::ge::item_preview::{Preview, Previews};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -24,6 +26,7 @@ impl Wheel {
         }
     }
 
+    #[cfg(any(test, target_os = "android"))]
     pub fn sync_edges(&mut self, ctx: &egui::Context, previews: &EdgePreviews) {
         for (slot, preview) in self.edges.iter_mut().zip(previews) {
             sync_slot(ctx, slot, preview.as_ref());

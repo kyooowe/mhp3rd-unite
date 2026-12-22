@@ -85,11 +85,18 @@ impl Settings {
             .fold(0, |mask, (a, _)| mask | a.1)
     }
 
+    pub fn target_cycle_available(&self) -> bool {
+        !self.buttons.contains(&RightThumb)
+    }
+
     pub fn prompt(&self, action: u32, family: u8) -> (&'static str, u32) {
-        let Some(i) = ACTIONS.iter().position(|a| a.1 == action) else {
+        let physical = if action == weapon_hud::CYCLE_TARGET {
+            RightThumb
+        } else if let Some(i) = ACTIONS.iter().position(|a| a.1 == action) {
+            self.buttons[i]
+        } else {
             return ("?", 0);
         };
-        let physical = self.buttons[i];
         let labels = names(physical);
         let label = match family {
             weapon_hud::PLAYSTATION => labels[1],
@@ -191,6 +198,7 @@ pub fn init() -> Option<Gilrs> {
 pub struct State {
     pub buttons: u32,
     pub taps: u32,
+    pub cycle_target: bool,
     pub movement: [f32; 2],
     pub velocity: Option<[f32; 2]>,
     pub family: Option<u8>,
@@ -200,6 +208,7 @@ pub fn poll(g: &mut Gilrs, config: &LauncherConfig, focused: bool) -> Option<Sta
     let settings = &config.controller;
     let mut used = false;
     let mut taps = 0;
+    let mut cycle_target = false;
     while let Some(raw) = g.next_event() {
         let Some(event) = gilrs::ev::filter::axis_dpad_to_button(Some(raw), g) else {
             continue;
@@ -211,6 +220,7 @@ pub fn poll(g: &mut Gilrs, config: &LauncherConfig, focused: bool) -> Option<Sta
         match event.event {
             gilrs::EventType::ButtonPressed(b, _) => {
                 taps |= settings.mask(|v| v == b);
+                cycle_target |= b == RightThumb && settings.target_cycle_available();
                 used = true;
             }
             gilrs::EventType::AxisChanged(axis, v, _) => {
@@ -240,6 +250,7 @@ pub fn poll(g: &mut Gilrs, config: &LauncherConfig, focused: bool) -> Option<Sta
     Some(State {
         buttons: settings.mask(|b| pad.is_pressed(b)),
         taps,
+        cycle_target,
         movement,
         velocity,
         family: used.then(|| match pad.vendor_id() {

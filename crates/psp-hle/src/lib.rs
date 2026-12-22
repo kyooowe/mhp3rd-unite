@@ -1,3 +1,5 @@
+pub mod audio;
+mod atrac3;
 mod character_save;
 pub mod cpu;
 mod game_font;
@@ -10,6 +12,7 @@ pub mod mouse_menu;
 pub mod weapon;
 pub mod mpeg;
 pub mod nid;
+mod sas;
 mod savedata;
 mod skill_descriptions;
 mod vfpu;

@@ -163,6 +163,7 @@ pub struct LauncherConfig {
     #[cfg(not(target_os = "android"))]
     pub controller: crate::controller::Settings,
     pub target_camera_lock: bool,
+    pub target_camera_follow: bool,
     pub master_volume: f32,
     pub bgm_volume: f32,
     pub sfx_volume: f32,
@@ -210,6 +211,7 @@ impl Default for LauncherConfig {
             #[cfg(not(target_os = "android"))]
             controller: Default::default(),
             target_camera_lock: true,
+            target_camera_follow: false,
             master_volume: 1.0,
             bgm_volume: 0.85,
             sfx_volume: 1.0,

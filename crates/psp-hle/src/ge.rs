@@ -228,6 +228,8 @@ pub struct GeState {
     pub vp_zoffset: f32,
     pub offset_x: f32,
     pub offset_y: f32,
+    /// Use touch actions in place of the native quest shortcut strip.
+    pub touch_menu: bool,
     pub menu_cues: crate::mouse_menu::MenuCues,
     pub list_count: u64,
     pub prim_count: u64,
@@ -253,6 +255,8 @@ pub struct GeState {
     loading_glyph_seen: bool,
     status_hud_active: bool,
     map_hud_percent: u8,
+    /// Minimum minimap Y in native PSP pixels when the controller guide is stacked.
+    pub map_top: f32,
     select_box_hud_percent: u8,
     quest_hud_context: bool,
     select_box_anchor: Option<(f32, f32)>,
@@ -375,6 +379,7 @@ impl GeState {
             vp_zoffset: 0.0,
             offset_x: 0.0,
             offset_y: 0.0,
+            touch_menu: false,
             menu_cues: Default::default(),
             list_count: 0,
             prim_count: 0,
@@ -403,6 +408,7 @@ impl GeState {
             loading_glyph_seen: false,
             status_hud_active: false,
             map_hud_percent: 100,
+            map_top: 0.,
             select_box_hud_percent: 100,
             quest_hud_context: true,
             select_box_anchor: None,
@@ -609,7 +615,8 @@ impl GeState {
     fn map_hud_point(&self, x: f32, y: f32) -> (f32, f32) {
         // Keep the top of the map below the move guide as the map grows.
         let (x, y) = Self::scale_point_around(x, y, (476.0, 20.0), self.map_hud_percent);
-        (x, y + 28.0)
+        let top = 20. * (1. - self.map_hud_percent as f32 / 100.);
+        (x, y + 28.0f32.max(self.map_top - top))
     }
 
     fn scale_map_hud(&self, prim: u32, vertices: &mut [Vertex3D]) {
@@ -1426,6 +1433,25 @@ impl GeState {
             self.iaddr = self.iaddr.wrapping_add((count * idx_fmt as usize) as u32);
         }
         let textured = self.tex_enable && tex_size > 0 && self.tex_addr != 0;
+        // Filter before either rasterizer, after consuming the vertex stream.
+        // Only the quest menu's specific bottom ribbon starts this sequence.
+        if self.touch_menu && through && textured && !self.clear_mode
+            && (self.tex_width, self.tex_height, self.tex_format) == (256, 256, 4)
+            && ((prim_type == 4 && count == 4)
+                || (self.menu_cues.beacon && prim_type == 6 && count == 2))
+        {
+            let a = vertex_address(mem, 0);
+            let b = vertex_address(mem, count - 1);
+            let (x, y, _) = read_pos_3d(mem, a + pos_off as u32, pos_fmt, true);
+            if y >= 255. && x >= 312. {
+                let (right, bottom, _) = read_pos_3d(mem, b + pos_off as u32, pos_fmt, true);
+                let (u, v) = read_uv(mem, a + tex_off as u32, tex_fmt);
+                let (u1, v1) = read_uv(mem, b + tex_off as u32, tex_fmt);
+                if self.menu_cues.touch_shortcut(mem, prim_type, [x, y, right, bottom], [u, v, u1, v1]) {
+                    return;
+                }
+            }
+        }
         if textured && through && prim_type == 6 && count >= 2 {
             if let Some(cues) = &mut self.confirmation_cues {
                 let mut idx = 0usize;

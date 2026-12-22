@@ -191,13 +191,22 @@ fn layout(area: Rect, settings: Settings) -> [Control; TOTAL] {
     layout_for(area, settings, None)
 }
 fn layout_for(area: Rect, settings: Settings, profile: Option<Attack>) -> [Control; TOTAL] {
-    layout_for_state(area, settings, profile, false)
+    layout_for_state(area, settings, profile, MenuState::Closed)
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum MenuState {
+    #[default]
+    Closed,
+    Navigation,
+    Options,
+    Beacon,
+}
+
 fn layout_for_state(
     area: Rect,
     settings: Settings,
     profile: Option<Attack>,
-    in_menu: bool,
+    menu: MenuState,
 ) -> [Control; TOTAL] {
     let h = area.height().min(area.width() / 1.65);
     let at = |x: f32, y: f32, r: f32, role, label| Control {
@@ -252,10 +261,19 @@ fn layout_for_state(
                 label,
             );
         }
-    } else if in_menu {
+    } else if menu != MenuState::Closed {
         standard[1] = at(0.26, 0.39, 0.115, Dpad, "");
-        standard[4] = at(-0.22, 0.74, 0.082, Key(0x2000), "Confirm");
-        standard[6] = at(-0.44, 0.80, 0.068, Key(0x4000), "Cancel");
+        // Place the three shortcuts below the quest menu's description line.
+        let row = if menu == MenuState::Beacon { 0.88 } else { 0.76 };
+        let button = |x, mask, label| at(x, row, 0.075, Key(mask), label);
+        standard[4] = button(-0.20, 0x2000, "Confirm");
+        standard[6] = button(-0.42, 0x4000, "Cancel");
+        if matches!(menu, MenuState::Options | MenuState::Beacon) {
+            standard[11].r = 0.;
+        }
+        if menu == MenuState::Beacon {
+            standard[3] = button(-0.64, 0x1000, "Beacon");
+        }
     }
     std::array::from_fn(|i| {
         let mut control = if i < BASE {
@@ -263,7 +281,7 @@ fn layout_for_state(
         } else {
             at(0., 0., 0., Combo(i - BASE, 0), "")
         };
-        if profile.is_some() || !matches!(i, 1 | 4 | 6) {
+        if profile.is_some() || !matches!(i, 1 | 3 | 4 | 6) {
             let placement = settings.placement(profile.map(|p| p.weapon), i);
             control.r *= placement.size.clamp(60, 160) as f32 / 100.;
             if let Some([x, y]) = placement.center {
@@ -286,7 +304,7 @@ pub struct Overlay {
     icon: Option<(Weapon, egui::TextureHandle)>,
     fingers: Vec<Finger>,
     attack: Option<Attack>,
-    in_menu: bool,
+    menu: MenuState,
     viewport: Option<Rect>,
     tap: Option<(TouchId, Pos2)>,
     drag: Vec2,
@@ -302,8 +320,11 @@ impl Overlay {
     }
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub fn set_in_menu(&mut self, in_menu: bool) {
-        self.in_menu = in_menu;
+    pub fn set_menu(&mut self, menu: MenuState) {
+        if self.menu != menu {
+            self.fingers.retain(|f| !matches!(f.role, Key(_) | Dpad));
+            self.menu = menu;
+        }
     }
 }
 fn directions(v: Vec2) -> u32 {
@@ -441,7 +462,7 @@ impl Overlay {
         dev: bool,
     ) -> bool {
         let area = ctx.screen_rect();
-        let controls = layout_for_state(area, settings, attack, self.in_menu);
+        let controls = layout_for_state(area, settings, attack, self.menu);
         if dev && self.attack != attack {
             eprintln!("Dev Play attack pad: {attack:?}");
         }
@@ -461,7 +482,7 @@ impl Overlay {
             if blocked || !i.focused {
                 *self = Self {
                     icon: self.icon.take(),
-                    in_menu: self.in_menu,
+                    menu: self.menu,
                     viewport: self.viewport,
                     ..Default::default()
                 };
@@ -473,6 +494,11 @@ impl Overlay {
             }
             for event in &i.events {
                 if let egui::Event::Touch { id, phase, pos, .. } = event {
+                    if *phase == TouchPhase::Start && self.menu == MenuState::Closed
+                        && shared.targets.lock().unwrap().tap(self.viewport.unwrap_or(area), *pos)
+                    {
+                        continue;
+                    }
                     // At maximum wheel size the outer frames can reach Option.
                     // Only claim touches that start off a button.
                     let on_button = *phase == TouchPhase::Start && controls.iter().any(|c| {
@@ -671,6 +697,7 @@ impl Overlay {
             match c.role {
                 Dpad => icons::dpad(&p, c.center, c.r, buttons),
                 Key(8) => icons::option(&p, c.center, c.r),
+                Key(0x1000) => icons::beacon(&p, c.center, c.r),
                 Key(0x2000) => icons::confirm(&p, c.center, c.r),
                 Key(0x4000) => icons::cancel(&p, c.center, c.r),
                 Exit => icons::exit(&p, c.center, c.r, confirm),
@@ -1041,7 +1068,16 @@ mod tests {
 
         for ratio in [1.33, 1.77, 2.22] {
             let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(540. * ratio, 540.));
-            let menu_controls = layout_for_state(area, Settings { size: 125, ..Default::default() }, None, true);
+            let menu_controls = layout_for_state(area, Settings { size: 125, ..Default::default() }, None, MenuState::Beacon);
+            assert_eq!(menu_controls[11].r, 0.);
+            assert_eq!(menu_controls[3].role, Key(0x1000));
+            for slot in [3, 6] {
+                assert_eq!(menu_controls[slot].center.y, menu_controls[4].center.y);
+                assert_eq!(menu_controls[slot].r, menu_controls[4].r);
+            }
+            let options = layout_for_state(area, Settings::default(), None, MenuState::Options);
+            assert_eq!(options[11].r, 0.);
+            assert_eq!(options[3].r, 0.);
             assert_eq!(menu_controls[1].role, Dpad);
             assert!(menu_controls[1].r > 0.);
             assert_eq!(menu_controls[4].role, Key(0x2000));
@@ -1064,9 +1100,9 @@ mod tests {
             }
         }
 
-        // Pressing Dpad, Confirm, or Cancel when in_menu sends directions / Circle / Cross.
-        o.set_in_menu(true);
-        let menu_controls = layout_for_state(screen(), Settings::default(), None, true);
+        // The menu shortcuts send PSP keys without triggering a screen tap.
+        o.set_menu(MenuState::Beacon);
+        let menu_controls = layout_for_state(screen(), Settings::default(), None, MenuState::Beacon);
         for (dir, mask) in [
             (-Vec2::Y, 0x10_u32),
             (Vec2::X, 0x20),
@@ -1104,7 +1140,7 @@ mod tests {
                 },
             );
         }
-        for (slot, mask) in [(4, 0x2000), (6, 0x4000)] {
+        for (slot, mask) in [(3, 0x1000), (4, 0x2000), (6, 0x4000)] {
             let pos = menu_controls[slot].center;
             let events = [TouchPhase::Start, TouchPhase::End].map(|phase| egui::Event::Touch {
                 device_id: egui::TouchDeviceId(1),
@@ -1125,7 +1161,7 @@ mod tests {
             );
             assert_eq!(shared.pending_tap_buttons.swap(0, Relaxed), mask);
         }
-        o.set_in_menu(false);
+        o.set_menu(MenuState::Closed);
 
         let tap_pos = screen().center();
         let tap_events = [TouchPhase::Start, TouchPhase::End].map(|phase| egui::Event::Touch {

@@ -1835,6 +1835,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "libatrac"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26f692960e9ea6a1dd5967f0fb50f6aeba2037b73ca7bccc14a2f3e557914176"
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2658,6 +2664,7 @@ dependencies = [
  "allegrex",
  "bytemuck",
  "epaint_default_fonts",
+ "libatrac",
  "ndk",
  "pollster",
  "psp-decrypt",

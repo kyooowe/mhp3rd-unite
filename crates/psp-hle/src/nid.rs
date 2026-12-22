@@ -133,6 +133,21 @@ pub const NID_SCE_SAS_SET_SIMPLE_ADSR: u32 = 0xCBCD_4F79;
 pub const NID_SCE_SAS_SET_KEY_OFF: u32 = 0xA0CF_2FA4;
 pub const NID_SCE_SAS_CORE: u32 = 0xA358_9D81;
 pub const NID_SCE_SAS_GET_END_FLAG: u32 = 0x68A4_6B95;
+pub const NID_SCE_SAS_REV_PARAM: u32 = 0x267A_6DD2;
+pub const NID_SCE_SAS_REV_TYPE: u32 = 0x33D4_AB37;
+pub const NID_SCE_SAS_SET_KEY_ON: u32 = 0x76F0_1ACA;
+pub const NID_SCE_SAS_SET_VOICE: u32 = 0x9994_4089;
+pub const NID_SCE_SAS_REV_EVOL: u32 = 0xD5A2_29C9;
+pub const NID_SCE_SAS_GET_OUTPUT_MODE: u32 = 0xE175_EF66;
+pub const NID_SCE_SAS_REV_VON: u32 = 0xF983_B186;
+pub const NID_SCE_ATRAC_GET_BUFFER_INFO_FOR_RESETTING: u32 = 0x2DD3_E298;
+pub const NID_SCE_ATRAC_GET_STREAM_DATA_INFO: u32 = 0x5D26_8707;
+pub const NID_SCE_ATRAC_RESET_PLAY_POSITION: u32 = 0x644E_5607;
+pub const NID_SCE_ATRAC_SET_LOOP_NUM: u32 = 0x8681_20B5;
+pub const NID_SCE_ATRAC_GET_SOUND_SAMPLE: u32 = 0xA2BB_A8BE;
+pub const NID_SCE_ATRAC_GET_BITRATE: u32 = 0xA554_A158;
+pub const NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION: u32 = 0xE23E_3A35;
+pub const NID_SCE_ATRAC_GET_LOOP_STATUS: u32 = 0xFAA4_F89B;
 pub const NID_SCE_KERNEL_POLL_SEMA: u32 = 0x58B1_F937;
 pub const NID_SCE_KERNEL_POLL_EF: u32 = 0x30FD_48F0;
 pub const NID_SCE_KERNEL_EXIT_THREAD: u32 = 0xAA73_C935;
@@ -306,6 +321,21 @@ pub fn nid_name(nid: u32) -> &'static str {
         NID_SCE_SAS_SET_KEY_OFF => "__sceSasSetKeyOff",
         NID_SCE_SAS_CORE => "__sceSasCore",
         NID_SCE_SAS_GET_END_FLAG => "__sceSasGetEndFlag",
+        NID_SCE_SAS_REV_PARAM => "__sceSasRevParam",
+        NID_SCE_SAS_REV_TYPE => "__sceSasRevType",
+        NID_SCE_SAS_SET_KEY_ON => "__sceSasSetKeyOn",
+        NID_SCE_SAS_SET_VOICE => "__sceSasSetVoice",
+        NID_SCE_SAS_REV_EVOL => "__sceSasRevEVOL",
+        NID_SCE_SAS_GET_OUTPUT_MODE => "__sceSasGetOutputmode",
+        NID_SCE_SAS_REV_VON => "__sceSasRevVON",
+        NID_SCE_ATRAC_GET_BUFFER_INFO_FOR_RESETTING => "sceAtracGetBufferInfoForResetting",
+        NID_SCE_ATRAC_GET_STREAM_DATA_INFO => "sceAtracGetStreamDataInfo",
+        NID_SCE_ATRAC_RESET_PLAY_POSITION => "sceAtracResetPlayPosition",
+        NID_SCE_ATRAC_SET_LOOP_NUM => "sceAtracSetLoopNum",
+        NID_SCE_ATRAC_GET_SOUND_SAMPLE => "sceAtracGetSoundSample",
+        NID_SCE_ATRAC_GET_BITRATE => "sceAtracGetBitrate",
+        NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION => "sceAtracGetNextDecodePosition",
+        NID_SCE_ATRAC_GET_LOOP_STATUS => "sceAtracGetLoopStatus",
         NID_SCE_KERNEL_POLL_SEMA => "sceKernelPollSema",
         NID_SCE_KERNEL_POLL_EF => "sceKernelPollEventFlag",
         NID_SCE_KERNEL_EXIT_THREAD => "sceKernelExitThread",
@@ -412,6 +442,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
         }
         NID_SCE_KERNEL_CREATE_THREAD => {
             let entry = cpu.gpr[5];
+            let priority = cpu.gpr[6] as i32;
             let thid = cpu.next_thread_id;
             cpu.next_thread_id += 1;
             let mut gpr = [0u32; 32];
@@ -432,6 +463,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
                 hi: 0,
                 pc: entry,
                 started: false,
+                priority,
                 waiting_sema: None,
                 waiting_ef: None,
                 waiting_mutex: None,
@@ -1030,51 +1062,131 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
                 cpu.gpr[2] = 0x8001_0002u32; // ENOENT
             }
         }
-        NID_SCE_AUDIO_CH_RESERVE | NID_SCE_ATRAC_SET_DATA_GET_ID => {
-            cpu.gpr[2] = 0;
+        NID_SCE_AUDIO_CH_RESERVE => {
+            cpu.gpr[2] = cpu.audio_mixer.reserve(
+                cpu.gpr[4] as i32,
+                cpu.gpr[5] as i32,
+                cpu.gpr[6] as i32,
+            );
+        }
+        NID_SCE_ATRAC_SET_DATA_GET_ID => {
+            cpu.gpr[2] = cpu.atrac.set_data_and_get_id(mem, cpu.gpr[4], cpu.gpr[5]);
         }
         NID_SCE_AUDIO_OUTPUT_PANNED_BLOCKING => {
-            if let Some(cur) = cpu.current_thread_idx {
-                if cur < cpu.threads.len() {
-                    if cpu.is_playing_movie() && !cpu.mpeg.skip_requested() {
+            let ch = cpu.gpr[4];
+            let left_vol = cpu.gpr[5] as i32;
+            let right_vol = cpu.gpr[6] as i32;
+            let buf_ptr = cpu.gpr[7];
+            let now = cpu.scheduler_tick();
+            let (res, wait_us) = cpu.audio_mixer.output_panned(
+                mem,
+                ch,
+                left_vol,
+                right_vol,
+                buf_ptr,
+                now,
+                crate::cpu::SCHEDULER_TICKS_PER_US,
+            );
+            cpu.gpr[2] = res;
+            if cpu.is_playing_movie() && !cpu.mpeg.skip_requested() {
+                if let Some(cur) = cpu.current_thread_idx {
+                    if cur < cpu.threads.len() {
                         cpu.threads[cur].wait_vblanks = cpu.mpeg.next_audio_wait_vblanks();
-                    } else {
-                        cpu.threads[cur].waiting_frame = true;
                     }
                 }
-            }
-            cpu.gpr[2] = 0;
-            cpu.yield_thread_from_stub();
-        }
-        NID_SCE_ATRAC_DECODE_DATA => {
-            // Standalone ATRAC is silent. Report end of stream so the guest
-            // can retire the sound instead of waiting for samples forever.
-            for (addr, value) in [(cpu.gpr[6], 0), (cpu.gpr[7], 1), (cpu.gpr[8], 0)] {
-                if mem.is_valid_range(addr, 4) {
-                    mem.write_u32(addr, value);
+                cpu.yield_thread_from_stub();
+            } else if wait_us > 0 {
+                cpu.delay_current_thread(wait_us);
+                cpu.yield_thread_from_stub();
+            } else if let Some(cur) = cpu.current_thread_idx {
+                if cur < cpu.threads.len() {
+                    cpu.threads[cur].waiting_frame = false;
                 }
             }
-            cpu.gpr[2] = 0x8063_0024; // SCE_ATRAC_ERROR_ALLDATA_WAS_DECODED
+        }
+        NID_SCE_ATRAC_DECODE_DATA => {
+            let id = cpu.gpr[4];
+            let out_ptr = cpu.gpr[5];
+            cpu.gpr[2] = cpu.atrac.decode_data(
+                mem,
+                id,
+                out_ptr,
+                cpu.gpr[6],
+                cpu.gpr[7],
+                cpu.gpr[8],
+            );
+            cpu.audio_mixer.record_atrac_buffer(out_ptr);
         }
         NID_SCE_ATRAC_GET_REMAIN_FRAME => {
-            let addr = cpu.gpr[5];
-            if mem.is_valid_range(addr, 4) {
-                mem.write_u32(addr, 0);
-            }
+            cpu.gpr[2] = cpu.atrac.get_remain_frame(mem, cpu.gpr[4], cpu.gpr[5]);
+        }
+        NID_SCE_ATRAC_RELEASE_ID => {
+            cpu.gpr[2] = cpu.atrac.release_id(cpu.gpr[4]);
+        }
+        NID_SCE_ATRAC_GET_STREAM_DATA_INFO => {
+            cpu.gpr[2] = cpu.atrac.get_stream_data_info(
+                mem,
+                cpu.gpr[4],
+                cpu.gpr[5],
+                cpu.gpr[6],
+                cpu.gpr[7],
+            );
+        }
+        NID_SCE_ATRAC_RESET_PLAY_POSITION => {
+            cpu.gpr[2] = cpu.atrac.reset_play_position(cpu.gpr[4], cpu.gpr[5]);
+        }
+        NID_SCE_ATRAC_GET_BUFFER_INFO_FOR_RESETTING => {
             cpu.gpr[2] = 0;
         }
-        NID_SCE_AUDIO_CH_RELEASE
-        | NID_SCE_AUDIO_SET_CH_DATA_LEN
-        | NID_SCE_AUDIO_GET_CH_REST_LEN
-        | NID_SCE_ATRAC_RELEASE_ID
-        | NID_SCE_MPEG_ATRAC_DECODE
-        | NID_SCE_KERNEL_POWER_TICK
+        NID_SCE_ATRAC_SET_LOOP_NUM => {
+            cpu.gpr[2] = cpu.atrac.set_loop_num(cpu.gpr[4], cpu.gpr[5] as i32);
+        }
+        NID_SCE_ATRAC_GET_SOUND_SAMPLE => {
+            cpu.gpr[2] = cpu.atrac.get_sound_sample(
+                mem,
+                cpu.gpr[4],
+                cpu.gpr[5],
+                cpu.gpr[6],
+                cpu.gpr[7],
+            );
+        }
+        NID_SCE_ATRAC_GET_BITRATE => {
+            cpu.gpr[2] = cpu.atrac.get_bitrate(mem, cpu.gpr[4], cpu.gpr[5]);
+        }
+        NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION => {
+            cpu.gpr[2] = cpu.atrac.get_next_decode_position(mem, cpu.gpr[4], cpu.gpr[5]);
+        }
+        NID_SCE_ATRAC_GET_LOOP_STATUS => {
+            cpu.gpr[2] = cpu.atrac.get_loop_status(mem, cpu.gpr[4], cpu.gpr[5], cpu.gpr[6]);
+        }
+        NID_SCE_AUDIO_CH_RELEASE => {
+            cpu.gpr[2] = cpu.audio_mixer.release(cpu.gpr[4]);
+        }
+        NID_SCE_AUDIO_SET_CH_DATA_LEN => {
+            cpu.gpr[2] = cpu.audio_mixer.set_data_len(cpu.gpr[4], cpu.gpr[5] as i32);
+        }
+        NID_SCE_AUDIO_GET_CH_REST_LEN => {
+            let now = cpu.scheduler_tick();
+            cpu.gpr[2] = cpu.audio_mixer.get_rest_len(
+                cpu.gpr[4],
+                now,
+                crate::cpu::SCHEDULER_TICKS_PER_US,
+            );
+        }
+        NID_SCE_MPEG_ATRAC_DECODE => {
+            cpu.mpeg.decode_atrac(mem, cpu.gpr[5], cpu.gpr[6], cpu.gpr[7] != 0);
+            cpu.audio_mixer.record_atrac_buffer(cpu.gpr[6]);
+            cpu.gpr[2] = 0;
+        }
+        NID_SCE_KERNEL_POWER_TICK
         | NID_SCE_POWER_TICK
         | NID_SCE_UTILITY_UNLOAD_AV_MODULE => {
             cpu.gpr[2] = 0;
         }
         NID_SCE_KERNEL_GET_THREAD_CURRENT_PRIORITY => {
-            cpu.gpr[2] = 32;
+            cpu.gpr[2] = cpu
+                .current_thread_idx
+                .map_or(32, |idx| cpu.threads[idx].priority as u32);
         }
         NID_SCE_KERNEL_DELETE_EF => {
             cpu.event_flags.remove(&cpu.gpr[4]);
@@ -1228,10 +1340,10 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             let es_ptr = cpu.gpr[5];
             let out_ptr = cpu.gpr[6];
             if es_ptr != 0 {
-                mem.write_u32(es_ptr, 2112);
+                mem.write_u32(es_ptr, crate::mpeg::ATRAC_ES_SIZE as u32);
             }
             if out_ptr != 0 {
-                mem.write_u32(out_ptr, 8192);
+                mem.write_u32(out_ptr, crate::mpeg::ATRAC_PCM_SIZE as u32);
             }
             cpu.gpr[2] = 0;
         }
@@ -1610,9 +1722,25 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
         }
         NID_SCE_IMPOSE_SET_LANGUAGE_MODE
         | NID_SCE_KERNEL_CPU_RESUME_INTR
-        | NID_SCE_KERNEL_PRINTF
-        | NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY => {
+        | NID_SCE_KERNEL_PRINTF => {
             cpu.gpr[2] = 0;
+        }
+        NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY => {
+            let thid = cpu.gpr[4];
+            let prio = cpu.gpr[5] as i32;
+            let target = if thid == 0 {
+                cpu.current_thread_idx
+            } else {
+                cpu.threads.iter().position(|t| t.id == thid)
+            };
+            if let Some(idx) = target {
+                if prio > 0 {
+                    cpu.threads[idx].priority = prio;
+                }
+                cpu.gpr[2] = 0;
+            } else {
+                cpu.gpr[2] = 0x8002_0198;
+            }
         }
         NID_SCE_KERNEL_CPU_SUSPEND_INTR | NID_SCE_KERNEL_GET_MODULE_ID_BY_ADDR => {
             cpu.gpr[2] = 1;
@@ -1620,6 +1748,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
         NID_SCE_KERNEL_CREATE_VTIMER => {
             let id = cpu.next_block_id;
             cpu.next_block_id += 1;
+            cpu.vtimers.insert(id, crate::cpu::PspVTimer::default());
             cpu.gpr[2] = id;
         }
         NID_SCE_KERNEL_WAKEUP_THREAD => {
@@ -1641,21 +1770,107 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
         NID_SCE_KERNEL_CHANGE_CURRENT_THREAD_ATTR
         | NID_SCE_KERNEL_SET_COMPILED_SDK_VER
         | NID_SCE_KERNEL_SET_COMPILER_VER
-        | NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD
-        | NID_SCE_KERNEL_RESUME_DISPATCH_THREAD
         | NID_SCE_KERNEL_ICACHE_INVALIDATE_RANGE
-        | NID_SCE_KERNEL_ICACHE_INVALIDATE_ALL
-        | NID_SCE_KERNEL_SET_VTIMER_HANDLER_WIDE
-        | NID_SCE_AUDIO_CHANGE_CH_VOL
-        | NID_SCE_AUDIO_CHANGE_CH_CFG
-        | NID_SCE_SAS_INIT
-        | NID_SCE_SAS_SET_PITCH
-        | NID_SCE_SAS_SET_VOLUME
-        | NID_SCE_SAS_SET_SIMPLE_ADSR
-        | NID_SCE_SAS_SET_KEY_OFF
-        | NID_SCE_SAS_CORE
-        | NID_SCE_KERNEL_START_VTIMER => {
+        | NID_SCE_KERNEL_ICACHE_INVALIDATE_ALL => {
             cpu.gpr[2] = 0;
+        }
+        NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD => {
+            let prev = cpu.dispatch_suspended;
+            cpu.dispatch_suspended = true;
+            cpu.gpr[2] = u32::from(prev);
+        }
+        NID_SCE_KERNEL_RESUME_DISPATCH_THREAD => {
+            let prev = cpu.dispatch_suspended;
+            cpu.dispatch_suspended = cpu.gpr[4] != 0;
+            cpu.gpr[2] = u32::from(prev);
+        }
+        NID_SCE_KERNEL_SET_VTIMER_HANDLER_WIDE => {
+            let id = cpu.gpr[4];
+            let time_us = u64::from(cpu.gpr[6]) | (u64::from(cpu.gpr[7]) << 32);
+            let handler = cpu.gpr[8];
+            let common = cpu.gpr[9];
+            let now = cpu.scheduler_tick();
+            if let Some(vt) = cpu.vtimers.get_mut(&id) {
+                vt.handler = handler;
+                vt.common = common;
+                vt.next_tick =
+                    now.saturating_add(time_us.saturating_mul(crate::cpu::SCHEDULER_TICKS_PER_US));
+                cpu.refresh_next_vtimer_tick();
+                cpu.gpr[2] = 0;
+            } else {
+                cpu.gpr[2] = 0x8002_0195;
+            }
+        }
+        NID_SCE_KERNEL_START_VTIMER => {
+            let id = cpu.gpr[4];
+            let now = cpu.scheduler_tick();
+            if let Some(vt) = cpu.vtimers.get_mut(&id) {
+                vt.active = true;
+                if vt.next_tick < now {
+                    vt.next_tick = now;
+                }
+                cpu.refresh_next_vtimer_tick();
+                cpu.gpr[2] = 0;
+            } else {
+                cpu.gpr[2] = 0x8002_0195;
+            }
+        }
+        NID_SCE_AUDIO_CHANGE_CH_VOL => {
+            cpu.gpr[2] = cpu.audio_mixer.change_volume(
+                cpu.gpr[4],
+                cpu.gpr[5] as i32,
+                cpu.gpr[6] as i32,
+            );
+        }
+        NID_SCE_AUDIO_CHANGE_CH_CFG => {
+            cpu.gpr[2] = cpu.audio_mixer.change_config(cpu.gpr[4], cpu.gpr[5] as i32);
+        }
+        NID_SCE_SAS_INIT => {
+            cpu.gpr[2] = cpu.sas.init(cpu.gpr[5], cpu.gpr[6], cpu.gpr[7]);
+        }
+        NID_SCE_SAS_GET_OUTPUT_MODE => {
+            cpu.gpr[2] = cpu.sas.output_mode();
+        }
+        NID_SCE_SAS_SET_VOICE => {
+            cpu.gpr[2] = cpu.sas.set_voice(cpu.gpr[5], cpu.gpr[6], cpu.gpr[7], cpu.gpr[8]);
+        }
+        NID_SCE_SAS_SET_PITCH => {
+            cpu.gpr[2] = cpu.sas.set_pitch(cpu.gpr[5], cpu.gpr[6]);
+        }
+        NID_SCE_SAS_SET_VOLUME => {
+            cpu.gpr[2] = cpu.sas.set_volume(
+                cpu.gpr[5],
+                cpu.gpr[6] as i32,
+                cpu.gpr[7] as i32,
+                cpu.gpr[8] as i32,
+                cpu.gpr[9] as i32,
+            );
+        }
+        NID_SCE_SAS_SET_SIMPLE_ADSR => {
+            cpu.gpr[2] = cpu.sas.set_simple_adsr(cpu.gpr[5], cpu.gpr[6], cpu.gpr[7]);
+        }
+        NID_SCE_SAS_SET_KEY_ON => {
+            cpu.gpr[2] = cpu.sas.set_key_on(cpu.gpr[5]);
+        }
+        NID_SCE_SAS_SET_KEY_OFF => {
+            cpu.gpr[2] = cpu.sas.set_key_off(cpu.gpr[5]);
+        }
+        NID_SCE_SAS_REV_TYPE => {
+            cpu.gpr[2] = cpu.sas.set_rev_type(cpu.gpr[5] as i32);
+        }
+        NID_SCE_SAS_REV_PARAM => {
+            cpu.gpr[2] = cpu.sas.set_rev_param(cpu.gpr[5] as i32, cpu.gpr[6] as i32);
+        }
+        NID_SCE_SAS_REV_VON => {
+            cpu.gpr[2] = cpu.sas.set_rev_von(cpu.gpr[5], cpu.gpr[6]);
+        }
+        NID_SCE_SAS_REV_EVOL => {
+            cpu.gpr[2] = cpu.sas.set_rev_evol(cpu.gpr[5] as i32, cpu.gpr[6] as i32);
+        }
+        NID_SCE_SAS_CORE => {
+            let out_ptr = cpu.gpr[5];
+            cpu.gpr[2] = cpu.sas.core(mem, out_ptr);
+            cpu.audio_mixer.record_sas_buffer(out_ptr);
         }
         NID_SCE_KERNEL_POLL_SEMA => {
             let id = cpu.gpr[4];
@@ -1672,7 +1887,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             }
         }
         NID_SCE_SAS_GET_END_FLAG => {
-            cpu.gpr[2] = 0xFFFF_FFFF;
+            cpu.gpr[2] = cpu.sas.get_end_flag();
         }
         NID_SCE_KERNEL_POLL_EF => {
             let id = cpu.gpr[4];
@@ -1795,6 +2010,7 @@ fn read_cstr(mem: &PspMemory, mut addr: u32) -> String {
 mod tests {
     use super::*;
     use crate::cpu::PspThread;
+    use crate::memory::RAM_BASE;
 
     #[test]
     fn silent_atrac_reports_end_of_stream() {
@@ -1833,6 +2049,7 @@ mod tests {
             hi: 0,
             pc: entry,
             started: true,
+            priority: 32,
             waiting_sema: None,
             waiting_ef: None,
             waiting_mutex: None,
@@ -1952,5 +2169,101 @@ mod tests {
         cpu.gpr[4] = 1;
         dispatch(NID_SCE_KERNEL_WAKEUP_THREAD, &mut cpu, &mut mem);
         assert!(!cpu.threads[0].sleeping);
+    }
+
+    #[test]
+    fn vtimer_fires_handler_with_common_arg_and_reschedules() {
+        let mut cpu = CpuState::new();
+        let mut mem = PspMemory::new();
+        let common = RAM_BASE + 0x200;
+        let handler = RAM_BASE + 0x100;
+        let idle_fn = RAM_BASE + 0x180;
+        mem.write_u32(common, 0);
+
+        // Handler increments *(common) by 1 and returns 0 on the second firing to stop.
+        // lw $t0, 0($a3); addiu $t0, $t0, 1; sw $t0, 0($a3);
+        // slti $t1, $t0, 2; addiu $v0, $zero, 5000; movz $v0, $zero, $t1; jr $ra; nop
+        let handler_insns = [
+            0x8CE8_0000u32, // lw $t0, 0($a3)
+            0x2508_0001,    // addiu $t0, $t0, 1
+            0xACE8_0000,    // sw $t0, 0($a3)
+            0x2909_0002,    // slti $t1, $t0, 2
+            0x2402_1388,    // addiu $v0, $zero, 5000
+            0x0009_100A,    // movz $v0, $zero, $t1
+            0x03E0_0008,    // jr $ra
+            0x0000_0000,    // nop
+        ];
+        for (i, w) in handler_insns.iter().enumerate() {
+            mem.write_u32(handler + (i as u32) * 4, *w);
+        }
+        // Simple idle loop: j idle_fn; nop
+        mem.write_u32(idle_fn, 0x0800_0000 | ((idle_fn >> 2) & 0x03FF_FFFF));
+        mem.write_u32(idle_fn + 4, 0);
+
+        let mut th = make_started_thread(1, idle_fn);
+        th.gpr[29] = RAM_BASE + 0x4000;
+        cpu.threads = vec![th];
+        cpu.current_thread_idx = Some(0);
+        cpu.gpr[29] = RAM_BASE + 0x4000;
+        cpu.pc = idle_fn;
+        cpu.running = true;
+
+        dispatch(NID_SCE_KERNEL_CREATE_VTIMER, &mut cpu, &mut mem);
+        let vid = cpu.gpr[2];
+        cpu.gpr[4] = vid;
+        cpu.gpr[6] = 0;
+        cpu.gpr[7] = 0;
+        cpu.gpr[8] = handler;
+        cpu.gpr[9] = common;
+        dispatch(NID_SCE_KERNEL_SET_VTIMER_HANDLER_WIDE, &mut cpu, &mut mem);
+        assert_eq!(cpu.gpr[2], 0);
+
+        cpu.gpr[4] = vid;
+        dispatch(NID_SCE_KERNEL_START_VTIMER, &mut cpu, &mut mem);
+        assert_eq!(cpu.gpr[2], 0);
+
+        // One 16.6 ms frame runs VTimer at t=0 (count->1, +5ms), t=5ms (count->2, return 0 -> stop).
+        crate::interp::run_frame(&mut cpu, &mut mem, 1_500_000);
+        assert_eq!(mem.read_u32(common), 2);
+        assert_eq!(cpu.vtimers[&vid].handler, 0);
+    }
+
+    #[test]
+    fn priority_and_dispatch_suspend_prevent_lower_priority_preemption() {
+        let mut cpu = CpuState::new();
+        let mut mem = PspMemory::new();
+        let mut hi = make_started_thread(1, 0x0880_0100);
+        hi.priority = 17;
+        let mut lo = make_started_thread(2, 0x0880_0200);
+        lo.priority = 18;
+        cpu.threads = vec![hi, lo];
+        cpu.current_thread_idx = Some(0);
+        cpu.pc = 0x0880_0100;
+
+        // Higher-priority runnable thread must not be preempted by lower-priority thread.
+        cpu.yield_thread();
+        assert_eq!(cpu.current_thread_idx, Some(0));
+
+        // Blocking lets lower-priority thread run; SuspendDispatchThread locks out preemption.
+        cpu.semas.insert(10, 0);
+        cpu.gpr[4] = 10;
+        cpu.gpr[5] = 1;
+        cpu.gpr[31] = 0x0880_0104;
+        dispatch(NID_SCE_KERNEL_WAIT_SEMA, &mut cpu, &mut mem);
+        assert_eq!(cpu.current_thread_idx, Some(1));
+
+        dispatch(NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD, &mut cpu, &mut mem);
+        assert_eq!(cpu.gpr[2], 0);
+        cpu.gpr[4] = 10;
+        cpu.gpr[5] = 1;
+        dispatch(NID_SCE_KERNEL_SIGNAL_SEMA, &mut cpu, &mut mem);
+        cpu.yield_thread();
+        assert_eq!(cpu.current_thread_idx, Some(1));
+
+        cpu.gpr[4] = 0;
+        dispatch(NID_SCE_KERNEL_RESUME_DISPATCH_THREAD, &mut cpu, &mut mem);
+        assert_eq!(cpu.gpr[2], 1);
+        cpu.yield_thread();
+        assert_eq!(cpu.current_thread_idx, Some(0));
     }
 }

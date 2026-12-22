@@ -43,6 +43,7 @@ pub struct Rows {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuCues {
+    pub beacon: bool,
     pub rows: Option<Rows>,
     pub selected: i32,
     pub page_arrows: Option<[i32; 2]>,
@@ -57,6 +58,32 @@ pub struct MenuCues {
 }
 
 impl MenuCues {
+    // NPJB40001 Map Zoom / Beacon ribbon. The cap precedes the stretched
+    // background, text and two button glyphs in the same display list.
+    pub(crate) fn touch_shortcut(
+        &mut self, mem: &PspMemory, prim: u32, rect: [f32; 4], uv: [f32; 4],
+    ) -> bool {
+        if prim == 4 && rect == [312., 255., 326., 271.] && uv == [97., 201., 111., 217.] {
+            self.beacon = mem.read_slice(0x0a05_e620, 14) == Some(b"game_task.ovl\0")
+                && active(mem) == Some(Menu::Start);
+            return self.beacon;
+        }
+        if !self.beacon {
+            return false;
+        }
+        match prim {
+            4 => rect == [326., 255., 483., 271.] && uv == [111., 201., 112., 217.],
+            6 => {
+                let [x, y, right, bottom] = rect;
+                (y == 257. && bottom == 270. && right == x + 6. && (340.0..=473.0).contains(&x)
+                    && uv[2] - uv[0] == 14. && uv[3] - uv[1] == 17.)
+                    || (rect == [325., 256., 339., 270.] && uv == [174., 1., 188., 15.])
+                    || (rect == [423., 256., 437., 270.] && uv == [159., 1., 173., 15.])
+            }
+            _ => false,
+        }
+    }
+
     // The active list has a pulsing highlight. Inactive parents use another
     // atlas tile. Reconstruct row bounds from dividers, including submenus.
     pub(crate) fn observe(&mut self, [x, y, r, b]: [i32; 4], uv: [i32; 4]) {
@@ -198,6 +225,29 @@ mod tests {
         c.observe([247, 37, 256, 55], [148, 98, 157, 116]);
         c.observe([265, 37, 256, 55], [148, 98, 157, 116]);
         assert_eq!(c.grid, Some([0, 0]));
+    }
+
+    #[test]
+    fn beacon_strip_requires_quest_options_and_its_own_background() {
+        let mut m = PspMemory::default();
+        let mut c = MenuCues::default();
+        let cap = [312., 255., 326., 271.];
+        let tile = [97., 201., 111., 217.];
+        let text = [340., 257., 346., 270.];
+        let glyph = [240., 144., 254., 161.];
+        m.write_bytes(0x0a05_e620, b"game_task.ovl\0");
+        m.write_u32(0x09ff_53b0, 0x09ff_53b4);
+        assert!(!c.touch_shortcut(&m, 4, cap, tile));
+        m.write_u8(0x09ff_53b8, 1);
+        assert!(!c.touch_shortcut(&m, 6, text, glyph));
+        assert!(c.touch_shortcut(&m, 4, cap, tile));
+        assert!(c.beacon);
+        assert!(c.touch_shortcut(&m, 4, [326., 255., 483., 271.], [111., 201., 112., 217.]));
+        assert!(c.touch_shortcut(&m, 6, text, glyph));
+        assert!(c.touch_shortcut(&m, 6, [325., 256., 339., 270.], [174., 1., 188., 15.]));
+        assert!(c.touch_shortcut(&m, 6, [423., 256., 437., 270.], [159., 1., 173., 15.]));
+        assert!(!c.touch_shortcut(&m, 6, [340., 207., 346., 220.], glyph));
+        assert!(!c.touch_shortcut(&m, 6, text, tile));
     }
 
     #[test]

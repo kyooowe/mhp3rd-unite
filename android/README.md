@@ -16,7 +16,7 @@ Use the left navigation rail to open Graphics, Controls, Saves, Mods, Online or 
 The [Yakumo touch layout](https://github.com/TeamGDB/Yakumo/blob/HEAD/profiles/mhp3rd/host/input/touch_action.cpp) informed the thumb positions, action groups, and swipe behavior. Unite draws its own controls.
 
 - Drag the lower-left stick to move.
-- Touch controls disappear during loading. Movies and detected monster entrances show only **Skip** in the upper right. Scripted entrances fast-forward until control returns, which can take a few seconds.
+- Touch controls disappear during loading. Movies and detected monster entrances show only **Skip** in the upper right. Skip sends the game's Select input during monster entrances and keeps rendering the transition.
 - In a quest, press **Basic Attack** to draw or attack. With your weapon drawn, tap once for Sword & Shield Rising Slash or Guard Slash, Great Sword Kick, Lance Counter or Dash Attack, and Gunlance Reload or Wyvern's Fire. The game raises the shield first when needed. Keep the button held for a sustained input such as charging or guarding. Moving your finger after pressing never switches attacks.
 - Weapon attacks use the equipped weapon icon from your game’s quest HUD. Gold sweeps distinguish secondary and combined attacks, and circular arrows mark Switch Axe Morph. Guard, Aim, Reload, Sheathe, Evade, Sprint and Interact use the red weapon palette. Gold attack accents use pixel art even while the weapon texture loads. The original vector buttons remain available while the HUD loads or if the sprite is unavailable.
 - During a melee attack, a quick tap just before a valid follow-up opens can chain into that move. Only one tap is remembered for up to ten emulated frames. Evading, guarding or opening a menu cancels it. Ranged attacks keep their original timing.
@@ -24,7 +24,11 @@ The [Yakumo touch layout](https://github.com/TeamGDB/Yakumo/blob/HEAD/profiles/m
 - In menus and dialogs, use the pixelated directional **arrows**, **Confirm**, and **Cancel** buttons (or tap directly on the screen) to navigate, select, or go back.
 - Open **Controls > Move & resize** or tap the preview. Pick any weapon in **Controls** or the editor toolbar to preview its synced pixelated weapon logo and customize its attack button placement and size independently from the other weapons. Drag a control to move it, or choose it from the list and adjust **Size** from 60% to 160% of the global size. Use **Move down** or **Move up** to uncover buttons behind the toolbar, and switch between **Drawn** and **Sheathed** to check positions. Changes save on release. **Reset button** restores one control, **Reset weapon** restores the active weapon's attack layout, and **Reset all** restores the entire layout. Tap **Done** to return.
 - Swipe the empty middle area to move the camera. Fingers can independently control movement, camera and actions.
+- In a hunt, tap a monster badge at the upper right to select it. The camera turns smoothly toward the monster. Swipe to interrupt the turn, or tap the crosshair to recenter. Tap the same badge again to deselect, or tap another to switch. Only living large monsters in your area appear.
+- **Graphics → Weapon status** controls gauges and ammo counts. The touch attack buttons work with weapon status on or off.
+- Under **Controls**, switch on **Follow selected monster** for continuous tracking. Swiping pauses tracking briefly. Tap the crosshair to resume immediately. Turn off **Target camera** to hide the badges.
 - The **Option** button sits near the bottom left. Tap **Exit** twice within two seconds to return to the launcher. Save in-game first.
+- Opening **Option** hides the gear. In the quest menu, the pixel antenna sends **Beacon**. It sits beside **Cancel** and **Confirm** in place of the Map Zoom / Beacon prompt strip.
 
 ## Build
 
