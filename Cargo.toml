@@ -21,3 +21,8 @@ eframe = "0.31"
 egui = "0.31"
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

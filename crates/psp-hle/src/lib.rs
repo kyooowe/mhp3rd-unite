@@ -5,6 +5,8 @@ pub mod cpu;
 mod game_font;
 pub mod ge;
 pub mod interp;
+mod jit_a64;
+#[cfg(not(all(target_arch = "aarch64", any(target_os = "android", target_os = "linux"))))]
 mod jit_x64;
 pub mod memory;
 pub mod mouse_camera;

@@ -26,6 +26,11 @@ pub struct FrameInterpolation {
     intermediate: Option<DisplayTexture>,
     pixels: Vec<u32>,
     last_sample: Option<(Instant, Instant, u32)>,
+    captured: Option<Instant>,
+    previous_capture: Option<Instant>,
+    pub painted: Option<Instant>,
+    pub generated: bool,
+    pub interpolation_divisor: u32,
 }
 
 pub enum FrameImage {
@@ -176,6 +181,10 @@ impl FrameInterpolation {
         }
     }
 
+    pub fn profile_gpu_frame(&mut self) -> Option<f32> {
+        self.renderer.as_mut()?.profile_gpu_frame()
+    }
+
     pub fn has_image(&self) -> bool {
         self.current.is_some()
     }
@@ -254,6 +263,7 @@ impl FrameInterpolation {
                     motion,
                 })
             });
+        self.previous_capture = self.captured.replace(captured);
         self.source = source;
         self.last_sample = None;
 
@@ -274,6 +284,8 @@ impl FrameInterpolation {
         adaptive_resolution: bool,
         now: Instant,
     ) -> Option<Duration> {
+        self.painted = self.captured;
+        self.generated = false;
         let current = self.current.as_ref()?;
         let fullscreen_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let Some((pair, previous, interval)) = self
@@ -305,6 +317,7 @@ impl FrameInterpolation {
             let deadline =
                 *switch.get_or_insert_with(|| cut_switch(pair.start, *delay, sample, interval));
             if now < deadline {
+                self.painted = self.previous_capture;
                 painter.image(previous.id(), rect, fullscreen_uv, Color32::WHITE);
                 return Some(next);
             }
@@ -317,8 +330,11 @@ impl FrameInterpolation {
         if fraction >= 1.0 {
             painter.image(current.id(), rect, fullscreen_uv, Color32::WHITE);
         } else if fraction <= 0.0 {
+            self.painted = self.previous_capture;
             painter.image(previous.id(), rect, fullscreen_uv, Color32::WHITE);
         } else if let Motion::Image(motion) = &pair.motion {
+            self.painted = Some(now);
+            self.generated = true;
             let older = warped_mesh(previous.id(), rect, motion, -fraction, Color32::WHITE);
             let weight = (fraction * 255.0).round() as u8;
             let newer = warped_mesh(
@@ -342,6 +358,7 @@ impl FrameInterpolation {
             } else {
                 guest_scale
             };
+            let scale = scale.div_ceil(self.interpolation_divisor.max(1));
             let min_gap = if interval <= Duration::from_millis(9) {
                 Duration::from_millis(2)
             } else {
@@ -393,6 +410,7 @@ impl FrameInterpolation {
                         painter.ctx(),
                         image,
                     );
+                    self.generated = true;
                     self.last_sample = Some((pair.start, now, scale));
                 }
             }
@@ -400,6 +418,7 @@ impl FrameInterpolation {
                 .last_sample
                 .is_some_and(|(s, _, sc)| s == pair.start && sc == scale)
             {
+                self.painted = self.last_sample.map(|(_, time, _)| time);
                 self.intermediate.as_ref().unwrap_or(current)
             } else {
                 current

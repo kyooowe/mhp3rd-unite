@@ -141,10 +141,20 @@ fn buff(m: &mut PspMemory, a: u32) {
     }
 }
 
+#[allow(dead_code)] // Standalone timing examples.
 pub fn prepare(
     cpu: &mut CpuState,
     m: &mut PspMemory,
     stop: &AtomicBool,
+) -> Result<(), &'static str> {
+    prepare_with_progress(cpu, m, stop, |_, _| {})
+}
+
+pub fn prepare_with_progress(
+    cpu: &mut CpuState,
+    m: &mut PspMemory,
+    stop: &AtomicBool,
+    mut progress: impl FnMut(&'static str, u32),
 ) -> Result<(), &'static str> {
     if !cpu.is_portable_3rd_hd() {
         return Err("Dev Play requires NPJB40001.");
@@ -154,15 +164,24 @@ pub fn prepare(
     let mut village_frames = 0;
     let mut departed = false;
     let mut confirmed = false;
-    for _ in 0..9000 {
+    let mut last_stage = "";
+    for frame in 0..9000 {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         if !cpu.running || cpu.osk.request.is_some() {
+            #[cfg(target_os = "android")]
+            eprintln!(
+                "Dev Play: stopped early at frame {frame} (running={}, osk={})",
+                cpu.running,
+                cpu.osk.request.is_some()
+            );
             break;
         }
         let (_, _, buttons, finished) = boot.begin_frame(m, cpu.is_playing_movie(), false, 0);
         if finished {
+            #[cfg(target_os = "android")]
+            eprintln!("Dev Play: fast boot finished at frame {frame}");
             cpu.disarm_opening_movie_skip();
         }
         cpu.ctrl_buttons = buttons;
@@ -184,6 +203,8 @@ pub fn prepare(
                 // The lobby briefly reports ready during its entrance fade.
                 village_frames += 1;
                 if village_frames >= 850 {
+                    #[cfg(target_os = "android")]
+                    eprintln!("Dev Play: departing village for Amatsu at frame {frame}");
                     depart(m, scene);
                     departed = true;
                 }
@@ -191,7 +212,34 @@ pub fn prepare(
                 village_frames = 0;
             }
         }
+        #[cfg(target_os = "android")]
+        if frame > 0 && frame % 600 == 0 {
+            let mut task_buf = [0u8; 16];
+            let mut stage_buf = [0u8; 16];
+            for i in 0..16 {
+                task_buf[i] = m.read_u8(GUEST_TASK_NAME_ADDR + i as u32);
+                stage_buf[i] = m.read_u8(STAGE + i as u32);
+            }
+            let task = std::str::from_utf8(task_buf.split(|&b| b == 0).next().unwrap_or(&[])).unwrap_or("?");
+            let stage = std::str::from_utf8(stage_buf.split(|&b| b == 0).next().unwrap_or(&[])).unwrap_or("?");
+            eprintln!("Dev Play: frame={frame} boot={} confirmed={confirmed} village={village_frames} departed={departed} task={task} stage={stage}", boot.is_active());
+        }
         cpu.ge.skip_render = true;
+        let stage = if departed {
+            "Loading Sacred Pinnacle"
+        } else if village_frames > 0 {
+            "Preparing Amatsu quest"
+        } else if confirmed {
+            "Entering village"
+        } else if !boot.is_active() {
+            "Loading hunter"
+        } else {
+            "Starting game"
+        };
+        if last_stage != stage || frame % 30 == 0 {
+            progress(stage, frame);
+            last_stage = stage;
+        }
         psp_hle::interp::run_frame(cpu, m, 1_500_000);
         cpu.hle_logs.clear();
         if departed {
@@ -199,7 +247,7 @@ pub fn prepare(
                 buff(m, a);
                 stock_empty_pouch(m, a);
                 #[cfg(target_os = "android")]
-                eprintln!("Dev Play: Amatsu ready, full buffs applied");
+                eprintln!("Dev Play: Amatsu ready at frame {frame}, full buffs applied");
                 cpu.ctrl_buttons = 0;
                 cpu.ge.skip_render = false;
                 return Ok(());

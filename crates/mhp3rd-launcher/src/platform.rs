@@ -98,6 +98,23 @@ pub fn update(app: &mut LauncherApp, ctx: &egui::Context) {
     }
 }
 
+pub static REQUEST_HZ: AtomicU32 = AtomicU32::new(0);
+pub static ACTIVE_HZ: AtomicU32 = AtomicU32::new(60);
+pub static MAX_HZ: AtomicU32 = AtomicU32::new(60);
+pub static HEAT: AtomicU32 = AtomicU32::new(0);
+pub static TIER: AtomicU32 = AtomicU32::new(2);
+
+#[no_mangle]
+pub extern "system" fn Java_org_mhp3rd_unite_MainActivity_displayPolicy(
+    _: *mut (), _: *mut (), hz: i32, max: i32, heat: i32, tier: i32,
+) -> i32 {
+    ACTIVE_HZ.store(hz.max(1) as u32, Ordering::Relaxed);
+    MAX_HZ.store(max.max(1) as u32, Ordering::Relaxed);
+    HEAT.store(heat.max(0) as u32, Ordering::Relaxed);
+    TIER.store(tier.clamp(1, 3) as u32, Ordering::Relaxed);
+    REQUEST_HZ.load(Ordering::Relaxed) as i32
+}
+
 static PAUSED: AtomicBool = AtomicBool::new(false);
 pub fn paused() -> bool {
     PAUSED.load(SeqCst)

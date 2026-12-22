@@ -85,6 +85,7 @@ enum Role {
     Stick,
     Dpad,
     Key(u32),
+    Gesture,
     Action(usize, u32),
     Combo(usize, u32),
     Camera,
@@ -197,9 +198,15 @@ fn layout_for(area: Rect, settings: Settings, profile: Option<Attack>) -> [Contr
 pub enum MenuState {
     #[default]
     Closed,
+    Village,
+    GetChanged,
+    HotSpringEnter,
+    VillageEnter,
+    HallInteract,
     Navigation,
     Options,
     Beacon,
+    HotSpring,
 }
 
 fn layout_for_state(
@@ -261,16 +268,45 @@ fn layout_for_state(
                 label,
             );
         }
+    } else if matches!(
+        menu,
+        MenuState::Village
+            | MenuState::GetChanged
+            | MenuState::HotSpringEnter
+            | MenuState::VillageEnter
+            | MenuState::HallInteract
+    ) {
+        standard[8] = at(-0.32, 0.365, 0.072, Key(0x200), "Sprint");
+        if menu == MenuState::GetChanged {
+            standard[4] = at(-0.19, 0.76, 0.085, Key(0x8000), "Get Changed");
+        } else if menu == MenuState::HotSpringEnter {
+            standard[4] = at(-0.19, 0.76, 0.085, Key(0x8000), "Inside Hotspring");
+        } else if menu == MenuState::VillageEnter {
+            standard[4] = at(-0.19, 0.76, 0.085, Key(0x2000), "Enter");
+        } else if menu == MenuState::HallInteract {
+            standard[4] = at(-0.19, 0.76, 0.085, Key(0x2000), "Interact");
+        }
+    } else if menu == MenuState::HotSpring {
+        standard[11].r = 0.;
+        standard[4] = at(-0.19, 0.76, 0.085, Key(0x8000), "Stand Up");
+        standard[6] = at(-0.44, 0.76, 0.085, Gesture, "Gestures");
     } else if menu != MenuState::Closed {
         standard[1] = at(0.26, 0.39, 0.115, Dpad, "");
         // Place the three shortcuts below the quest menu's description line.
         let row = if menu == MenuState::Beacon { 0.88 } else { 0.76 };
         let button = |x, mask, label| at(x, row, 0.075, Key(mask), label);
         standard[4] = button(-0.20, 0x2000, "Confirm");
-        standard[6] = button(-0.42, 0x4000, "Cancel");
-        if matches!(menu, MenuState::Options | MenuState::Beacon) {
-            standard[11].r = 0.;
-        }
+        standard[6] = button(
+            -0.42,
+            0x4000,
+            if menu == MenuState::Navigation {
+                "Close"
+            } else {
+                "Cancel"
+            },
+        );
+        // Hide settings (Option) in item box, NPC dialogues, market, smithy, and menus.
+        standard[11].r = 0.;
         if menu == MenuState::Beacon {
             standard[3] = button(-0.64, 0x1000, "Beacon");
         }
@@ -305,6 +341,8 @@ pub struct Overlay {
     fingers: Vec<Finger>,
     attack: Option<Attack>,
     menu: MenuState,
+    gesture_index: usize,
+    spring_seated: bool,
     viewport: Option<Rect>,
     tap: Option<(TouchId, Pos2)>,
     drag: Vec2,
@@ -322,9 +360,36 @@ impl Overlay {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn set_menu(&mut self, menu: MenuState) {
         if self.menu != menu {
-            self.fingers.retain(|f| !matches!(f.role, Key(_) | Dpad));
+            let roaming_village = |m| {
+                matches!(
+                    m,
+                    MenuState::Village
+                        | MenuState::GetChanged
+                        | MenuState::HotSpringEnter
+                        | MenuState::VillageEnter
+                        | MenuState::HallInteract
+                )
+            };
+            if menu != MenuState::Closed {
+                self.spring_seated = menu == MenuState::HotSpring;
+            }
+            if roaming_village(self.menu) && roaming_village(menu) {
+                // Keep Sprint held when walking past contextual village prompts.
+                self.fingers.retain(|f| !matches!(f.role, Key(0x8000) | Key(0x2000)));
+            } else {
+                self.fingers.retain(|f| !matches!(f.role, Key(_) | Dpad | Gesture));
+            }
             self.menu = menu;
         }
+    }
+
+    fn controls(&self, area: Rect, settings: Settings, attack: Option<Attack>) -> [Control; TOTAL] {
+        let mut controls = layout_for_state(area, settings, attack, self.menu);
+        // The game drops the seated prompt until the gesture finishes.
+        if self.spring_seated && self.menu == MenuState::Closed && attack.is_none() {
+            controls[11].r = 0.;
+        }
+        controls
     }
 }
 fn directions(v: Vec2) -> u32 {
@@ -380,6 +445,18 @@ impl Overlay {
                     }
                     self.exit_until = Some(now + 2.);
                     return false;
+                }
+                // The guest hides the strip during each animation, so reset
+                // the cycle only on Stand Up, not when the prompt disappears.
+                if self.menu == MenuState::HotSpring && role == Key(0x8000) {
+                    self.gesture_index = 0;
+                    self.spring_seated = false;
+                }
+                if role == Gesture {
+                    // One native gesture per press, even when the finger stays down.
+                    const KEYS: [u32; 7] = [0x1000, 0x4000, 0x2000, 0x10, 0x20, 0x40, 0x80];
+                    self.taps |= KEYS[self.gesture_index];
+                    self.gesture_index = (self.gesture_index + 1) % KEYS.len();
                 }
                 if let Key(mask) | Combo(_, mask) | Action(_, mask) = role {
                     let timing = match (role, self.attack) {
@@ -462,7 +539,7 @@ impl Overlay {
         dev: bool,
     ) -> bool {
         let area = ctx.screen_rect();
-        let controls = layout_for_state(area, settings, attack, self.menu);
+        let controls = self.controls(area, settings, attack);
         if dev && self.attack != attack {
             eprintln!("Dev Play attack pad: {attack:?}");
         }
@@ -483,6 +560,8 @@ impl Overlay {
                 *self = Self {
                     icon: self.icon.take(),
                     menu: self.menu,
+                    spring_seated: self.spring_seated,
+                    gesture_index: self.gesture_index,
                     viewport: self.viewport,
                     ..Default::default()
                 };
@@ -696,8 +775,15 @@ impl Overlay {
             p.circle(c.center, c.r, fill, line);
             match c.role {
                 Dpad => icons::dpad(&p, c.center, c.r, buttons),
+                Gesture => icons::gesture(&p, c.center, c.r),
+                Key(0x8000) if self.menu == MenuState::GetChanged => icons::change(&p, c.center, c.r),
+                Key(0x8000) if self.menu == MenuState::HotSpringEnter => icons::bath(&p, c.center, c.r),
+                Key(0x8000) => icons::stand_up(&p, c.center, c.r),
+                Key(0x200) => icons::sprint(&p, c.center, c.r),
                 Key(8) => icons::option(&p, c.center, c.r),
                 Key(0x1000) => icons::beacon(&p, c.center, c.r),
+                Key(0x2000) if self.menu == MenuState::VillageEnter => icons::enter(&p, c.center, c.r),
+                Key(0x2000) if self.menu == MenuState::HallInteract => icons::interact(&p, c.center, c.r),
                 Key(0x2000) => icons::confirm(&p, c.center, c.r),
                 Key(0x4000) => icons::cancel(&p, c.center, c.r),
                 Exit => icons::exit(&p, c.center, c.r, confirm),
@@ -716,6 +802,13 @@ impl Overlay {
                     );
                 }
             }
+            if matches!(c.role, Gesture | Key(0x8000) | Key(0x200))
+                || (c.role == Key(0x2000)
+                    && matches!(self.menu, MenuState::VillageEnter | MenuState::HallInteract))
+            {
+                p.text(c.center + egui::vec2(0., c.r * 1.12), egui::Align2::CENTER_TOP,
+                    c.label, egui::FontId::proportional(c.r * 0.36), white);
+            }
         }
     }
 }
@@ -725,6 +818,33 @@ mod tests {
     fn screen() -> Rect {
         Rect::from_min_size(Pos2::ZERO, egui::vec2(960., 540.))
     }
+    #[test]
+    fn spring_buttons_send_square_and_cycle_native_gestures() {
+        let mut overlay = Overlay::default();
+        overlay.set_menu(MenuState::HotSpring);
+        let controls = layout_for_state(screen(), Settings { size: 125, ..Default::default() }, None, overlay.menu);
+        let (stand, gesture) = (controls[4], controls[6]);
+        assert_eq!(controls[11].r, 0.);
+        assert!(stand.center.distance(gesture.center) > stand.r + gesture.r);
+        assert_eq!(stand.center.y, gesture.center.y);
+        assert_eq!(stand.role, Key(0x8000));
+        assert_eq!(gesture.role, Gesture);
+        for mask in [0x1000, 0x4000, 0x2000, 0x10, 0x20, 0x40, 0x80, 0x1000, 0x8000] {
+            let pos = if mask == 0x8000 { stand.center } else { gesture.center };
+            overlay.event(&controls, TouchId(1), TouchPhase::Start, pos, 0.);
+            assert_eq!(std::mem::take(&mut overlay.taps), mask);
+            overlay.event(&controls, TouchId(1), TouchPhase::End, pos, 0.);
+            assert_eq!(overlay.state(&controls).0, 0);
+            overlay.set_menu(MenuState::HotSpring); // Repeated guest frame before the animation.
+            overlay.set_menu(MenuState::Closed);
+            let option = overlay.controls(screen(), Settings::default(), None)[11];
+            assert_eq!(option.r > 0., mask == 0x8000);
+            overlay.set_menu(MenuState::HotSpring);
+        }
+        assert_eq!(overlay.gesture_index, 0);
+        assert_eq!(layout(screen(), Settings::default())[4].r, 0.);
+    }
+
     #[test]
     fn live_weapon_texture_is_reused_only_for_matching_attack_buttons() {
         use Weapon::*;
@@ -1051,6 +1171,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn village_and_menu_layouts_show_expected_buttons_without_overlap() {
+        for ratio in [1.33, 1.77, 2.22] {
+            let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(540. * ratio, 540.));
+            let settings = Settings { size: 125, ..Default::default() };
+            for (state, expected_role, expected_label) in [
+                (MenuState::Village, None, None),
+                (MenuState::GetChanged, Some(Key(0x8000)), Some("Get Changed")),
+                (MenuState::HotSpringEnter, Some(Key(0x8000)), Some("Inside Hotspring")),
+                (MenuState::VillageEnter, Some(Key(0x2000)), Some("Enter")),
+                (MenuState::HallInteract, Some(Key(0x2000)), Some("Interact")),
+            ] {
+                let controls = layout_for_state(area, settings, None, state);
+                assert!(controls[0].r > 0., "Stick missing in village");
+                assert_eq!(controls[8].role, Key(0x200));
+                assert_eq!(controls[8].label, "Sprint");
+                assert!(controls[8].r > 0., "Sprint missing in village");
+                assert!(controls[11].r > 0., "Option missing in village");
+                assert!(controls[12].r > 0., "Exit missing in village");
+                if let (Some(role), Some(label)) = (expected_role, expected_label) {
+                    assert_eq!(controls[4].role, role);
+                    assert_eq!(controls[4].label, label);
+                    assert!(controls[4].r > 0.);
+                } else {
+                    assert_eq!(controls[4].r, 0.);
+                }
+                for (i, c) in controls.iter().enumerate() {
+                    if c.r == 0. { continue; }
+                    assert!(area.shrink(c.r).contains(c.center));
+                    for (j, other) in controls.iter().enumerate().skip(i + 1) {
+                        if other.r == 0. { continue; }
+                        assert!(c.center.distance(other.center) > c.r + other.r, "{i} overlaps {j} in village");
+                    }
+                }
+            }
+            let nav = layout_for_state(area, settings, None, MenuState::Navigation);
+            assert_eq!(nav[1].role, Dpad);
+            assert!(nav[1].r > 0.);
+            assert_eq!(nav[4].role, Key(0x2000));
+            assert_eq!(nav[4].label, "Confirm");
+            assert!(nav[4].r > 0.);
+            assert_eq!(nav[6].role, Key(0x4000));
+            assert_eq!(nav[6].label, "Close");
+            assert!(nav[6].r > 0.);
+            assert_eq!(nav[8].r, 0., "Sprint must be hidden in NPC/item box/market/smithy");
+            assert_eq!(nav[11].r, 0., "Option/settings must be hidden in NPC/item box/market/smithy");
+        }
+        let mut o = Overlay::default();
+        o.set_menu(MenuState::Village);
+        let controls = o.controls(screen(), Settings::default(), None);
+        o.event(&controls, TouchId(7), TouchPhase::Start, controls[8].center, 0.);
+        o.set_menu(MenuState::HotSpringEnter);
+        let (buttons, _) = o.state(&o.controls(screen(), Settings::default(), None));
+        assert_eq!(buttons, 0x200, "Sprint should stay held when entering hot spring prompt");
+        o.set_menu(MenuState::Navigation);
+        let (buttons, _) = o.state(&o.controls(screen(), Settings::default(), None));
+        assert_eq!(buttons, 0, "Sprint must release when entering a menu/dialogue");
     }
 
     #[test]

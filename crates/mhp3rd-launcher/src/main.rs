@@ -1,8 +1,12 @@
+mod android_perf;
 mod config;
 #[cfg(not(target_os = "android"))]
 mod controller;
 mod dev_play;
 mod frame_interpolation;
+#[cfg(any(test,target_os="android"))]
+mod mobile_policy;
+mod performance;
 #[cfg(any(test, target_os = "android"))]
 mod mobile;
 mod mods;
@@ -96,8 +100,9 @@ struct RuntimeShared {
     #[cfg(not(target_os = "android"))]
     stick_velocity: Mutex<Option<[f32; 2]>>,
     prompt_device: AtomicU8,
-    dev_status: Mutex<Option<&'static str>>,
+    dev_status: Mutex<Option<(&'static str, u32)>>,
     direct_vulkan: bool,
+    profile: Option<Mutex<performance::Worker>>,
     stop: AtomicBool,
     running: AtomicBool,
     pending_tap_buttons: AtomicU32,
@@ -141,6 +146,7 @@ impl RuntimeShared {
             prompt_device: AtomicU8::new(if cfg!(target_os = "android") { weapon_hud::PLAYSTATION } else { weapon_hud::KEYBOARD }),
             dev_status: Mutex::new(None),
             direct_vulkan: false,
+            profile: None,
             stop: AtomicBool::new(false),
             running: AtomicBool::new(running),
             pending_tap_buttons: AtomicU32::new(0),
@@ -233,6 +239,8 @@ impl KeyboardTaps {
 }
 
 struct RuntimeSession {
+    #[cfg(target_os="android")]
+    policy: mobile_policy::Policy,
     dev: bool,
     shared: Arc<RuntimeShared>,
     worker: Option<JoinHandle<()>>,
@@ -240,6 +248,7 @@ struct RuntimeSession {
     #[cfg(not(target_os = "android"))]
     gilrs: Option<Gilrs>,
     last_presented_seq: u64,
+    overlay: performance::Overlay,
     wheel: item_wheel::Wheel,
     quest: Option<Arc<quest_hud::Panel>>,
     combat: Option<psp_hle::weapon::Combat>,
@@ -330,6 +339,8 @@ impl RenderResolution {
 
 impl Drop for RuntimeSession {
     fn drop(&mut self) {
+        #[cfg(target_os="android")]
+        platform::REQUEST_HZ.store(0, Ordering::Relaxed);
         self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -369,7 +380,12 @@ mod win_timer {
 fn sleep_until_precise(deadline: Instant) {
     // The Windows worker requests a 1 ms timer period. Leave one period
     // for the final spin without spending two periods busy on each VBlank.
-    let spin_margin = Duration::from_millis(if cfg!(windows) { 1 } else { 2 });
+    // Avoid spending up to 2 ms of every mobile VBlank spinning.
+    let spin_margin = if cfg!(target_os = "android") {
+        Duration::from_micros(200)
+    } else {
+        Duration::from_millis(if cfg!(windows) { 1 } else { 2 })
+    };
     let now = Instant::now();
     if let Some(remaining) = deadline.checked_duration_since(now) {
         if remaining > spin_margin {
@@ -559,17 +575,35 @@ fn spawn_emulation_worker(
             #[cfg(target_os = "windows")]
             let _timer_guard = win_timer::TimerPeriodGuard::enable_1ms();
             cpu.ge.touch_menu = cfg!(target_os = "android") && cpu.is_portable_3rd_hd();
-            let _audio_output = psp_hle::audio::AudioOutput::start(Arc::clone(&cpu.audio_mixer));
-            // Keep the temporary save alive until the worker exits.
+            // Start host audio only after the unrendered quest setup completes.
             if dev_save.is_some() {
-                let result = dev_play::prepare(&mut cpu, &mut mem, &shared.stop);
-                *shared.dev_status.lock().unwrap() = result.err();
-                if result.is_err() {
+                #[cfg(target_os = "android")]
+                mem.set_scaled_tracking(false);
+                let result = dev_play::prepare_with_progress(
+                    &mut cpu, &mut mem, &shared.stop,
+                    |stage, frame| {
+                        *shared.dev_status.lock().unwrap() = Some((stage, frame));
+                        #[cfg(target_os = "android")]
+                        while platform::paused() && !shared.stop.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    },
+                );
+                *shared.dev_status.lock().unwrap() = result.err().map(|message| (message, 0));
+                if result.is_err() || shared.stop.load(Ordering::Relaxed) {
                     shared.running.store(false, Ordering::Relaxed);
                     return;
                 }
                 shared.pending_tap_buttons.store(0, Ordering::Relaxed);
             }
+            #[cfg(target_os = "android")]
+            let mut audio_output =
+                psp_hle::audio::AudioOutput::start(Arc::clone(&cpu.audio_mixer));
+            #[cfg(not(target_os = "android"))]
+            let _audio_output =
+                psp_hle::audio::AudioOutput::start(Arc::clone(&cpu.audio_mixer));
+            #[cfg(target_os = "android")]
+            let mut last_audio_check = Instant::now();
             let mut scratch_pixels: Vec<egui::Color32> = Vec::new();
             let mut previous_movie_picture = Vec::new();
             let mut last_vblank_at = Instant::now();
@@ -600,6 +634,7 @@ fn spawn_emulation_worker(
             let mut item_input = touch::items::Input::default();
             let mut resolution = RenderResolution::default();
             let mut fast_boot = FastBoot::new(dev_save.is_none() && cpu.is_portable_3rd_hd());
+            let perf_hint = android_perf::PerfHintSession::start_worker();
 
             #[cfg(target_os = "android")]
             let mut last_task = [0u8; 16];
@@ -608,6 +643,7 @@ fn spawn_emulation_worker(
             #[cfg(not(target_os = "android"))]
             let mut skip_input = scene::SkipInput::default();
             while !shared.stop.load(Ordering::Relaxed) && cpu.running {
+                let tick_started = Instant::now();
                 #[cfg(target_os = "android")]
                 {
                     if platform::paused() {
@@ -787,6 +823,14 @@ fn spawn_emulation_worker(
                     0
                 };
 
+                #[cfg(target_os = "android")]
+                if last_audio_check.elapsed() >= Duration::from_millis(500) {
+                    last_audio_check = Instant::now();
+                    psp_hle::audio::AudioOutput::ensure_running(
+                        &mut audio_output,
+                        &cpu.audio_mixer,
+                    );
+                }
                 cpu.audio_mixer.set_volumes(
                     f32::from_bits(shared.master_volume_bits.load(Ordering::Relaxed)),
                     f32::from_bits(shared.bgm_volume_bits.load(Ordering::Relaxed)),
@@ -890,6 +934,12 @@ fn spawn_emulation_worker(
                 let in_movie_now = cpu.is_playing_movie();
                 let draws_3d = cpu.ge.non_through_prim_count != draws_before;
                 let memory_stick_screen = cpu.is_memory_stick_screen();
+                let direct = shared.direct_vulkan && !in_movie && !in_movie_now;
+                let (frame_status, loading_hint) = if direct {
+                    cpu.ge.inspect_frame(fb, stride, fmt)
+                } else {
+                    (VulkanFrameStatus::Unavailable, false)
+                };
                 if !interpolation_enabled
                     || in_movie
                     || in_movie_now
@@ -899,19 +949,13 @@ fn spawn_emulation_worker(
                 {
                     loading_screen = false;
                 } else if cpu.ge.list_count != lists_before {
-                    loading_screen = cpu.ge.has_loading_frame(fb, stride, fmt);
+                    loading_screen = if direct { loading_hint } else { cpu.ge.has_loading_frame(fb, stride, fmt) };
                 }
                 if memory_stick_screen {
                     // Keep Memory Stick dialogs visible without interpolating them.
                     cpu.ge.take_geometry_frame(fb, stride, fmt);
                 }
                 let skipping_movie = in_movie_now && cpu.mpeg.skip_requested();
-                let direct = shared.direct_vulkan && !in_movie && !in_movie_now;
-                let frame_status = if direct {
-                    cpu.ge.vulkan_frame_status(fb, stride, fmt)
-                } else {
-                    VulkanFrameStatus::Unavailable
-                };
                 if !in_movie_now {
                     previous_movie_picture.clear();
                 }
@@ -965,10 +1009,10 @@ fn spawn_emulation_worker(
                 if publish_due {
                     let size = [480 * scale_usize, 272 * scale_usize];
                     let total = size[0] * size[1];
-                    let vulkan = if direct && matches!(frame_status, VulkanFrameStatus::Ready(_)) {
-                        cpu.ge.vulkan_framebuffer(&mem, fb, stride, fmt)
+                    let (vulkan, recorded) = if direct && matches!(frame_status, VulkanFrameStatus::Ready(_)) {
+                        cpu.ge.present_snapshot(&mem, fb, stride, fmt, interpolation_enabled)
                     } else {
-                        None
+                        (None, None)
                     };
                     if vulkan.is_some() {
                         scratch_pixels.clear();
@@ -1042,18 +1086,55 @@ fn spawn_emulation_worker(
                     } else {
                         None
                     };
+                    let previews = if show_hud { cpu.ge.item_previews(&mem) } else { Default::default() };
+                    #[cfg(target_os = "android")]
+                    let edge_previews = if show_hud { cpu.ge.item_edge_previews(&mem) } else { Default::default() };
+                    let geometry = if vulkan.is_none() && interpolation_enabled {
+                        cpu.ge.take_geometry_frame(fb, stride, fmt)
+                    } else { recorded };
                     if let Ok(mut guard) = shared.fb.lock() {
                         std::mem::swap(&mut guard.pixels, &mut scratch_pixels);
                         guard.quest = quest;
-                        guard.previews = if show_hud { cpu.ge.item_previews(&mem) } else { Default::default() };
+                        guard.previews = previews;
                         #[cfg(target_os = "android")]
                         {
-                            guard.edge_previews = if show_hud { cpu.ge.item_edge_previews(&mem) } else { Default::default() };
+                            guard.edge_previews = edge_previews;
                             guard.wheel_offset = item_input.offset;
                             guard.wheel_visible = show_hud && cpu.ge.item_hud_visible() && playing;
-                            guard.touch_menu = if playing || in_movie || in_movie_now
+                            guard.touch_menu = if in_movie || in_movie_now
                                 || loading_screen || cpu.osk.request.is_some()
                             {
+                                touch::MenuState::Closed
+                            } else if std::array::from_fn::<u8, 15, _>(|i| {
+                                mem.read_u8(GUEST_TASK_NAME_ADDR + i as u32)
+                            }) == *b"lobby_task.ovl\0"
+                                && playing
+                            {
+                                if cpu.ge.menu_cues.hot_spring {
+                                    guard.wheel_visible = false;
+                                    touch::MenuState::HotSpring
+                                } else {
+                                    match cpu.ge.menu_cues.spring_action {
+                                        Some(psp_hle::mouse_menu::SpringAction::Change) => {
+                                            touch::MenuState::GetChanged
+                                        }
+                                        Some(psp_hle::mouse_menu::SpringAction::Soak) => {
+                                            touch::MenuState::HotSpringEnter
+                                        }
+                                        None if cpu.ge.menu_cues.lobby_circle => {
+                                            let in_hall = std::array::from_fn::<u8, 8, _>(|i| {
+                                                mem.read_u8(0x0a05_5ea0 + i as u32)
+                                            }) == *b"P_v00a01";
+                                            if in_hall {
+                                                touch::MenuState::HallInteract
+                                            } else {
+                                                touch::MenuState::VillageEnter
+                                            }
+                                        }
+                                        None => touch::MenuState::Village,
+                                    }
+                                }
+                            } else if playing {
                                 touch::MenuState::Closed
                             } else if menu == Some(psp_hle::mouse_menu::Menu::Start) {
                                 if cpu.ge.menu_cues.beacon {
@@ -1073,7 +1154,7 @@ fn spawn_emulation_worker(
                         }
                         // Touch actions must work even when a render pass omits the status bar.
                         let sample_weapon = if cfg!(target_os = "android") {
-                            playing && !in_movie_now && cpu.osk.request.is_none()
+                            playing && !cpu.ge.menu_cues.hot_spring && !in_movie_now && cpu.osk.request.is_none()
                         } else {
                             show_hud
                         };
@@ -1086,7 +1167,7 @@ fn spawn_emulation_worker(
                         guard.vulkan = vulkan;
                         guard.size = size;
                         guard.captured = now;
-                        guard.geometry = cpu.ge.take_geometry_frame(fb, stride, fmt);
+                        guard.geometry = geometry;
                         guard.interpolate = !in_movie
                             && !in_movie_now
                             && !memory_stick_screen
@@ -1105,6 +1186,11 @@ fn spawn_emulation_worker(
                     last_publish_at = now;
                 }
 
+                if let Some(profile) = &shared.profile {
+                    let work = work_started.elapsed().saturating_sub(now.duration_since(ready));
+                    let gpu = cpu.ge.profile_gpu_tick();
+                    profile.lock().unwrap().tick(work, gpu, scale_usize, publish_due, last_vulkan_revision.is_some(), cpu.ge.vulkan_enabled());
+                }
                 if adaptive_resolution
                     && !in_movie
                     && !in_movie_now
@@ -1126,6 +1212,9 @@ fn spawn_emulation_worker(
                 }
 
                 if cpu.vblank_wait {
+                    if let Some(hint) = &perf_hint {
+                        hint.report_work(tick_started.elapsed().as_nanos() as i64);
+                    }
                     let interval_us = if in_movie_now {
                         16_667
                     } else if loading_screen {
@@ -1271,7 +1360,11 @@ impl LauncherApp {
 
         let config = LauncherConfig::load();
         #[cfg(target_os = "android")]
-        let config = LauncherConfig { item_hud_percent: config.item_hud_percent.max(75), ..config };
+        let config = {
+            let mut config = LauncherConfig { item_hud_percent: config.item_hud_percent.max(75), ..config };
+            if !LauncherConfig::config_path().exists() { mobile_policy::apply_preset(&mut config); }
+            config
+        };
         let resolved_bindings = ResolvedKeyBindings::from_config(&config.controls);
         let mut app = Self {
             config,
@@ -1652,12 +1745,17 @@ impl LauncherApp {
                         self.status_msg = Some(msg);
                         let scale = self.config.resolution_scale.clamp(1, 8);
                         mem.set_scaled_tracking(scale > 1);
+                        #[cfg(target_os="android")]
+                        { cpu.ge.texture_budget = match platform::TIER.load(Ordering::Relaxed) { 1 => 64, 3 => 192, _ => 128 } * 1024 * 1024; }
                         cpu.ge.set_resolution_scale(scale);
                         let frame_interval_us = self.config.fps_target.emulation_interval_us();
                         let mut shared = RuntimeShared::new(cpu.running, scale, frame_interval_us);
                         shared.direct_vulkan = display.is_some();
+                        if self.config.performance_overlay {
+                            shared.profile = Some(Default::default());
+                        }
                         if dev {
-                            *shared.dev_status.lock().unwrap() = Some("Dev Play - Loading Amatsu at Sacred Pinnacle...");
+                            *shared.dev_status.lock().unwrap() = Some(("Starting game", 0));
                         }
                         shared
                             .item_hud_percent
@@ -1696,6 +1794,8 @@ impl LauncherApp {
                         );
                         let worker = spawn_emulation_worker(cpu, mem, Arc::clone(&shared), dev_save);
                         self.runtime = Some(RuntimeSession {
+                            #[cfg(target_os="android")]
+                            policy: Default::default(),
                             dev,
                             shared,
                             worker: Some(worker),
@@ -1703,6 +1803,7 @@ impl LauncherApp {
                             #[cfg(not(target_os = "android"))]
                             gilrs: controller::init(),
                             last_presented_seq: u64::MAX,
+                            overlay: Default::default(),
                             wheel: Default::default(),
                             quest: None,
                             combat: None,
@@ -1879,6 +1980,12 @@ impl LauncherApp {
         };
 
         let scale = self.config.resolution_scale.clamp(1, 8);
+        #[cfg(target_os="android")]
+        let (scale, fps, divisor) = rt.policy.effective(&self.config, scale);
+        #[cfg(target_os="android")]
+        { rt.presentation.interpolation_divisor = divisor; }
+        #[cfg(not(target_os="android"))]
+        let fps = self.config.fps_target;
         rt.shared.resolution_scale.store(scale, Ordering::Relaxed);
         rt.shared
             .item_hud_percent
@@ -1907,7 +2014,7 @@ impl LauncherApp {
         rt.shared
             .sfx_volume_bits
             .store(self.config.sfx_volume.to_bits(), Ordering::Relaxed);
-        let frame_interval_us = self.config.fps_target.frame_interval_us();
+        let frame_interval_us = fps.frame_interval_us();
         rt.shared.frame_interval_us.store(
             self.config.fps_target.emulation_interval_us(),
             Ordering::Relaxed,
@@ -1915,7 +2022,7 @@ impl LauncherApp {
         let frame_interval =
             (frame_interval_us > 0).then(|| Duration::from_micros(frame_interval_us));
         let interpolation_interval =
-            frame_interval.filter(|_| self.config.fps_target.interpolates());
+            frame_interval.filter(|_| fps.interpolates());
         rt.shared
             .capture_geometry
             .store(interpolation_interval.is_some(), Ordering::Relaxed);
@@ -2042,6 +2149,34 @@ impl LauncherApp {
                 close_requested = true;
             }
 
+            if rt.dev {
+                let status = *rt.shared.dev_status.lock().unwrap();
+                if let Some((stage, frame)) = status {
+                    let running = rt.shared.running.load(Ordering::Relaxed);
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(10, 12, 16)))
+                        .show(ctx, |ui| {
+                            ui.add_space((ui.available_height() * 0.5 - 70.).max(0.));
+                            ui.vertical_centered(|ui| {
+                                ui.heading("Dev Play");
+                                ui.add_space(8.);
+                                ui.label(stage);
+                                if running {
+                                    ui.horizontal(|ui| {
+                                        ui.allocate_space(egui::vec2((ui.available_width() * 0.5 - 65.).max(0.), 0.));
+                                        ui.spinner();
+                                        ui.label(format!("Frame {frame}"));
+                                    });
+                                }
+                                ui.add_space(12.);
+                                let label = if running { "Cancel" } else { "Back to launcher" };
+                                close_requested |= ui.add_sized([156., 44.], egui::Button::new(label)).clicked();
+                            });
+                        });
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    return;
+                }
+            }
             let text_request = rt.shared.text_request.lock().ok().and_then(|r| r.clone());
             #[cfg(not(target_os = "android"))]
             let manual_buttons = if text_request.is_some() {
@@ -2113,14 +2248,22 @@ impl LauncherApp {
                                 rt.touch.set_menu(guard.touch_menu);
                                 rt.wheel.offset = guard.wheel_offset;
                             }
-                            rt.wheel.sync(ctx, &guard.previews);
+                            // Texture creation and uploads can wait on the renderer.
+                            // Release the worker's frame slot before doing either.
+                            let previews = guard.previews.clone();
                             #[cfg(target_os = "android")]
-                            rt.wheel.sync_edges(ctx, &guard.edge_previews);
+                            let edges = guard.edge_previews.clone();
                             #[cfg(target_os = "android")]
-                            if let Some(icon) = &guard.weapon_icon {
+                            let weapon_icon = guard.weapon_icon.clone();
+                            rt.last_presented_seq = guard.seq;
+                            drop(guard);
+                            rt.wheel.sync(ctx, &previews);
+                            #[cfg(target_os = "android")]
+                            rt.wheel.sync_edges(ctx, &edges);
+                            #[cfg(target_os = "android")]
+                            if let Some(icon) = &weapon_icon {
                                 rt.touch.sync_icon(ctx, icon);
                             }
-                            rt.last_presented_seq = guard.seq;
                         }
                         if let Some((img, captured, interpolate, geometry)) = upload {
                             rt.presentation.upload(
@@ -2147,13 +2290,6 @@ impl LauncherApp {
                         }
                     };
                     let rect = egui::Rect::from_center_size(ui.max_rect().center(), size);
-                    if rt.dev {
-                        if let Some(status) = *rt.shared.dev_status.lock().unwrap() {
-                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, status,
-                                egui::FontId::proportional(16.), egui::Color32::WHITE);
-                            return;
-                        }
-                    }
                     #[cfg(not(target_os = "android"))]
                     mouse::viewport(
                         ctx,
@@ -2170,6 +2306,16 @@ impl LauncherApp {
                         now,
                     ) {
                         ctx.request_repaint_after(next);
+                    }
+                    #[cfg(target_os = "android")]
+                    rt.policy.observe(now, rt.presentation.painted, rt.presentation.generated, fps, self.config.adaptive_resolution);
+                    if let Some(profile) = &rt.shared.profile {
+                        let gpu = if rt.presentation.generated {
+                            rt.presentation.profile_gpu_frame()
+                        } else {
+                            None
+                        };
+                        rt.overlay.paint(ui.painter(), rect, profile, rt.presentation.painted, gpu, now, frame_interval);
                     }
                     if let Some(panel) = rt.quest.as_ref().filter(|_| show_overlay && text_request.is_none()) {
                         quest_hud::paint(ui.painter(), rect, panel);
@@ -2294,6 +2440,9 @@ impl LauncherApp {
             let is_running = rt.shared.running.load(Ordering::Relaxed);
             if is_running {
                 match frame_interval {
+                    // The worker wakes the UI for each new source. Interpolation
+                    // and touch events schedule earlier paints when needed.
+                    Some(iv) if cfg!(target_os = "android") => ctx.request_repaint_after(iv),
                     Some(iv) => ctx.request_repaint_after(iv.min(Duration::from_millis(16))),
                     None => ctx.request_repaint_after(Duration::from_millis(8)),
                 }

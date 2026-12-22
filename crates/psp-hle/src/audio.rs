@@ -21,11 +21,11 @@ pub const SCE_AUDIO_ERROR_INVALID_SIZE: u32 = 0x8026_0008;
 /// fast-forward runs never build unbounded latency.
 const MAX_CHANNEL_QUEUE_FRAMES: usize = 8_192;
 
-/// PSP games leave ~12-18 dB of mix headroom below digital full scale; apply clean
-/// makeup gain (+9.5 dB) with a smooth soft-knee limiter above 75% full scale so
-/// desktop and mobile output matches modern loudness without harsh clipping.
-const OUTPUT_MAKEUP_GAIN: f32 = 3.0;
-const SOFT_LIMIT_THRESHOLD: i64 = 24_576;
+/// PSP games leave slight headroom below digital full scale; apply gentle makeup
+/// gain (+3.5 dB) with a high-threshold soft-knee limiter above 87.5% full scale
+/// so BGM and SFX stay clear and un-distorted without harsh clipping.
+const OUTPUT_MAKEUP_GAIN: f32 = 1.5;
+const SOFT_LIMIT_THRESHOLD: i64 = 28_672;
 const SOFT_LIMIT_HEADROOM: i64 = 32_767 - SOFT_LIMIT_THRESHOLD;
 
 #[inline]
@@ -61,6 +61,7 @@ struct PspAudioChannel {
     right_vol: i32,
     role: ChannelRole,
     next_free_tick: u64,
+    last_sample: [i16; 2],
     queue: VecDeque<[i16; 2]>,
 }
 
@@ -74,6 +75,7 @@ impl Default for PspAudioChannel {
             right_vol: PSP_AUDIO_VOLUME_MAX,
             role: ChannelRole::General,
             next_free_tick: 0,
+            last_sample: [0; 2],
             queue: VecDeque::with_capacity(2048),
         }
     }
@@ -198,6 +200,7 @@ impl AudioMixer {
         ch.right_vol = PSP_AUDIO_VOLUME_MAX;
         ch.role = ChannelRole::General;
         ch.next_free_tick = 0;
+        ch.last_sample = [0; 2];
         ch.queue.clear();
         idx as u32
     }
@@ -211,6 +214,7 @@ impl AudioMixer {
             return SCE_AUDIO_ERROR_NOT_INITIALIZED;
         }
         ch.reserved = false;
+        ch.last_sample = [0; 2];
         ch.queue.clear();
         0
     }
@@ -368,6 +372,7 @@ impl AudioMixer {
             for ch in &mut inner.channels {
                 let n = frames.min(ch.queue.len());
                 ch.queue.drain(..n);
+                ch.last_sample = [0; 2];
             }
             out.fill(0);
             return;
@@ -388,15 +393,32 @@ impl AudioMixer {
                 if !ch.reserved {
                     continue;
                 }
-                if let Some([l, r]) = ch.queue.pop_front() {
-                    let gain = match ch.role {
-                        ChannelRole::General => g_general,
-                        ChannelRole::Bgm => g_bgm,
-                        ChannelRole::Sfx => g_sfx,
+                let sample = if let Some(s) = ch.queue.pop_front() {
+                    ch.last_sample = s;
+                    s
+                } else if ch.last_sample[0] != 0 || ch.last_sample[1] != 0 {
+                    // Exponentially decay held sample on brief underrun to avoid hard click/pop steps.
+                    let decay = |v: i16| {
+                        let d = i32::from(v) - (i32::from(v) >> 5);
+                        if d.abs() < 32 {
+                            0
+                        } else {
+                            d as i16
+                        }
                     };
-                    acc_l += (i64::from(l) * gain) >> 16;
-                    acc_r += (i64::from(r) * gain) >> 16;
-                }
+                    let s = [decay(ch.last_sample[0]), decay(ch.last_sample[1])];
+                    ch.last_sample = s;
+                    s
+                } else {
+                    continue;
+                };
+                let gain = match ch.role {
+                    ChannelRole::General => g_general,
+                    ChannelRole::Bgm => g_bgm,
+                    ChannelRole::Sfx => g_sfx,
+                };
+                acc_l += (i64::from(sample[0]) * gain) >> 16;
+                acc_r += (i64::from(sample[1]) * gain) >> 16;
             }
             pair[0] = soft_limit_i16(acc_l);
             pair[1] = soft_limit_i16(acc_r);
@@ -417,6 +439,8 @@ pub struct AudioOutput {
     thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(target_os = "android")]
     _stream: ndk::audio::AudioStream,
+    #[cfg(target_os = "android")]
+    needs_restart: Arc<AtomicBool>,
 }
 
 impl AudioOutput {
@@ -434,6 +458,24 @@ impl AudioOutput {
         {
             let _ = mixer;
             None
+        }
+    }
+
+    /// Reopens the output stream if initial startup failed or the backend reported a disconnect.
+    pub fn ensure_running(slot: &mut Option<Self>, mixer: &Arc<AudioMixer>) {
+        #[cfg(target_os = "android")]
+        {
+            let restart = slot
+                .as_ref()
+                .is_none_or(|out| out.needs_restart.load(Ordering::Acquire));
+            if restart {
+                *slot = None;
+                *slot = Self::start_android(Arc::clone(mixer));
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (slot, mixer);
         }
     }
 
@@ -469,33 +511,61 @@ impl AudioOutput {
     fn start_android(mixer: Arc<AudioMixer>) -> Option<Self> {
         use ndk::audio::{
             AudioCallbackResult, AudioDirection, AudioFormat, AudioPerformanceMode,
-            AudioStreamBuilder,
+            AudioSharingMode, AudioStreamBuilder,
         };
-        let cb_mixer = Arc::clone(&mixer);
-        let stream = AudioStreamBuilder::new()
-            .ok()?
-            .direction(AudioDirection::Output)
-            .format(AudioFormat::PCM_I16)
-            .channel_count(2)
-            .sample_rate(PSP_AUDIO_SAMPLE_RATE as i32)
-            .performance_mode(AudioPerformanceMode::LowLatency)
-            .data_callback(Box::new(move |_stream, data, num_frames| {
-                if !data.is_null() && num_frames > 0 {
-                    let samples = (num_frames as usize) * 2;
-                    let slice =
-                        unsafe { std::slice::from_raw_parts_mut(data as *mut i16, samples) };
-                    cb_mixer.mix_interleaved_i16(slice);
+        // Retry briefly on first boot while Android's audio HAL/focus finishes settling.
+        for attempt in 0..3 {
+            let needs_restart = Arc::new(AtomicBool::new(false));
+            let err_flag = Arc::clone(&needs_restart);
+            let cb_mixer = Arc::clone(&mixer);
+            let opened = AudioStreamBuilder::new().ok().and_then(|builder| {
+                builder
+                    .direction(AudioDirection::Output)
+                    .sharing_mode(AudioSharingMode::Shared)
+                    .format(AudioFormat::PCM_I16)
+                    .channel_count(2)
+                    .sample_rate(PSP_AUDIO_SAMPLE_RATE as i32)
+                    .buffer_capacity_in_frames(8192)
+                    // Use standard AudioFlinger-buffered mode instead of LowLatency so 44.1 kHz
+                    // opens reliably on 48 kHz OEM HALs and avoids burst underrun crackling.
+                    .performance_mode(AudioPerformanceMode::None)
+                    .data_callback(Box::new(move |_stream, data, num_frames| {
+                        if !data.is_null() && num_frames > 0 {
+                            let samples = (num_frames as usize) * 2;
+                            let slice = unsafe {
+                                std::slice::from_raw_parts_mut(data as *mut i16, samples)
+                            };
+                            cb_mixer.mix_interleaved_i16(slice);
+                        }
+                        AudioCallbackResult::Continue
+                    }))
+                    .error_callback(Box::new(move |_stream, _err| {
+                        err_flag.store(true, Ordering::Release);
+                    }))
+                    .open_stream()
+                    .ok()
+            });
+            if let Some(stream) = opened {
+                let cap = stream.buffer_capacity_in_frames().max(2048);
+                let burst = stream.frames_per_burst().max(512);
+                let target_buf = (burst * 4).clamp(2048, cap);
+                let _ = stream.set_buffer_size_in_frames(target_buf);
+                if stream.request_start().is_ok() {
+                    eprintln!("AAudio started (attempt={attempt}, cap={cap}, burst={burst}, target_buf={target_buf})");
+                    mixer.host_attached.store(true, Ordering::Relaxed);
+                    return Some(Self {
+                        mixer,
+                        _stream: stream,
+                        needs_restart,
+                    });
                 }
-                AudioCallbackResult::Continue
-            }))
-            .open_stream()
-            .ok()?;
-        stream.request_start().ok()?;
-        mixer.host_attached.store(true, Ordering::Relaxed);
-        Some(Self {
-            mixer,
-            _stream: stream,
-        })
+            }
+            eprintln!("AAudio open/start attempt {attempt} failed");
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        None
     }
 }
 
@@ -628,18 +698,38 @@ mod tests {
 
         let mut out = vec![0i16; 8];
         mixer.mix_interleaved_i16(&mut out);
-        // With 3.0x makeup gain: ch0 BGM (0.5x*3=1.5x): (1500, 3000), ch1 SFX (1.0x*3=3.0x L, 1.5x R): (1500, 750) -> (3000, 3750)
-        assert_eq!((out[0], out[1]), (3000, 3750));
+        // With 1.5x makeup gain: ch0 BGM (0.5x*1.5=0.75x): (750, 1500), ch1 SFX (1.0x*1.5=1.5x L, 0.75x R): (750, 375) -> (1500, 1875)
+        assert_eq!((out[0], out[1]), (1500, 1875));
         assert_eq!(mixer.release(ch0), 0);
         assert_eq!(mixer.release(ch1), 0);
     }
 
     #[test]
+    fn channel_underrun_decays_smoothly_instead_of_clicking() {
+        let mixer = AudioMixer::new();
+        let ch = mixer.reserve(-1, 64, PSP_AUDIO_FORMAT_STEREO as i32);
+        let mut mem = PspMemory::new();
+        for i in 0..64u32 {
+            mem.write_u16(RAM_BASE + i * 4, 16_000u16);
+            mem.write_u16(RAM_BASE + i * 4 + 2, 16_000u16);
+        }
+        mixer.output_panned(&mem, ch, 0x8000, 0x8000, RAM_BASE, 0, 1);
+        let mut out = vec![0i16; 68 * 2];
+        mixer.mix_interleaved_i16(&mut out);
+        let last_real = out[63 * 2];
+        let first_dry = out[64 * 2];
+        assert!(last_real > 20_000);
+        // Must decay gently instead of jumping straight to 0.
+        assert!(first_dry > last_real / 2 && first_dry < last_real);
+        assert_eq!(mixer.release(ch), 0);
+    }
+
+    #[test]
     fn soft_limiter_prevents_hard_clipping_and_overflow() {
         assert_eq!(soft_limit_i16(10_000), 10_000);
-        assert_eq!(soft_limit_i16(-24_576), -24_576);
+        assert_eq!(soft_limit_i16(-28_672), -28_672);
         let compressed = soft_limit_i16(40_000);
-        assert!(compressed > 24_576 && compressed < 32_767);
+        assert!(compressed > 28_672 && compressed < 32_767);
         let extreme = soft_limit_i16(1_000_000);
         assert!(extreme > compressed);
         assert_eq!(soft_limit_i16(-1_000_000), -extreme);

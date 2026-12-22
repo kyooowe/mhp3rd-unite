@@ -641,6 +641,7 @@ struct PresentationTarget {
 
 /// Draws an intermediate pose on a separate framebuffer and display clock.
 pub struct GeometryPresenter {
+    pipeline_cache: Option<gpu::PipelineCache>,
     scratch: MatchScratch,
     device: gpu::Device,
     queue: gpu::Queue,
@@ -653,6 +654,7 @@ pub struct GeometryPresenter {
     shader: gpu::ShaderModule,
     pipelines: HashMap<PipelineKey, gpu::RenderPipeline>,
     uploaded_pair: u64,
+    timer: Option<super::GpuTimer>,
     readback: Option<ReadbackBuffer>,
     target: Option<PresentationTarget>,
     presentation: Option<PresentationBlitter>,
@@ -695,6 +697,7 @@ impl GeometryPresenter {
         });
         Self {
             scratch: MatchScratch::default(),
+            pipeline_cache: source.pipeline_cache.clone(),
             device: device.clone(),
             queue: source.queue.clone(),
             failed: source.failed.clone(),
@@ -704,8 +707,9 @@ impl GeometryPresenter {
             uniform_binding,
             layout,
             shader: source.shader.clone(),
-            pipelines: HashMap::new(),
+            pipelines: HashMap::default(),
             uploaded_pair: 0,
+            timer: None,
             readback: None,
             target: None,
             presentation: None,
@@ -750,6 +754,7 @@ impl GeometryPresenter {
                     &self.shader,
                     draw.pipeline,
                     true,
+                    self.pipeline_cache.as_ref(),
                 )
             });
         }
@@ -816,6 +821,7 @@ impl GeometryPresenter {
         let mut start = 0;
         for recorded in &frame.passes {
             let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                timestamp_writes: self.timer.as_mut().and_then(super::GpuTimer::writes),
                 color_attachments: &[
                     Some(gpu::RenderPassColorAttachment {
                         view: &target.color,
@@ -877,9 +883,15 @@ impl GeometryPresenter {
                 start = draw.end;
                 previous = Some(draw);
             }
+            drop(pass);
+            if let Some(timer) = &self.timer { timer.resolve_pass(&mut encoder); }
             debug_assert_eq!(start, recorded.vertices_end);
         }
         Some(encoder)
+    }
+
+    pub fn profile_gpu_frame(&mut self) -> Option<f32> {
+        super::GpuTimer::sample(&mut self.timer, &self.device, &self.queue)
     }
 
     pub fn render_frame(

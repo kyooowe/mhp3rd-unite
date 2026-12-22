@@ -181,6 +181,75 @@ const OPTION: [&str; 15] = [
     ".21...321...21.",
     "......321......",
 ];
+const CHANGE: [&str; 15] = [
+    "...............",
+    "...55.....44...",
+    "..55554.44443..",
+    ".5555444433332.",
+    "555544333333322",
+    "554544433332322",
+    ".43.5443332.22.",
+    "....5443332....",
+    "....5443332....",
+    "....5443332....",
+    "....5443332....",
+    "....5443332....",
+    "....4333322....",
+    "....3222221....",
+    "...............",
+];
+const BATH: [&str; 15] = [
+    ".......5.......",
+    "...5..54...5...",
+    "..54..4...54...",
+    "..4....4..4....",
+    "...4..43...4...",
+    "..43..3...43...",
+    "..3.......3....",
+    "...555...444...",
+    ".55.........44.",
+    "54...........43",
+    "544.........432",
+    ".4455544433332.",
+    "..33444443322..",
+    "....3222221....",
+    "...............",
+];
+
+const STAND_UP: [&str; 15] = [
+    "....554........",
+    "...55443.......",
+    "...54433....5..",
+    "....332....554.",
+    "..........55443",
+    "..555444..33222",
+    ".55444332...4..",
+    ".43544332...4..",
+    ".43544332...3..",
+    ".32544321...2..",
+    "....434........",
+    "...54.43.......",
+    "...43.43.......",
+    "..543.443......",
+    "..332.332......",
+];
+const GESTURE: [&str; 15] = [
+    "..........5....",
+    "......5...4..5.",
+    ".......4....4..",
+    "....54.........",
+    "...5543....54..",
+    "...5432....43..",
+    "....32....43...",
+    "..555544443....",
+    ".544443332.....",
+    ".435443........",
+    ".325443........",
+    ".2.5433........",
+    "...43.43.......",
+    "..54...43......",
+    "..32...32......",
+];
 const BEACON: [&str; 15] = [
     "...............",
     "...54.....43...",
@@ -231,6 +300,23 @@ const CANCEL: [&str; 15] = [
     "..32.......11..",
     "...............",
     "...............",
+];
+const ENTER: [&str; 15] = [
+    ".....555543....",
+    "....55443321...",
+    ".........4321..",
+    "...........321.",
+    "....54.....221.",
+    "...554.....221.",
+    "..55555543.221.",
+    ".544444443.221.",
+    "..43333321.221.",
+    "...332.....221.",
+    "....32.....221.",
+    "...........221.",
+    ".........33211.",
+    "....222211111..",
+    ".....222111....",
 ];
 const EXIT: [&str; 15] = [
     "....555543.....",
@@ -571,6 +657,26 @@ pub(super) fn option(p: &Painter, center: Pos2, r: f32) {
     pixel_art(p, center, r * 0.088, &OPTION, false);
 }
 
+pub(super) fn change(p: &Painter, center: Pos2, r: f32) {
+    pixel_art(p, center, r * 0.09, &CHANGE, false);
+}
+
+pub(super) fn bath(p: &Painter, center: Pos2, r: f32) {
+    pixel_art(p, center, r * 0.09, &BATH, false);
+}
+
+pub(super) fn sprint(p: &Painter, center: Pos2, r: f32) {
+    pixel_art(p, center, r * 0.085, &SPRINT, false);
+}
+
+pub(super) fn stand_up(p: &Painter, center: Pos2, r: f32) {
+    pixel_art(p, center, r * 0.09, &STAND_UP, false);
+}
+
+pub(super) fn gesture(p: &Painter, center: Pos2, r: f32) {
+    pixel_art(p, center, r * 0.09, &GESTURE, false);
+}
+
 pub(super) fn beacon(p: &Painter, center: Pos2, r: f32) {
     pixel_art(p, center, r * 0.088, &BEACON, false);
 }
@@ -581,6 +687,14 @@ pub(super) fn confirm(p: &Painter, center: Pos2, r: f32) {
 
 pub(super) fn cancel(p: &Painter, center: Pos2, r: f32) {
     pixel_art(p, center, r * 0.088, &CANCEL, false);
+}
+
+pub(super) fn enter(p: &Painter, center: Pos2, r: f32) {
+    pixel_art(p, center, r * 0.088, &ENTER, false);
+}
+
+pub(super) fn interact(p: &Painter, center: Pos2, r: f32) {
+    pixel_art(p, center, r * 0.088, &INTERACT, false);
 }
 
 pub(super) fn exit(p: &Painter, center: Pos2, r: f32, confirm: bool) {
@@ -850,7 +964,7 @@ mod tests {
             });
             assert!(!output.shapes.is_empty(), "{w:?} logo empty");
         }
-        for draw in [option, beacon, confirm, cancel] {
+        for draw in [option, beacon, confirm, cancel, stand_up, gesture, change, bath, sprint, enter, interact] {
             let output = ctx.run(Default::default(), |ctx| {
                 draw(&ctx.debug_painter(), egui::pos2(40., 40.), 26.);
             });

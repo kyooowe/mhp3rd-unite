@@ -165,6 +165,12 @@ impl PspMemory {
         self.code_epoch
     }
 
+    #[cfg(all(target_arch = "aarch64", any(target_os = "android", target_os = "linux")))]
+    pub(crate) fn clear_code_pages(&mut self) {
+        // The JIT retains a raw pointer to this allocation.
+        self.ram_code_pages.fill(0);
+    }
+
     pub(crate) fn mark_code_page(&mut self, ram_off: usize) {
         if let Some(slot) = self.ram_code_pages.get_mut(ram_off >> 12) {
             *slot = 1;

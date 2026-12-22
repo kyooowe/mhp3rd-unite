@@ -41,9 +41,20 @@ pub struct Rows {
     pub count: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpringAction {
+    Change,
+    Soak,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuCues {
     pub beacon: bool,
+    pub hot_spring: bool,
+    pub spring_action: Option<SpringAction>,
+    spring_candidate: Option<SpringAction>,
+    pub lobby_circle: bool,
+    circle_candidate: bool,
     pub rows: Option<Rows>,
     pub selected: i32,
     pub page_arrows: Option<[i32; 2]>,
@@ -63,6 +74,64 @@ impl MenuCues {
     pub(crate) fn touch_shortcut(
         &mut self, mem: &PspMemory, prim: u32, rect: [f32; 4], uv: [f32; 4],
     ) -> bool {
+        let in_lobby = mem.read_slice(0x0a05_e620, 15) == Some(b"lobby_task.ovl\0");
+        // Both standing actions use Square. Check the hall, ribbon and button
+        // together so unrelated village prompts keep their own controls.
+        if prim == 4 && rect[0] == 0. && rect[1] == 6. && rect[3] == 22.
+            && uv == [53., 112., 54., 128.]
+        {
+            self.circle_candidate = in_lobby && !self.hot_spring;
+            self.spring_candidate = if in_lobby
+                && mem.read_slice(0x0a05_5ea0, 8) == Some(b"P_v00a01")
+            {
+                match rect[2] {
+                    130. => Some(SpringAction::Change),
+                    200. => Some(SpringAction::Soak),
+                    _ => None,
+                }
+            } else { None };
+        }
+        if prim == 6 && rect == [4., 7., 18., 21.] && uv == [174., 1., 188., 15.] {
+            self.spring_action = self.spring_candidate.take();
+        }
+        // Detect Circle (Confirm/Interact/Enter/Exit) prompts in lobby_task.ovl:
+        // either on the top-left ribbon ([129,1,143,15]) or floating near center ([0,0,16,16]).
+        if in_lobby && !self.hot_spring && matches!(prim, 4 | 6) {
+            let circle_uv = matches!(uv, [0., 0., 16., 16.] | [129., 1., 143., 15.]);
+            if circle_uv {
+                if rect == [4., 7., 18., 21.] && self.circle_candidate {
+                    self.lobby_circle = true;
+                    self.circle_candidate = false;
+                } else if rect[0] >= 120. && rect[2] <= 360. && rect[1] >= 40. && rect[3] <= 230. {
+                    self.lobby_circle = true;
+                }
+            }
+        }
+        // The seated lobby prompt has two rows, each 144 guest pixels wide.
+        // Standing and other nearby interactions use a different width.
+        if prim == 4 && rect == [0., 6., 144., 22.] && uv == [53., 112., 54., 128.] {
+            self.hot_spring = mem.read_slice(0x0a05_e620, 15) == Some(b"lobby_task.ovl\0");
+            return self.hot_spring;
+        }
+        if self.hot_spring {
+            let [x, y, right, bottom] = rect;
+            if prim == 4 && (y == 6. || y == 22.) && bottom == y + 16. {
+                return (x == 0. && right == 144. && uv == [53., 112., 54., 128.])
+                    || (x == 144. && right == 152. && uv == [54., 112., 62., 128.])
+                    || (x == 120. && right == 149. && uv == [63., 112., 92., 128.]);
+            }
+            if prim == 6 {
+                let text = (y == 8. && (20.0..=69.0).contains(&x))
+                    || (y == 24. && (62.0..=111.0).contains(&x));
+                return (text && right == x + 6. && bottom == y + 13.
+                    && uv[2] - uv[0] == 14. && uv[3] - uv[1] == 17.)
+                    || (rect == [4., 7., 18., 21.] && uv == [174., 1., 188., 15.])
+                    || (rect == [5., 23., 20., 38.] && uv == [144., 16., 159., 31.])
+                    || (rect == [19., 23., 33., 37.] && uv == [159., 1., 173., 15.])
+                    || (rect == [33., 23., 47., 37.] && uv == [144., 1., 158., 15.])
+                    || (rect == [47., 23., 61., 37.] && uv == [129., 1., 143., 15.]);
+            }
+        }
         if prim == 4 && rect == [312., 255., 326., 271.] && uv == [97., 201., 111., 217.] {
             self.beacon = mem.read_slice(0x0a05_e620, 14) == Some(b"game_task.ovl\0")
                 && active(mem) == Some(Menu::Start);
@@ -225,6 +294,70 @@ mod tests {
         c.observe([247, 37, 256, 55], [148, 98, 157, 116]);
         c.observe([265, 37, 256, 55], [148, 98, 157, 116]);
         assert_eq!(c.grid, Some([0, 0]));
+    }
+
+    #[test]
+    fn standing_spring_actions_require_hall_and_square() {
+        let mut m = PspMemory::default();
+        m.write_bytes(0x0a05_e620, b"lobby_task.ovl\0");
+        for (stage, width, action) in [
+            (b"P_v00a00", 130., None),
+            (b"P_v00a01", 130., Some(SpringAction::Change)),
+            (b"P_v00a01", 200., Some(SpringAction::Soak)),
+            (b"P_v00a01", 137., None),
+        ] {
+            let mut c = MenuCues::default();
+            m.write_bytes(0x0a05_5ea0, stage);
+            assert!(!c.touch_shortcut(&m, 4, [0., 6., width, 22.], [53., 112., 54., 128.]));
+            assert_eq!(c.spring_action, None);
+            assert!(!c.touch_shortcut(&m, 6, [4., 7., 18., 21.], [174., 1., 188., 15.]));
+            assert_eq!(c.spring_action, action);
+        }
+    }
+
+    #[test]
+    fn lobby_circle_detects_ribbon_and_floating_prompts_but_not_seated_strip() {
+        let mut m = PspMemory::default();
+        m.write_bytes(0x0a05_e620, b"lobby_task.ovl\0");
+        let mut c = MenuCues::default();
+        // Top-left Circle ribbon (e.g. Enter Gathering Hall / Exit / Talk).
+        assert!(!c.touch_shortcut(&m, 4, [0., 6., 120., 22.], [53., 112., 54., 128.]));
+        assert!(!c.lobby_circle);
+        assert!(!c.touch_shortcut(&m, 6, [4., 7., 18., 21.], [129., 1., 143., 15.]));
+        assert!(c.lobby_circle);
+
+        // Floating 16x16 Circle prompt near center (e.g. Item Box / NPC).
+        let mut f = MenuCues::default();
+        assert!(!f.touch_shortcut(&m, 6, [259., 137., 275., 153.], [0., 0., 16., 16.]));
+        assert!(f.lobby_circle);
+
+        // Seated hot spring gesture strip must not trigger lobby_circle.
+        let mut s = MenuCues::default();
+        assert!(s.touch_shortcut(&m, 4, [0., 6., 144., 22.], [53., 112., 54., 128.]));
+        assert!(s.hot_spring);
+        assert!(s.touch_shortcut(&m, 6, [47., 23., 61., 37.], [129., 1., 143., 15.]));
+        assert!(!s.lobby_circle);
+    }
+
+    #[test]
+    fn spring_strip_only_hides_the_seated_lobby_prompt() {
+        let mut m = PspMemory::default();
+        let mut c = MenuCues::default();
+        let bg = [53., 112., 54., 128.];
+        let first = [0., 6., 144., 22.];
+        let square = [4., 7., 18., 21.];
+        let tile = [174., 1., 188., 15.];
+        assert!(!c.touch_shortcut(&m, 4, first, bg));
+        m.write_bytes(0x0a05_e620, b"lobby_task.ovl\0");
+        assert!(!c.touch_shortcut(&m, 4, [0., 6., 200., 22.], bg));
+        assert!(!c.touch_shortcut(&m, 6, square, tile));
+        assert!(c.touch_shortcut(&m, 4, first, bg));
+        assert!(c.hot_spring);
+        assert!(c.touch_shortcut(&m, 6, square, tile));
+        assert!(c.touch_shortcut(&m, 4, [0., 22., 144., 38.], bg));
+        assert!(c.touch_shortcut(&m, 6, [62., 24., 68., 37.], [144., 216., 158., 233.]));
+        assert!(c.touch_shortcut(&m, 6, [5., 23., 20., 38.], [144., 16., 159., 31.]));
+        assert!(!c.touch_shortcut(&m, 6, [351., 8., 365., 22.], [18., 168., 32., 182.]));
     }
 
     #[test]

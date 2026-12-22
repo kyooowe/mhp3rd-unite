@@ -251,6 +251,15 @@ fn graphics(app: &mut LauncherApp, ui: &mut Ui) {
     let c = &mut app.config;
     let mut changed = false;
     card(ui, "Display", |ui| {
+        #[cfg(target_os = "android")]
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Use device preset").clicked() {
+                crate::mobile_policy::apply_preset(c);
+                changed = true;
+            }
+            let hz = crate::platform::ACTIVE_HZ.load(std::sync::atomic::Ordering::Relaxed);
+            ui.label(format!("Display {hz} Hz"));
+        });
         ui.horizontal(|ui| {
             changed |= ui
                 .add(
@@ -291,6 +300,14 @@ fn graphics(app: &mut LauncherApp, ui: &mut Ui) {
                 .checkbox(&mut c.adaptive_resolution, "Adaptive resolution")
                 .changed();
             changed |= ui.checkbox(&mut c.vulkan, "Vulkan").changed();
+            changed |= ui.checkbox(&mut c.performance_overlay, "Performance overlay").changed();
+        });
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui.checkbox(&mut c.lightweight_interpolation, "Half-resolution interpolation").changed();
+            changed |= ui.checkbox(&mut c.thermal_scaling, "Thermal scaling").changed();
+        });
+        ui.add_enabled_ui(c.vulkan, |ui| {
+            changed |= ui.checkbox(&mut c.direct_vulkan, "Direct Vulkan display (restart app)").changed();
         });
         ui.collapsing(
             if c.fps_target.frame_interval_us() < 8333 {

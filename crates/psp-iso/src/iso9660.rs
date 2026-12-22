@@ -27,7 +27,57 @@ pub struct IsoEntry {
     pub is_dir: bool,
 }
 
+// Hint only after sequential reads, at most once per 256 KiB. Android
+// populates its reclaimable page cache without a second userspace copy.
+#[derive(Default)]
+struct ReadAhead {
+    #[cfg(any(test, target_os = "android"))]
+    next: Option<u64>,
+    #[cfg(any(test, target_os = "android"))]
+    until: u64,
+}
+
+impl ReadAhead {
+    #[cfg(any(test, target_os = "android"))]
+    fn advance(&mut self, offset: u64, len: usize) -> Option<u64> {
+        let end = offset.saturating_add(len as u64);
+        if self.next.replace(end) != Some(offset) {
+            self.until = 0;
+            return None;
+        }
+        if len == 0 || end < self.until { return None; }
+        self.until = end.saturating_add(256 * 1024);
+        Some(end)
+    }
+
+    fn hint(&mut self, _file: &File, _offset: u64, _len: usize) {
+        #[cfg(target_os = "android")]
+        if let Some(start) = self.advance(_offset, _len) {
+            use std::os::fd::AsRawFd;
+            extern "C" {
+                fn posix_fadvise64(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+            }
+            const POSIX_FADV_WILLNEED: i32 = 3;
+            // SAFETY: borrowed descriptor remains open through this advisory call.
+            unsafe { posix_fadvise64(_file.as_raw_fd(), start as i64, 256 * 1024, POSIX_FADV_WILLNEED); }
+        }
+    }
+}
+
+#[test]
+fn prefetch_skips_random_and_overlapping_reads() {
+    let mut p = ReadAhead::default();
+    assert_eq!(p.advance(0, 2048), None);
+    assert_eq!(p.advance(2048, 2048), Some(4096));
+    assert_eq!(p.advance(4096, 2048), None);
+    assert_eq!(p.advance(900000, 2048), None);
+    assert_eq!(p.advance(902048, 2048), Some(904096));
+}
+
 struct CsoSource {
+    ahead: ReadAhead,
+    compressed: Vec<u8>,
+    decoded: Vec<u8>,
     file: File,
     block_size: u32,
     total_bytes: u64,
@@ -65,6 +115,9 @@ impl CsoSource {
 
         Ok(Self {
             file,
+            ahead: ReadAhead::default(),
+            compressed: Vec::new(),
+            decoded: Vec::new(),
             block_size,
             total_bytes,
             align,
@@ -97,7 +150,7 @@ impl CsoSource {
         Ok(())
     }
 
-    fn read_block(&mut self, idx: usize) -> Result<Vec<u8>, IsoError> {
+    fn read_block(&mut self, idx: usize) -> Result<&[u8], IsoError> {
         if idx + 1 >= self.indices.len() {
             return Err(IsoError::InvalidFormat("CSO block index out of range".into()));
         }
@@ -111,32 +164,36 @@ impl CsoSource {
         let read_len = end.saturating_sub(start) as usize;
 
         self.file.seek(SeekFrom::Start(start))?;
-        let mut buf = vec![0u8; read_len.max(self.block_size as usize)];
+        let buf = &mut self.compressed;
+        buf.resize(read_len.max(self.block_size as usize), 0);
         self.file.read_exact(&mut buf[..read_len])?;
+        self.ahead.hint(&self.file, start, read_len);
 
         if uncompressed {
             buf.truncate(self.block_size as usize);
             Ok(buf)
         } else {
             let mut dec = DeflateDecoder::new(&buf[..read_len]);
-            let mut out = vec![0u8; self.block_size as usize];
-            dec.read_exact(&mut out)?;
+            let out = &mut self.decoded;
+            out.resize(self.block_size as usize, 0);
+            dec.read_exact(out)?;
             Ok(out)
         }
     }
 }
 
 enum DiscSource {
-    Iso(File),
+    Iso(File, ReadAhead),
     Cso(CsoSource),
 }
 
 impl DiscSource {
     fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), IsoError> {
         match self {
-            DiscSource::Iso(f) => {
+            DiscSource::Iso(f, ahead) => {
                 f.seek(SeekFrom::Start(offset))?;
                 f.read_exact(out)?;
+                ahead.hint(f, offset, out.len());
                 Ok(())
             }
             DiscSource::Cso(cso) => cso.read_at(offset, out),
@@ -162,7 +219,7 @@ impl IsoReader {
         let mut source = if is_cso {
             DiscSource::Cso(CsoSource::open(file)?)
         } else {
-            DiscSource::Iso(file)
+            DiscSource::Iso(file, ReadAhead::default())
         };
 
         // Primary Volume Descriptor at sector 16

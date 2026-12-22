@@ -27,7 +27,7 @@ pub fn run_frame(cpu: &mut CpuState, mem: &mut PspMemory, max_steps: usize) -> u
             fire_due_vtimers(cpu, mem);
             continue;
         }
-        let ran = crate::jit_x64::run_chunk(cpu, mem, chunk);
+        let ran = crate::cpu::jit_backend::run_chunk(cpu, mem, chunk);
         steps += ran;
         fire_due_vtimers(cpu, mem);
         if cpu.running

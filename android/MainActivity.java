@@ -19,8 +19,70 @@ public final class MainActivity extends NativeActivity {
     private static native void finishRequest(int result);
     private static final int DISC = 1, ELF = 2, IMPORT = 3, EXPORT = 4;
     private final Handler handler = new Handler();
+    private static native int displayPolicy(int refresh, int maxRefresh, int thermal, int tier);
+    private android.view.Surface gameSurface;
+    private int requestedHz = -1;
+    private int tier;
+    private long nextDisplayPoll;
+
+    @Override protected void onCreate(android.os.Bundle state) {
+        android.app.ActivityManager manager = getSystemService(android.app.ActivityManager.class);
+        android.app.ActivityManager.MemoryInfo info = new android.app.ActivityManager.MemoryInfo();
+        manager.getMemoryInfo(info);
+        String chip = (android.os.Build.VERSION.SDK_INT >= 31 ? android.os.Build.SOC_MODEL
+                : android.os.Build.HARDWARE).toUpperCase(java.util.Locale.ROOT);
+        tier = manager.isLowRamDevice() || info.totalMem < (4L << 30)
+                || chip.matches(".*(SM4[0-9]{3}|SM6[0-9]{3}|SDM6[0-9]{2}).*") ? 1
+                : chip.matches(".*(SM8[0-9]{3}).*") && info.totalMem >= (6L << 30) ? 3 : 2;
+        updateDisplay();
+        super.onCreate(state);
+    }
+
+    @Override public void surfaceCreated(android.view.SurfaceHolder holder) {
+        super.surfaceCreated(holder);
+        gameSurface = holder.getSurface();
+        requestedHz = -1;
+    }
+
+    @Override public void surfaceDestroyed(android.view.SurfaceHolder holder) {
+        gameSurface = null;
+        super.surfaceDestroyed(holder);
+    }
+
+    private void updateDisplay() {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now < nextDisplayPoll && requestedHz >= 0) return;
+        nextDisplayPoll = now + 750;
+        android.view.Display display = getWindowManager().getDefaultDisplay();
+        int hz = Math.round(display.getRefreshRate());
+        int max = hz;
+        android.view.Display.Mode current = display.getMode();
+        for (android.view.Display.Mode mode : display.getSupportedModes()) {
+            if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                    && mode.getPhysicalHeight() == current.getPhysicalHeight())
+                max = Math.max(max, Math.round(mode.getRefreshRate()));
+        }
+        int thermal = android.os.Build.VERSION.SDK_INT >= 29
+                ? getSystemService(android.os.PowerManager.class).getCurrentThermalStatus() : 0;
+        int target = displayPolicy(hz, max, thermal, tier);
+        if (target == requestedHz || gameSurface == null || !gameSurface.isValid()) return;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                gameSurface.setFrameRate(target, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+            } else {
+                android.view.WindowManager.LayoutParams params = getWindow().getAttributes();
+                params.preferredRefreshRate = target;
+                getWindow().setAttributes(params);
+            }
+            requestedHz = target;
+        } catch (IllegalArgumentException | IllegalStateException ignored) {
+            // The surface may have been replaced during resume.
+        }
+    }
+
     private final Runnable picker = new Runnable() {
         public void run() {
+            updateDisplay();
             int op = nextRequest();
             if (op > 0) {
                 Intent intent = new Intent(op <= ELF ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT_TREE);

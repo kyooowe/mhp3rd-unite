@@ -8,6 +8,11 @@ use crate::ge::GeState;
 use crate::memory::{PspMemory, VRAM_BASE};
 use crate::nid;
 
+#[cfg(all(target_arch = "aarch64", any(target_os = "android", target_os = "linux")))]
+pub(crate) use crate::jit_a64 as jit_backend;
+#[cfg(not(all(target_arch = "aarch64", any(target_os = "android", target_os = "linux"))))]
+pub(crate) use crate::jit_x64 as jit_backend;
+
 pub type RecompiledFn = fn(&mut CpuState, &mut PspMemory);
 
 pub const RETURN_SENTINEL: u32 = 0xFFFF_FFF0;
@@ -82,6 +87,7 @@ pub struct OpenFile {
     pub last_async_res: i64,
 }
 
+#[repr(C, align(16))]
 pub struct CpuState {
     pub gpr: [u32; 32],
     pub fpr: [f32; 32],
@@ -144,7 +150,7 @@ pub struct CpuState {
     pub hle_logs: Vec<String>,
     pub logging_enabled: bool,
     pub insn_cache: Vec<(u32, u32, allegrex::decode::Insn)>,
-    pub(crate) jit: Option<Box<crate::jit_x64::JitCache>>,
+    pub(crate) jit: Option<Box<jit_backend::JitCache>>,
 }
 
 impl Default for CpuState {

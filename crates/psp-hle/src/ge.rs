@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::memory::{PspMemory, VRAM_BASE};
 
@@ -84,7 +84,7 @@ struct UpscaledTexture {
     scale: u32,
     width: u32,
     height: u32,
-    pixels: Vec<u32>,
+    pixels: std::sync::Arc<Vec<u32>>,
     last_used: u64,
 }
 
@@ -144,7 +144,7 @@ pub struct WeaponIcon {
 pub struct GeState {
     pub weapon_icon: Option<std::sync::Arc<WeaponIcon>>,
     weapon_icon_uv: Option<[f32; 2]>,
-    vulkan: Option<vulkan_raster::VulkanRaster>,
+    vulkan: Option<vulkan_raster::AsyncVulkan>,
     pub base_addr: u32,
     pub offset_addr: u32,
     pub vaddr: u32,
@@ -263,14 +263,17 @@ pub struct GeState {
     upscaled_textures: Vec<UpscaledTexture>,
     upscale_lru_tick: u64,
     tex_bytes_used: usize,
-    tex_addr_index: HashMap<u32, Vec<usize>>,
-    tex_rewrites: HashMap<(u32, u32, u32, u32), u8>,
-    list_tex_cache: HashMap<TextureCacheKey, Option<usize>>,
+    pub texture_budget: usize,
+    tex_addr_index: rustc_hash::FxHashMap<u32, Vec<usize>>,
+    tex_rewrites: rustc_hash::FxHashMap<(u32, u32, u32, u32), u8>,
+    list_tex_cache: rustc_hash::FxHashMap<TextureCacheKey, Option<usize>>,
     in_execute_list: bool,
     synced_surfaces: HashSet<(u32, u32, u32)>,
     scratch_row: Vec<u32>,
     scratch_cov: Vec<bool>,
     scratch_verts: Vec<Vertex3D>,
+    scratch_queued: Vec<bool>,
+    scratch_tex_remap: Vec<Option<usize>>,
     queued_target: Option<((u32, u32, u32), (u32, u32))>,
     queued_batches: Vec<Draw3DState>,
     queued_tris: Vec<QueuedTriangle>,
@@ -386,13 +389,13 @@ impl GeState {
             non_through_prim_count: 0,
             skip_render: false,
             pixels_written: 0,
-            callbacks: HashMap::new(),
+            callbacks: HashMap::default(),
             next_cbid: 1,
             vulkan: None,
             resolution_scale: 1,
             buffered_rendering: false,
-            scaled_surfaces: HashMap::new(),
-            scaled_depths: HashMap::new(),
+            scaled_surfaces: HashMap::default(),
+            scaled_depths: HashMap::default(),
             opaque_sprites: Vec::new(),
             confirmation_cues: None,
             keyboard_prompts: None,
@@ -415,14 +418,17 @@ impl GeState {
             upscaled_textures: Vec::new(),
             upscale_lru_tick: 0,
             tex_bytes_used: 0,
-            tex_addr_index: HashMap::new(),
-            tex_rewrites: HashMap::new(),
-            list_tex_cache: HashMap::new(),
+            texture_budget: 256 * 1024 * 1024,
+            tex_addr_index: rustc_hash::FxHashMap::default(),
+            tex_rewrites: rustc_hash::FxHashMap::default(),
+            list_tex_cache: rustc_hash::FxHashMap::default(),
             in_execute_list: false,
-            synced_surfaces: HashSet::new(),
+            synced_surfaces: HashSet::default(),
             scratch_row: Vec::new(),
             scratch_cov: Vec::new(),
             scratch_verts: Vec::new(),
+            scratch_queued: Vec::new(),
+            scratch_tex_remap: Vec::new(),
             queued_target: None,
             queued_batches: Vec::new(),
             queued_tris: Vec::new(),
@@ -838,7 +844,7 @@ impl GeState {
 
     pub fn enable_vulkan(&mut self) -> Result<String, String> {
         let (renderer, adapter) = vulkan_raster::VulkanRaster::new()?;
-        self.vulkan = Some(renderer);
+        self.vulkan = Some(vulkan_raster::AsyncVulkan::spawn(renderer));
         Ok(adapter)
     }
 
@@ -847,8 +853,14 @@ impl GeState {
         device: wgpu::Device,
         queue: wgpu::Queue,
     ) -> Result<(), String> {
-        self.vulkan = Some(vulkan_raster::VulkanRaster::on_device(device, queue)?);
+        let renderer = vulkan_raster::VulkanRaster::on_device(device, queue)?;
+        self.vulkan = Some(vulkan_raster::AsyncVulkan::spawn(renderer));
         Ok(())
+    }
+
+    /// Sample all guest raster passes in one worker tick, asynchronously.
+    pub fn profile_gpu_tick(&mut self) -> Option<f32> {
+        self.vulkan.as_mut()?.profile_tick()
     }
 
     pub fn vulkan_enabled(&self) -> bool {
@@ -856,7 +868,7 @@ impl GeState {
     }
 
     pub fn geometry_presenter(&self) -> Option<GeometryPresenter> {
-        self.vulkan.as_ref().map(|gpu| gpu.geometry_presenter())
+        self.vulkan.as_ref()?.geometry_presenter()
     }
 
     pub fn capture_geometry(&mut self, enabled: bool) {
@@ -885,6 +897,11 @@ impl GeState {
         self.vulkan
             .as_ref()
             .is_some_and(|gpu| gpu.has_loading_frame((fb & 0x1fff_ffff, stride, format)))
+    }
+
+    pub fn inspect_frame(&self, fb: u32, stride: u32, fmt: u32) -> (VulkanFrameStatus, bool) {
+        self.vulkan.as_ref().map_or((VulkanFrameStatus::Unavailable, false),
+            |gpu| gpu.inspect((fb & 0x1fff_ffff, stride, fmt)))
     }
 
     pub fn vulkan_frame_status(&self, fb: u32, stride: u32, format: u32) -> VulkanFrameStatus {
@@ -1020,14 +1037,20 @@ impl GeState {
         stride: u32,
         fmt: u32,
     ) -> Option<std::sync::Arc<VulkanFrame>> {
+        self.present_snapshot(mem, fb, stride, fmt, false).0
+    }
+
+    pub fn present_snapshot(&mut self, mem: &PspMemory, fb: u32, stride: u32, fmt: u32, geometry: bool)
+        -> (Option<std::sync::Arc<VulkanFrame>>, Option<GeometryFrame>)
+    {
         if !self.buffered_rendering || self.vulkan.is_none() {
-            return None;
+            return (None, None);
         }
         self.flush_queued_3d();
         let key = (fb & 0x1fff_ffff, stride, fmt);
         self.synced_surfaces.remove(&key);
         self.sync_scaled_surface(mem, fb, stride, fmt);
-        self.vulkan.as_mut()?.present_color(key)
+        self.vulkan.as_mut().unwrap().present_color(key, geometry)
     }
 
     pub fn execute_list(&mut self, mem: &mut PspMemory, list_addr: u32, stall_addr: u32) -> Option<String> {
@@ -1318,8 +1341,8 @@ impl GeState {
                     self.synced_surfaces
                         .retain(|other| self.scaled_surfaces.contains_key(other));
                     if let Some(gpu) = self.vulkan.as_mut() {
-                        let remaining = &self.scaled_surfaces;
-                        gpu.retain_color_targets(|other| remaining.contains_key(other));
+                        let keep: Vec<_> = self.scaled_surfaces.keys().copied().collect();
+                        gpu.retain_color_targets(keep);
                     }
                 }
             }
@@ -1433,18 +1456,18 @@ impl GeState {
             self.iaddr = self.iaddr.wrapping_add((count * idx_fmt as usize) as u32);
         }
         let textured = self.tex_enable && tex_size > 0 && self.tex_addr != 0;
-        // Filter before either rasterizer, after consuming the vertex stream.
-        // Only the quest menu's specific bottom ribbon starts this sequence.
+        // Consume the vertex stream before suppressing mobile shortcut ribbons.
         if self.touch_menu && through && textured && !self.clear_mode
             && (self.tex_width, self.tex_height, self.tex_format) == (256, 256, 4)
-            && ((prim_type == 4 && count == 4)
-                || (self.menu_cues.beacon && prim_type == 6 && count == 2))
+            && ((prim_type == 4 && count == 4) || (prim_type == 6 && count == 2))
         {
             let a = vertex_address(mem, 0);
             let b = vertex_address(mem, count - 1);
             let (x, y, _) = read_pos_3d(mem, a + pos_off as u32, pos_fmt, true);
-            if y >= 255. && x >= 312. {
-                let (right, bottom, _) = read_pos_3d(mem, b + pos_off as u32, pos_fmt, true);
+            let (right, bottom, _) = read_pos_3d(mem, b + pos_off as u32, pos_fmt, true);
+            let in_shortcut_zone = (y >= 255. && x >= 312.) || (y <= 24. && x <= 144.);
+            let in_center_zone = x >= 120. && right <= 360. && y >= 40. && bottom <= 230.;
+            if in_shortcut_zone || (!self.menu_cues.hot_spring && in_center_zone) {
                 let (u, v) = read_uv(mem, a + tex_off as u32, tex_fmt);
                 let (u1, v1) = read_uv(mem, b + tex_off as u32, tex_fmt);
                 if self.menu_cues.touch_shortcut(mem, prim_type, [x, y, right, bottom], [u, v, u1, v1]) {
@@ -2465,23 +2488,66 @@ impl GeState {
             let tex_v_add = self.tex_offset[1] * self.tex_height as f32;
             let default_col =
                 (self.material_alpha << 24) | (self.material_ambient & 0x00FF_FFFF);
+            let light_cache = needs_lighting.then(|| self.build_draw_light_cache());
+            let (vp_zscale, vp_zoffset) = if self.vp_zscale != 0.0 || self.vp_zoffset != 0.0 {
+                (self.vp_zscale, self.vp_zoffset)
+            } else {
+                (32767.5, 32767.5)
+            };
+            let vp_ox = self.vp_xoffset - self.offset_x;
+            let vp_oy = self.vp_yoffset - self.offset_y;
+            let min_zf = self.min_z as f32;
+            let max_zf = self.max_z as f32;
+            let skin_nrm = needs_lighting && nrm_size > 0;
+            let idx_slice = match idx_fmt {
+                1 => mem.read_slice(index_base, count),
+                2 => mem.read_slice(index_base, count * 2),
+                _ => None,
+            };
+            let stride_u32 = stride as u32;
+            let vbuf_slice = if idx_fmt == 0 {
+                mem.read_slice(vertex_base, count * stride)
+            } else {
+                None
+            };
             for i in 0..count {
-                let va = vertex_address(mem, i);
-                let (mut px, mut py, mut pz) =
-                    read_pos_3d(mem, va.wrapping_add(pos_off as u32), pos_fmt, through);
+                let vslice = if let Some(vbuf) = vbuf_slice {
+                    let s = i * stride;
+                    Some(&vbuf[s..s + stride])
+                } else {
+                    let va = if let Some(idx_bytes) = idx_slice {
+                        let index = if idx_fmt == 1 {
+                            idx_bytes[i] as u32
+                        } else {
+                            u16::from_le_bytes([idx_bytes[i * 2], idx_bytes[i * 2 + 1]]) as u32
+                        };
+                        vertex_base.wrapping_add(index.wrapping_mul(stride_u32))
+                    } else {
+                        vertex_address(mem, i)
+                    };
+                    mem.read_slice(va, stride)
+                };
+                let va = if vslice.is_none() {
+                    vertex_address(mem, i)
+                } else {
+                    0
+                };
+                let (mut px, mut py, mut pz) = if let Some(vb) = vslice {
+                    read_pos_3d_slice(&vb[pos_off..], pos_fmt, through)
+                } else {
+                    read_pos_3d(mem, va.wrapping_add(pos_off as u32), pos_fmt, through)
+                };
                 let (sx, sy, sz, inv_w, col) = if through {
                     let vcol = if col_size > 0 {
-                        read_color(mem, va.wrapping_add(col_off as u32), col_fmt)
+                        if let Some(vb) = vslice {
+                            read_color_slice(&vb[col_off..], col_fmt)
+                        } else {
+                            read_color(mem, va.wrapping_add(col_off as u32), col_fmt)
+                        }
                     } else {
                         default_col
                     };
-                    (
-                        px,
-                        py,
-                        pz.clamp(self.min_z as f32, self.max_z as f32),
-                        1.0,
-                        vcol,
-                    )
+                    (px, py, pz.clamp(min_zf, max_zf), 1.0, vcol)
                 } else {
                     px *= pos_scale;
                     py *= pos_scale;
@@ -2489,8 +2555,12 @@ impl GeState {
                     let mut nx = 0.0f32;
                     let mut ny = 0.0f32;
                     let mut nz = 1.0f32;
-                    if needs_lighting && nrm_size > 0 {
-                        (nx, ny, nz) = read_normal(mem, va.wrapping_add(nrm_off as u32), nrm_fmt);
+                    if skin_nrm {
+                        (nx, ny, nz) = if let Some(vb) = vslice {
+                            read_normal_slice(&vb[nrm_off..], nrm_fmt)
+                        } else {
+                            read_normal(mem, va.wrapping_add(nrm_off as u32), nrm_fmt)
+                        };
                     }
                     if self.reverse_normal {
                         nx = -nx;
@@ -2498,79 +2568,101 @@ impl GeState {
                         nz = -nz;
                     }
                     if weight_count != 0 {
-                        let mut skinned = [0.0; 3];
-                        let mut skinned_nrm = [0.0; 3];
+                        let mut skinned = [0.0f32; 3];
+                        let mut skinned_nrm = [0.0f32; 3];
                         for bone in 0..weight_count {
-                            let addr = va.wrapping_add((bone * weight_size) as u32);
-                            let weight = match weight_fmt {
-                                1 => mem.read_u8(addr) as f32 / 128.0,
-                                2 => mem.read_u16(addr) as f32 / 32768.0,
-                                _ => f32::from_bits(mem.read_u32(addr)),
-                            };
-                            let m = &self.bone_mtx[bone];
-                            for axis in 0..3 {
-                                skinned[axis] += weight
-                                    * (m[axis] * px
-                                        + m[4 + axis] * py
-                                        + m[8 + axis] * pz
-                                        + m[12 + axis]);
-                                if needs_lighting && nrm_size > 0 {
-                                    skinned_nrm[axis] += weight
-                                        * (m[axis] * nx + m[4 + axis] * ny + m[8 + axis] * nz);
+                            let weight = if let Some(vb) = vslice {
+                                read_weight_slice(&vb[bone * weight_size..], weight_fmt)
+                            } else {
+                                let addr = va.wrapping_add((bone * weight_size) as u32);
+                                match weight_fmt {
+                                    1 => mem.read_u8(addr) as f32 * (1.0 / 128.0),
+                                    2 => mem.read_u16(addr) as f32 * (1.0 / 32768.0),
+                                    _ => f32::from_bits(mem.read_u32(addr)),
                                 }
+                            };
+                            if weight == 0.0 {
+                                continue;
+                            }
+                            let m = &self.bone_mtx[bone];
+                            skinned[0] += weight
+                                * (m[0] * px + m[4] * py + m[8] * pz + m[12]);
+                            skinned[1] += weight
+                                * (m[1] * px + m[5] * py + m[9] * pz + m[13]);
+                            skinned[2] += weight
+                                * (m[2] * px + m[6] * py + m[10] * pz + m[14]);
+                            if skin_nrm {
+                                skinned_nrm[0] +=
+                                    weight * (m[0] * nx + m[4] * ny + m[8] * nz);
+                                skinned_nrm[1] +=
+                                    weight * (m[1] * nx + m[5] * ny + m[9] * nz);
+                                skinned_nrm[2] +=
+                                    weight * (m[2] * nx + m[6] * ny + m[10] * nz);
                             }
                         }
                         [px, py, pz] = skinned;
-                        if needs_lighting && nrm_size > 0 {
+                        if skin_nrm {
                             [nx, ny, nz] = skinned_nrm;
                         }
                     }
                     let vcol = if col_size > 0 {
-                        Some(read_color(mem, va.wrapping_add(col_off as u32), col_fmt))
+                        Some(if let Some(vb) = vslice {
+                            read_color_slice(&vb[col_off..], col_fmt)
+                        } else {
+                            read_color(mem, va.wrapping_add(col_off as u32), col_fmt)
+                        })
                     } else {
                         None
                     };
-                    if needs_lighting {
+                    if let Some(lc) = &light_cache {
+                        let wm = &self.world_mtx;
                         let world_pos = [
-                            self.world_mtx[0] * px
-                                + self.world_mtx[4] * py
-                                + self.world_mtx[8] * pz
-                                + self.world_mtx[12],
-                            self.world_mtx[1] * px
-                                + self.world_mtx[5] * py
-                                + self.world_mtx[9] * pz
-                                + self.world_mtx[13],
-                            self.world_mtx[2] * px
-                                + self.world_mtx[6] * py
-                                + self.world_mtx[10] * pz
-                                + self.world_mtx[14],
+                            wm[0] * px + wm[4] * py + wm[8] * pz + wm[12],
+                            wm[1] * px + wm[5] * py + wm[9] * pz + wm[13],
+                            wm[2] * px + wm[6] * py + wm[10] * pz + wm[14],
                         ];
-                        let mut world_nrm = [0.0f32, 0.0, 1.0];
-                        let wnx = self.world_mtx[0] * nx
-                            + self.world_mtx[4] * ny
-                            + self.world_mtx[8] * nz;
-                        let wny = self.world_mtx[1] * nx
-                            + self.world_mtx[5] * ny
-                            + self.world_mtx[9] * nz;
-                        let wnz = self.world_mtx[2] * nx
-                            + self.world_mtx[6] * ny
-                            + self.world_mtx[10] * nz;
-                        let len = (wnx * wnx + wny * wny + wnz * wnz).sqrt();
-                        if len > 1e-6 {
-                            world_nrm = [wnx / len, wny / len, wnz / len];
-                        }
-                        let (sx, sy, sz, inv_w) =
-                            self.project_clip_vertex(vp_mtx.as_ref().unwrap(), world_pos);
-                        let col = self.compute_lit_color(vcol, world_pos, world_nrm);
+                        let wnx = wm[0] * nx + wm[4] * ny + wm[8] * nz;
+                        let wny = wm[1] * nx + wm[5] * ny + wm[9] * nz;
+                        let wnz = wm[2] * nx + wm[6] * ny + wm[10] * nz;
+                        let len_sq = wnx * wnx + wny * wny + wnz * wnz;
+                        let world_nrm = if len_sq > 1e-12 {
+                            let inv_len = 1.0 / len_sq.sqrt();
+                            [wnx * inv_len, wny * inv_len, wnz * inv_len]
+                        } else {
+                            [0.0, 0.0, 1.0]
+                        };
+                        let (sx, sy, sz, inv_w) = self.project_clip_vertex_fast(
+                            vp_mtx.as_ref().unwrap(),
+                            world_pos,
+                            vp_ox,
+                            vp_oy,
+                            vp_zscale,
+                            vp_zoffset,
+                            min_zf,
+                            max_zf,
+                        );
+                        let col = lc.shade(vcol, world_pos, world_nrm);
                         (sx, sy, sz, inv_w, col)
                     } else {
-                        let (sx, sy, sz, inv_w) =
-                            self.project_clip_vertex(mvp_mtx.as_ref().unwrap(), [px, py, pz]);
+                        let (sx, sy, sz, inv_w) = self.project_clip_vertex_fast(
+                            mvp_mtx.as_ref().unwrap(),
+                            [px, py, pz],
+                            vp_ox,
+                            vp_oy,
+                            vp_zscale,
+                            vp_zoffset,
+                            min_zf,
+                            max_zf,
+                        );
                         (sx, sy, sz, inv_w, vcol.unwrap_or(default_col))
                     }
                 };
                 let (u, v) = if tex_size > 0 {
-                    let (ru, rv) = read_uv(mem, va.wrapping_add(tex_off as u32), tex_fmt);
+                    let (ru, rv) = if let Some(vb) = vslice {
+                        read_uv_slice(&vb[tex_off..], tex_fmt)
+                    } else {
+                        read_uv(mem, va.wrapping_add(tex_off as u32), tex_fmt)
+                    };
                     if through {
                         (ru, rv)
                     } else {
@@ -2728,7 +2820,7 @@ impl GeState {
                     };
                     let motion_key = if !through && capturing {
                         use std::hash::{Hash, Hasher};
-                        let mut hash = std::collections::hash_map::DefaultHasher::new();
+                        let mut hash = rustc_hash::FxHasher::default();
                         (
                             vertex_base,
                             if idx_fmt == 0 { 0 } else { index_base },
@@ -2841,6 +2933,95 @@ impl GeState {
         [x, y, right.saturating_sub(x), bottom.saturating_sub(y)]
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn project_clip_vertex_fast(
+        &self,
+        mtx: &[f32; 16],
+        [px, py, pz]: [f32; 3],
+        vp_ox: f32,
+        vp_oy: f32,
+        vp_zscale: f32,
+        vp_zoffset: f32,
+        min_z: f32,
+        max_z: f32,
+    ) -> (f32, f32, f32, f32) {
+        let cx = mtx[0] * px + mtx[4] * py + mtx[8] * pz + mtx[12];
+        let cy = mtx[1] * px + mtx[5] * py + mtx[9] * pz + mtx[13];
+        let cz = mtx[2] * px + mtx[6] * py + mtx[10] * pz + mtx[14];
+        let cw = mtx[3] * px + mtx[7] * py + mtx[11] * pz + mtx[15];
+
+        let inv_w = if cw > 1e-6 {
+            1.0 / cw
+        } else if cw >= -1e-6 {
+            1.0
+        } else {
+            return (0.0, 0.0, 0.0, -1.0);
+        };
+        let sx = (cx * inv_w) * self.vp_xscale + vp_ox;
+        let sy = (cy * inv_w) * self.vp_yscale + vp_oy;
+        let sz = ((cz * inv_w) * vp_zscale + vp_zoffset).clamp(min_z, max_z);
+        (sx, sy, sz, inv_w)
+    }
+
+    #[inline]
+    fn build_draw_light_cache(&self) -> DrawLightCache {
+        const INV_255: f32 = 1.0 / 255.0;
+        let unpack = |c: u32| -> [f32; 3] {
+            [
+                (c & 0xFF) as f32 * INV_255,
+                ((c >> 8) & 0xFF) as f32 * INV_255,
+                ((c >> 16) & 0xFF) as f32 * INV_255,
+            ]
+        };
+        let mut total_amb = unpack(self.ambient_color);
+        let emissive = unpack(self.material_emissive);
+        let mut lights = [PrecompLight::default(); 4];
+        let mut active_count = 0usize;
+        for i in 0..4 {
+            if !self.light_enable[i] {
+                continue;
+            }
+            let la = unpack(self.light_ambient[i]);
+            total_amb[0] += la[0];
+            total_amb[1] += la[1];
+            total_amb[2] += la[2];
+            let ld = unpack(self.light_diffuse[i]);
+            let pos = self.light_pos[i];
+            let directional = self.light_type[i] == 0;
+            let (dir, valid) = if directional {
+                let len_sq = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+                if len_sq > 1e-12 {
+                    let inv = 1.0 / len_sq.sqrt();
+                    ([pos[0] * inv, pos[1] * inv, pos[2] * inv], true)
+                } else {
+                    ([0.0; 3], false)
+                }
+            } else {
+                (pos, true)
+            };
+            lights[active_count] = PrecompLight {
+                diffuse: ld,
+                pos_or_dir: dir,
+                directional,
+                valid,
+            };
+            active_count += 1;
+        }
+        DrawLightCache {
+            emissive,
+            total_amb,
+            mat_amb_fixed: unpack(self.material_ambient),
+            mat_dif_fixed: unpack(self.material_diffuse),
+            amb_from_vert: (self.material_update & 1) != 0,
+            dif_from_vert: (self.material_update & 2) != 0,
+            material_alpha: self.material_alpha,
+            lights,
+            active_count,
+        }
+    }
+
+    #[allow(dead_code)]
     #[inline(always)]
     fn project_clip_vertex(&self, mtx: &[f32; 16], [px, py, pz]: [f32; 3]) -> (f32, f32, f32, f32) {
         let cx = mtx[0] * px + mtx[4] * py + mtx[8] * pz + mtx[12];
@@ -2914,71 +3095,6 @@ impl GeState {
             ((cz * inv_w) * 32767.5 + 32767.5).clamp(self.min_z as f32, self.max_z as f32)
         };
         (sx, sy, sz, inv_w)
-    }
-
-    fn compute_lit_color(&self, vcol: Option<u32>, world_pos: [f32; 3], nrm: [f32; 3]) -> u32 {
-        let unpack = |c: u32| -> [f32; 3] {
-            [
-                (c & 0xFF) as f32 / 255.0,
-                ((c >> 8) & 0xFF) as f32 / 255.0,
-                ((c >> 16) & 0xFF) as f32 / 255.0,
-            ]
-        };
-        let v_rgb = vcol.map(unpack);
-        let mat_amb = if (self.material_update & 1) != 0 {
-            v_rgb.unwrap_or_else(|| unpack(self.material_ambient))
-        } else {
-            unpack(self.material_ambient)
-        };
-        let mat_dif = if (self.material_update & 2) != 0 {
-            v_rgb.unwrap_or_else(|| unpack(self.material_diffuse))
-        } else {
-            unpack(self.material_diffuse)
-        };
-        let mut acc = unpack(self.material_emissive);
-        let amb_g = unpack(self.ambient_color);
-        for c in 0..3 {
-            acc[c] += amb_g[c] * mat_amb[c];
-        }
-        for i in 0..4 {
-            if !self.light_enable[i] {
-                continue;
-            }
-            let la = unpack(self.light_ambient[i]);
-            let ld = unpack(self.light_diffuse[i]);
-            for c in 0..3 {
-                acc[c] += la[c] * mat_amb[c];
-            }
-            let raw_dir = if self.light_type[i] == 0 {
-                self.light_pos[i]
-            } else {
-                [
-                    self.light_pos[i][0] - world_pos[0],
-                    self.light_pos[i][1] - world_pos[1],
-                    self.light_pos[i][2] - world_pos[2],
-                ]
-            };
-            let len = (raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2])
-                .sqrt();
-            if len > 1e-6 {
-                let ndotl = ((nrm[0] * raw_dir[0] + nrm[1] * raw_dir[1] + nrm[2] * raw_dir[2])
-                    / len)
-                    .max(0.0);
-                for c in 0..3 {
-                    acc[c] += ld[c] * mat_dif[c] * ndotl;
-                }
-            }
-        }
-        let r = (acc[0].clamp(0.0, 1.0) * 255.0).round() as u32;
-        let g = (acc[1].clamp(0.0, 1.0) * 255.0).round() as u32;
-        let b = (acc[2].clamp(0.0, 1.0) * 255.0).round() as u32;
-        let a = if (self.material_update & 1) != 0 {
-            vcol.map(|c| (c >> 24) & 0xFF)
-                .unwrap_or(self.material_alpha)
-        } else {
-            self.material_alpha
-        };
-        (a << 24) | (b << 16) | (g << 8) | r
     }
 
     #[cfg(test)]
@@ -3649,23 +3765,24 @@ impl GeState {
             !self.queued_batches.iter().any(|b| b.upscaled_idx == Some(idx))
         });
         while replace.is_none()
-            && (self.tex_bytes_used + entry_bytes > 256 * 1024 * 1024
+            && (self.tex_bytes_used + entry_bytes > self.texture_budget
                 || self.upscaled_textures.len() >= 2048)
             && !self.upscaled_textures.is_empty()
         {
             // Mark queued textures once per eviction instead of scanning
             // every pending draw for every cache entry.
-            let mut queued = vec![false; self.upscaled_textures.len()];
+            self.scratch_queued.clear();
+            self.scratch_queued.resize(self.upscaled_textures.len(), false);
             for batch in &self.queued_batches {
                 if let Some(idx) = batch.upscaled_idx {
-                    queued[idx] = true;
+                    self.scratch_queued[idx] = true;
                 }
             }
             let lru_unused = self
                 .upscaled_textures
                 .iter()
                 .enumerate()
-                .filter(|(idx, _)| !queued[*idx])
+                .filter(|(idx, _)| !self.scratch_queued[*idx])
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(idx, _)| idx);
             let lru_idx = if let Some(idx) = lru_unused {
@@ -3738,7 +3855,7 @@ impl GeState {
             scale: tex_scale,
             width: up_w as u32,
             height: up_h as u32,
-            pixels,
+            pixels: std::sync::Arc::new(pixels),
             last_used: tick,
         };
         let idx = if let Some(idx) = replace {
@@ -3787,21 +3904,87 @@ impl GeState {
             .unwrap_or_else(|| vec![0xFFFF; depth_len]);
 
         if let Some(gpu) = self.vulkan.as_mut() {
-            if gpu.draw(
-                scale,
-                fb_key,
-                z_key,
-                &self.queued_tris,
-                &self.queued_batches,
-                &self.upscaled_textures,
-                &surface.pixels,
-                &depth,
-            ) {
-                self.scaled_depths.insert(z_key, depth);
-                self.scaled_surfaces.insert(fb_key, surface);
-                self.queued_tris.clear();
-                self.queued_batches.clear();
-                return;
+            if self
+                .queued_batches
+                .iter()
+                .all(vulkan_raster::AsyncVulkan::supports_state)
+            {
+                self.scratch_tex_remap.clear();
+                self.scratch_tex_remap
+                    .resize(self.upscaled_textures.len(), None);
+                let mut tex_packets: Vec<vulkan_raster::TexPacket> = Vec::new();
+                for batch in &mut self.queued_batches {
+                    if let Some(slot) = batch.upscaled_idx {
+                        let mapped = if let Some(idx) = self.scratch_tex_remap[slot] {
+                            idx
+                        } else {
+                            let tex = &self.upscaled_textures[slot];
+                            let idx = tex_packets.len();
+                            tex_packets.push(vulkan_raster::TexPacket {
+                                id: tex.id,
+                                scale: tex.scale,
+                                width: tex.width,
+                                height: tex.height,
+                                pixels: std::sync::Arc::clone(&tex.pixels),
+                            });
+                            self.scratch_tex_remap[slot] = Some(idx);
+                            idx
+                        };
+                        batch.upscaled_idx = Some(mapped);
+                    }
+                }
+                if gpu.can_draw_async(fb_key, z_key, scale) {
+                    let (mut next_tris, mut next_batches) = gpu.take_recycled_arenas();
+                    next_tris.clear();
+                    next_batches.clear();
+                    let tris = std::mem::replace(&mut self.queued_tris, next_tris);
+                    let batches = std::mem::replace(&mut self.queued_batches, next_batches);
+                    if gpu.submit_draw_async(scale, fb_key, z_key, tris, batches, tex_packets) {
+                        self.scaled_depths.insert(z_key, depth);
+                        self.scaled_surfaces.insert(fb_key, surface);
+                        return;
+                    }
+                } else {
+                    let tris = std::mem::take(&mut self.queued_tris);
+                    let batches = std::mem::take(&mut self.queued_batches);
+                    let orig_pixels = std::mem::take(&mut surface.pixels);
+                    let (mut tris, mut batches, ret_pixels, ret_depth, ok) = gpu.draw_sync(
+                        scale,
+                        fb_key,
+                        z_key,
+                        tris,
+                        batches,
+                        tex_packets,
+                        orig_pixels,
+                        depth,
+                    );
+                    surface.pixels = ret_pixels;
+                    depth = ret_depth;
+                    if ok {
+                        tris.clear();
+                        batches.clear();
+                        self.queued_tris = tris;
+                        self.queued_batches = batches;
+                        self.scaled_depths.insert(z_key, depth);
+                        self.scaled_surfaces.insert(fb_key, surface);
+                        return;
+                    }
+                    // Restore original texture indices if sync draw failed before software fallback.
+                    for batch in &mut batches {
+                        if let Some(mapped) = batch.upscaled_idx {
+                            if let Some((orig, _)) = self
+                                .scratch_tex_remap
+                                .iter()
+                                .enumerate()
+                                .find(|(_, &m)| m == Some(mapped))
+                            {
+                                batch.upscaled_idx = Some(orig);
+                            }
+                        }
+                    }
+                    self.queued_tris = tris;
+                    self.queued_batches = batches;
+                }
             }
             gpu.readback_color(fb_key, &mut surface.pixels, false);
             gpu.readback_depth(z_key, &mut depth, false);
@@ -4915,6 +5098,182 @@ fn mul_proj_affine(p: &[f32; 16], a: &[f32; 16]) -> [f32; 16] {
     out
 }
 
+#[derive(Clone, Copy, Default)]
+struct PrecompLight {
+    diffuse: [f32; 3],
+    pos_or_dir: [f32; 3],
+    directional: bool,
+    valid: bool,
+}
+
+struct DrawLightCache {
+    emissive: [f32; 3],
+    total_amb: [f32; 3],
+    mat_amb_fixed: [f32; 3],
+    mat_dif_fixed: [f32; 3],
+    amb_from_vert: bool,
+    dif_from_vert: bool,
+    material_alpha: u32,
+    lights: [PrecompLight; 4],
+    active_count: usize,
+}
+
+impl DrawLightCache {
+    #[inline]
+    fn shade(&self, vcol: Option<u32>, world_pos: [f32; 3], nrm: [f32; 3]) -> u32 {
+        const INV_255: f32 = 1.0 / 255.0;
+        let v_rgb = vcol.map(|c| {
+            [
+                (c & 0xFF) as f32 * INV_255,
+                ((c >> 8) & 0xFF) as f32 * INV_255,
+                ((c >> 16) & 0xFF) as f32 * INV_255,
+            ]
+        });
+        let mat_amb = if self.amb_from_vert {
+            v_rgb.unwrap_or(self.mat_amb_fixed)
+        } else {
+            self.mat_amb_fixed
+        };
+        let mat_dif = if self.dif_from_vert {
+            v_rgb.unwrap_or(self.mat_dif_fixed)
+        } else {
+            self.mat_dif_fixed
+        };
+        let mut acc = [
+            self.emissive[0] + self.total_amb[0] * mat_amb[0],
+            self.emissive[1] + self.total_amb[1] * mat_amb[1],
+            self.emissive[2] + self.total_amb[2] * mat_amb[2],
+        ];
+        for l in &self.lights[..self.active_count] {
+            if !l.valid {
+                continue;
+            }
+            let ndotl = if l.directional {
+                (nrm[0] * l.pos_or_dir[0] + nrm[1] * l.pos_or_dir[1] + nrm[2] * l.pos_or_dir[2])
+                    .max(0.0)
+            } else {
+                let dx = l.pos_or_dir[0] - world_pos[0];
+                let dy = l.pos_or_dir[1] - world_pos[1];
+                let dz = l.pos_or_dir[2] - world_pos[2];
+                let len_sq = dx * dx + dy * dy + dz * dz;
+                if len_sq > 1e-12 {
+                    ((nrm[0] * dx + nrm[1] * dy + nrm[2] * dz) / len_sq.sqrt()).max(0.0)
+                } else {
+                    0.0
+                }
+            };
+            if ndotl > 0.0 {
+                acc[0] += l.diffuse[0] * mat_dif[0] * ndotl;
+                acc[1] += l.diffuse[1] * mat_dif[1] * ndotl;
+                acc[2] += l.diffuse[2] * mat_dif[2] * ndotl;
+            }
+        }
+        let r = (acc[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+        let g = (acc[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+        let b = (acc[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+        let a = if self.amb_from_vert {
+            vcol.map(|c| (c >> 24) & 0xFF).unwrap_or(self.material_alpha)
+        } else {
+            self.material_alpha
+        };
+        (a << 24) | (b << 16) | (g << 8) | r
+    }
+}
+
+#[inline(always)]
+fn read_weight_slice(b: &[u8], weight_fmt: u32) -> f32 {
+    match weight_fmt {
+        1 => b[0] as f32 * (1.0 / 128.0),
+        2 => u16::from_le_bytes([b[0], b[1]]) as f32 * (1.0 / 32768.0),
+        _ => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+    }
+}
+
+#[inline(always)]
+fn read_uv_slice(b: &[u8], tex_fmt: u32) -> (f32, f32) {
+    match tex_fmt {
+        1 => (b[0] as f32, b[1] as f32),
+        2 => (
+            u16::from_le_bytes([b[0], b[1]]) as f32,
+            u16::from_le_bytes([b[2], b[3]]) as f32,
+        ),
+        3 => (
+            f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        ),
+        _ => (0.0, 0.0),
+    }
+}
+
+#[inline(always)]
+fn read_pos_3d_slice(b: &[u8], pos_fmt: u32, through: bool) -> (f32, f32, f32) {
+    match pos_fmt {
+        1 => (
+            b[0] as i8 as f32,
+            b[1] as i8 as f32,
+            if through {
+                b[2] as f32
+            } else {
+                b[2] as i8 as f32
+            },
+        ),
+        2 => (
+            i16::from_le_bytes([b[0], b[1]]) as f32,
+            i16::from_le_bytes([b[2], b[3]]) as f32,
+            if through {
+                u16::from_le_bytes([b[4], b[5]]) as f32
+            } else {
+                i16::from_le_bytes([b[4], b[5]]) as f32
+            },
+        ),
+        3 => (
+            f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            f32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        ),
+        _ => (0.0, 0.0, 0.0),
+    }
+}
+
+#[inline(always)]
+fn read_normal_slice(b: &[u8], nrm_fmt: u32) -> (f32, f32, f32) {
+    match nrm_fmt {
+        1 => (
+            b[0] as i8 as f32 * (1.0 / 127.0),
+            b[1] as i8 as f32 * (1.0 / 127.0),
+            b[2] as i8 as f32 * (1.0 / 127.0),
+        ),
+        2 => (
+            i16::from_le_bytes([b[0], b[1]]) as f32 * (1.0 / 32767.0),
+            i16::from_le_bytes([b[2], b[3]]) as f32 * (1.0 / 32767.0),
+            i16::from_le_bytes([b[4], b[5]]) as f32 * (1.0 / 32767.0),
+        ),
+        3 => (
+            f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            f32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        ),
+        _ => (0.0, 0.0, 1.0),
+    }
+}
+
+#[inline(always)]
+fn read_color_slice(b: &[u8], col_fmt: u32) -> u32 {
+    match col_fmt {
+        7 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        4 => {
+            let v = u16::from_le_bytes([b[0], b[1]]);
+            let r = ((v & 0x1F) << 3) as u32;
+            let g = (((v >> 5) & 0x3F) << 2) as u32;
+            let b = (((v >> 11) & 0x1F) << 3) as u32;
+            0xFF00_0000 | (b << 16) | (g << 8) | r
+        }
+        5 => decode_5551(u16::from_le_bytes([b[0], b[1]])),
+        6 => decode_4444(u16::from_le_bytes([b[0], b[1]])),
+        _ => 0xFFFF_FFFF,
+    }
+}
+
 #[inline(always)]
 fn read_uv(mem: &PspMemory, addr: u32, tex_fmt: u32) -> (f32, f32) {
     match tex_fmt {
@@ -5205,7 +5564,7 @@ fn keep_motion_span(min: i32, max: i32, start: i32, end: i32, size: i32, world: 
 fn screen_motion_key(texture: u32, [x0, y0, x1, y1]: [f32; 4], uv: [f32; 4]) -> u64 {
     use std::hash::{Hash, Hasher};
     let center = |a: f32, b: f32| ((a + b) / 64.0).round() as i32;
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut hash = rustc_hash::FxHasher::default();
     (
         texture,
         center(x0, x1),
@@ -6477,8 +6836,9 @@ mod tests {
         ge.material_ambient = 0x00ff_ffff;
         ge.material_diffuse = 0x0040_6090; // R=0x90, G=0x60, B=0x40 in ABGR
         ge.material_alpha = 0xff;
-        let front = ge.compute_lit_color(None, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
-        let back = ge.compute_lit_color(None, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+        let lc = ge.build_draw_light_cache();
+        let front = lc.shade(None, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let back = lc.shade(None, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
         assert!((front & 0xFF) > (back & 0xFF));
         assert!(((front >> 16) & 0xFF) < (front & 0xFF));
     }
