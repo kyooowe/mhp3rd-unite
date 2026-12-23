@@ -318,6 +318,40 @@ const ENTER: [&str; 15] = [
     "....222211111..",
     ".....222111....",
 ];
+const DESTINATION: [&str; 15] = [
+    ".....5554......",
+    "...5544443.....",
+    "..554333321....",
+    "..543.554.21...",
+    ".543.54432.21..",
+    ".543.43321.21..",
+    ".543..321..21..",
+    "..543..2..21...",
+    "..432.....21...",
+    "...321...21....",
+    "....21..21.....",
+    ".....2121......",
+    "......21.......",
+    "..4333333321...",
+    ".322222222211..",
+];
+const SAVE_DATA: [&str; 15] = [
+    ".55555555543...",
+    "5543333344321..",
+    "543.554.43.221.",
+    "543.554.43..21.",
+    "543.443.43..21.",
+    "54333333332221.",
+    "54322222222221.",
+    "542..55554..21.",
+    "542.5544432.21.",
+    "542.5433321.21.",
+    "542.5444431.21.",
+    "542.5433321.21.",
+    "432.4333321.21.",
+    ".322222222221..",
+    "..1111111111...",
+];
 const EXIT: [&str; 15] = [
     "....555543.....",
     "..554433221....",
@@ -697,6 +731,14 @@ pub(super) fn interact(p: &Painter, center: Pos2, r: f32) {
     pixel_art(p, center, r * 0.088, &INTERACT, false);
 }
 
+pub(super) fn destination(p: &Painter, center: Pos2, r: f32) {
+    pixel_art(p, center, r * 0.09, &DESTINATION, false);
+}
+
+pub(super) fn save_data(p: &Painter, center: Pos2, r: f32) {
+    pixel_art(p, center, r * 0.09, &SAVE_DATA, false);
+}
+
 pub(super) fn exit(p: &Painter, center: Pos2, r: f32, confirm: bool) {
     pixel_art(p, center, r * 0.088, &EXIT, confirm);
 }
@@ -964,7 +1006,7 @@ mod tests {
             });
             assert!(!output.shapes.is_empty(), "{w:?} logo empty");
         }
-        for draw in [option, beacon, confirm, cancel, stand_up, gesture, change, bath, sprint, enter, interact] {
+        for draw in [option, beacon, confirm, cancel, stand_up, gesture, change, bath, sprint, enter, interact, save_data, destination] {
             let output = ctx.run(Default::default(), |ctx| {
                 draw(&ctx.debug_painter(), egui::pos2(40., 40.), 26.);
             });

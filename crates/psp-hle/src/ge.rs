@@ -231,6 +231,8 @@ pub struct GeState {
     /// Use touch actions in place of the native quest shortcut strip.
     pub touch_menu: bool,
     pub menu_cues: crate::mouse_menu::MenuCues,
+    lobby_cues: crate::mouse_menu::LobbyCues,
+    last_save_data: bool,
     pub list_count: u64,
     pub prim_count: u64,
     pub non_through_prim_count: u64,
@@ -384,6 +386,8 @@ impl GeState {
             offset_y: 0.0,
             touch_menu: false,
             menu_cues: Default::default(),
+            lobby_cues: Default::default(),
+            last_save_data: false,
             list_count: 0,
             prim_count: 0,
             non_through_prim_count: 0,
@@ -479,6 +483,11 @@ impl GeState {
 
     fn status_hud_point(&self, x: f32, y: f32) -> (f32, f32) {
         Self::scale_point_around(x, y, (2.0, 4.0), self.status_hud_percent)
+    }
+
+    pub fn take_lobby_cues(&mut self) -> crate::mouse_menu::LobbyCues {
+        self.last_save_data = self.lobby_cues.save_data;
+        std::mem::take(&mut self.lobby_cues)
     }
 
     pub fn quest_hud_visible(&self) -> bool {
@@ -1077,6 +1086,7 @@ impl GeState {
         self.quest_hud_context = Self::in_quest_gameplay(mem);
         self.select_box_anchor = None;
         self.menu_cues = Default::default();
+        self.menu_cues.prev_save_data = self.last_save_data;
         self.list_count += 1;
         let mut call_stack: Vec<(u32, u32)> = Vec::new();
         let mut cmds = 0usize;
@@ -1459,20 +1469,59 @@ impl GeState {
         // Consume the vertex stream before suppressing mobile shortcut ribbons.
         if self.touch_menu && through && textured && !self.clear_mode
             && (self.tex_width, self.tex_height, self.tex_format) == (256, 256, 4)
-            && ((prim_type == 4 && count == 4) || (prim_type == 6 && count == 2))
         {
-            let a = vertex_address(mem, 0);
-            let b = vertex_address(mem, count - 1);
-            let (x, y, _) = read_pos_3d(mem, a + pos_off as u32, pos_fmt, true);
-            let (right, bottom, _) = read_pos_3d(mem, b + pos_off as u32, pos_fmt, true);
-            let in_shortcut_zone = (y >= 255. && x >= 312.) || (y <= 24. && x <= 144.);
-            let in_center_zone = x >= 120. && right <= 360. && y >= 40. && bottom <= 230.;
-            if in_shortcut_zone || (!self.menu_cues.hot_spring && in_center_zone) {
-                let (u, v) = read_uv(mem, a + tex_off as u32, tex_fmt);
-                let (u1, v1) = read_uv(mem, b + tex_off as u32, tex_fmt);
-                if self.menu_cues.touch_shortcut(mem, prim_type, [x, y, right, bottom], [u, v, u1, v1]) {
-                    return;
+            let mut suppress = false;
+            if prim_type == 4 && count == 4 {
+                let a = vertex_address(mem, 0);
+                let b = vertex_address(mem, 3);
+                let (x, y, _) = read_pos_3d(mem, a + pos_off as u32, pos_fmt, true);
+                let (right, bottom, _) = read_pos_3d(mem, b + pos_off as u32, pos_fmt, true);
+                let (x0, x1) = (x.min(right), x.max(right));
+                let (y0, y1) = (y.min(bottom), y.max(bottom));
+                let in_shortcut_zone = (y0 >= 255. && x0 >= 312.) || (y0 <= 24. && x0 <= 144.);
+                let in_center_zone = x0 >= 16. && x1 <= 464. && y0 >= 24. && y1 <= 252.;
+                if in_shortcut_zone || (!self.menu_cues.hot_spring && in_center_zone) {
+                    let (u, v) = read_uv(mem, a + tex_off as u32, tex_fmt);
+                    let (u1, v1) = read_uv(mem, b + tex_off as u32, tex_fmt);
+                    suppress = self.menu_cues.touch_shortcut(mem, prim_type, [x, y, right, bottom], [u, v, u1, v1]);
                 }
+            } else if prim_type == 6 && count >= 2 {
+                let mut idx = 0usize;
+                while idx + 1 < count {
+                    let a = vertex_address(mem, idx);
+                    let b = vertex_address(mem, idx + 1);
+                    let (x, y, _) = read_pos_3d(mem, a + pos_off as u32, pos_fmt, true);
+                    let (right, bottom, _) = read_pos_3d(mem, b + pos_off as u32, pos_fmt, true);
+                    let (x0, x1) = (x.min(right), x.max(right));
+                    let (y0, y1) = (y.min(bottom), y.max(bottom));
+                    let in_shortcut_zone = (y0 >= 255. && x0 >= 312.) || (y0 <= 24. && x0 <= 144.);
+                    let in_center_zone = x0 >= 16. && x1 <= 464. && y0 >= 24. && y1 <= 252.;
+                    if in_shortcut_zone || (!self.menu_cues.hot_spring && in_center_zone) {
+                        let (u, v) = read_uv(mem, a + tex_off as u32, tex_fmt);
+                        let (u1, v1) = read_uv(mem, b + tex_off as u32, tex_fmt);
+                        suppress |= self.menu_cues.touch_shortcut(mem, prim_type, [x, y, right, bottom], [u, v, u1, v1]);
+                    }
+                    idx += 2;
+                }
+                suppress &= count == 2;
+            }
+            if self.menu_cues.hot_spring {
+                self.lobby_cues.hot_spring = true;
+            }
+            if self.menu_cues.save_data {
+                self.lobby_cues.save_data = true;
+            }
+            if self.menu_cues.spring_action.is_some() {
+                self.lobby_cues.spring_action = self.menu_cues.spring_action;
+            }
+            if self.menu_cues.lobby_square {
+                self.lobby_cues.lobby_square = true;
+            }
+            if self.menu_cues.lobby_circle {
+                self.lobby_cues.lobby_circle = true;
+            }
+            if suppress {
+                return;
             }
         }
         if textured && through && prim_type == 6 && count >= 2 {

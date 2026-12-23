@@ -638,6 +638,8 @@ fn spawn_emulation_worker(
 
             #[cfg(target_os = "android")]
             let mut last_task = [0u8; 16];
+            #[cfg(target_os = "android")]
+            let mut last_lobby_cues = psp_hle::mouse_menu::LobbyCues::default();
             let mut scenes = scene::Detector::default();
             let mut skip_pulse = scene::SkipPulse::default();
             #[cfg(not(target_os = "android"))]
@@ -1101,6 +1103,12 @@ fn spawn_emulation_worker(
                             guard.edge_previews = edge_previews;
                             guard.wheel_offset = item_input.offset;
                             guard.wheel_visible = show_hud && cpu.ge.item_hud_visible() && playing;
+                            #[cfg(target_os = "android")]
+                            if cpu.ge.list_count != last_list_count {
+                                last_lobby_cues = cpu.ge.take_lobby_cues();
+                            }
+                            #[cfg(target_os = "android")]
+                            let lobby = last_lobby_cues;
                             guard.touch_menu = if in_movie || in_movie_now
                                 || loading_screen || cpu.osk.request.is_some()
                             {
@@ -1110,29 +1118,29 @@ fn spawn_emulation_worker(
                             }) == *b"lobby_task.ovl\0"
                                 && playing
                             {
-                                if cpu.ge.menu_cues.hot_spring {
+                                if lobby.hot_spring {
                                     guard.wheel_visible = false;
                                     touch::MenuState::HotSpring
+                                } else if lobby.save_data {
+                                    guard.wheel_visible = false;
+                                    touch::MenuState::SaveData
                                 } else {
-                                    match cpu.ge.menu_cues.spring_action {
-                                        Some(psp_hle::mouse_menu::SpringAction::Change) => {
-                                            touch::MenuState::GetChanged
-                                        }
-                                        Some(psp_hle::mouse_menu::SpringAction::Soak) => {
-                                            touch::MenuState::HotSpringEnter
-                                        }
-                                        None if cpu.ge.menu_cues.lobby_circle => {
-                                            let in_hall = std::array::from_fn::<u8, 8, _>(|i| {
-                                                mem.read_u8(0x0a05_5ea0 + i as u32)
-                                            }) == *b"P_v00a01";
-                                            if in_hall {
-                                                touch::MenuState::HallInteract
-                                            } else {
-                                                touch::MenuState::VillageEnter
-                                            }
-                                        }
-                                        None => touch::MenuState::Village,
-                                    }
+                                    let stage = std::array::from_fn::<u8, 8, _>(|i| {
+                                        mem.read_u8(0x0a05_5ea0 + i as u32)
+                                    });
+                                    let in_hall = stage == *b"P_v00a01";
+                                    let has_destination =
+                                        stage[..6] == *b"P_v00a" && stage != *b"P_v00a00";
+                                    touch::MenuState::Village(touch::VillagePrompt {
+                                        in_hall,
+                                        has_destination,
+                                        change: lobby.spring_action
+                                            == Some(psp_hle::mouse_menu::SpringAction::Change),
+                                        soak: lobby.spring_action
+                                            == Some(psp_hle::mouse_menu::SpringAction::Soak),
+                                        square: lobby.lobby_square,
+                                        circle: lobby.lobby_circle,
+                                    })
                                 }
                             } else if playing {
                                 touch::MenuState::Closed
