@@ -198,6 +198,7 @@ fn layout_for(area: Rect, settings: Settings, profile: Option<Attack>) -> [Contr
 pub struct VillagePrompt {
     pub in_hall: bool,
     pub has_destination: bool,
+    pub at_door: bool,
     pub change: bool,
     pub soak: bool,
     pub square: bool,
@@ -277,7 +278,7 @@ fn layout_for_state(
         }
     } else if let MenuState::Village(vp) = menu {
         standard[8] = at(-0.32, 0.365, 0.072, Key(0x200), "Sprint");
-        if vp.has_destination {
+        if vp.has_destination && vp.at_door {
             standard[5] = at(-0.15, 0.18, 0.062, Key(0x1000), "Select Destination");
         }
         let has_square = vp.change || vp.soak || vp.square;
@@ -303,10 +304,11 @@ fn layout_for_state(
         standard[6] = at(-0.44, 0.76, 0.085, Gesture, "Gestures");
     } else if menu == MenuState::SaveData {
         standard[11].r = 0.;
-        standard[5] = at(-0.15, 0.18, 0.062, Key(0x1000), "Select Destination");
         standard[4] = at(-0.19, 0.76, 0.085, Key(0x8000), "Save Data");
     } else if menu != MenuState::Closed {
-        standard[1] = at(0.26, 0.39, 0.115, Dpad, "");
+        // Hide the analog stick in menus / Quest Complete reward screens.
+        standard[0].r = 0.;
+        standard[1] = at(0.26, 0.72, 0.115, Dpad, "");
         // Place the three shortcuts below the quest menu's description line.
         let row = if menu == MenuState::Beacon { 0.88 } else { 0.76 };
         let button = |x, mask, label| at(x, row, 0.075, Key(mask), label);
@@ -356,6 +358,7 @@ pub struct Overlay {
     fingers: Vec<Finger>,
     attack: Option<Attack>,
     menu: MenuState,
+    quest_interact: bool,
     gesture_index: usize,
     spring_seated: bool,
     viewport: Option<Rect>,
@@ -373,6 +376,14 @@ impl Overlay {
     }
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn set_quest_interact(&mut self, active: bool) {
+        if self.quest_interact && !active && self.attack.is_some_and(|a| !a.drawn) {
+            self.fingers.retain(|f| !matches!(f.role, Action(4, _)));
+        }
+        self.quest_interact = active;
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn set_menu(&mut self, menu: MenuState) {
         if self.menu != menu {
             if menu != MenuState::Closed {
@@ -383,7 +394,8 @@ impl Overlay {
                 let keep_circle = old.circle && new.circle;
                 let keep_square =
                     (old.change && new.change) || (old.soak && new.soak) || (old.square && new.square);
-                let keep_destination = old.has_destination && new.has_destination;
+                let keep_destination =
+                    old.has_destination && old.at_door && new.has_destination && new.at_door;
                 self.fingers.retain(|f| match f.role {
                     Key(0x2000) => keep_circle,
                     Key(0x8000) => keep_square,
@@ -399,6 +411,10 @@ impl Overlay {
 
     fn controls(&self, area: Rect, settings: Settings, attack: Option<Attack>) -> [Control; TOTAL] {
         let mut controls = layout_for_state(area, settings, attack, self.menu);
+        // Hide quest Interact (sheathed slot 4) when no active interaction prompt is shown.
+        if attack.is_some_and(|a| !a.drawn) && !self.quest_interact {
+            controls[4].r = 0.;
+        }
         // The game drops the seated prompt until the gesture finishes.
         if self.spring_seated && self.menu == MenuState::Closed && attack.is_none() {
             controls[11].r = 0.;
@@ -574,6 +590,7 @@ impl Overlay {
                 *self = Self {
                     icon: self.icon.take(),
                     menu: self.menu,
+                    quest_interact: self.quest_interact,
                     spring_seated: self.spring_seated,
                     gesture_index: self.gesture_index,
                     viewport: self.viewport,
@@ -867,14 +884,12 @@ mod tests {
         assert_eq!(overlay.gesture_index, 0);
         assert_eq!(layout(screen(), Settings::default())[4].r, 0.);
 
-        // Bed prompt hides Gestures and replaces Stand Up with Save Data (Square).
+        // Bed prompt hides Gestures and Select Destination, and replaces Stand Up with Save Data.
         let save = layout_for_state(screen(), Settings { size: 125, ..Default::default() }, None, MenuState::SaveData);
         assert_eq!(save[4].role, Key(0x8000));
         assert_eq!(save[4].label, "Save Data");
         assert!(save[4].r > 0.);
-        assert_eq!(save[5].role, Key(0x1000));
-        assert_eq!(save[5].label, "Select Destination");
-        assert!(save[5].r > 0.);
+        assert_eq!(save[5].r, 0., "Select Destination must be hidden at the bed");
         assert_eq!(save[6].r, 0., "Gestures must be hidden at the bed");
         assert_eq!(save[11].r, 0.);
     }
@@ -1219,7 +1234,7 @@ mod tests {
                 (VillagePrompt { square: true, circle: true, ..Default::default() }, Some("Interact"), Some("Enter")),
                 (VillagePrompt { in_hall: true, has_destination: true, ..Default::default() }, None, None),
                 (VillagePrompt { in_hall: true, has_destination: true, circle: true, ..Default::default() }, Some("Interact"), None),
-                (VillagePrompt { in_hall: true, has_destination: true, square: true, ..Default::default() }, None, Some("Exit")),
+                (VillagePrompt { in_hall: true, has_destination: true, square: true, at_door: true, ..Default::default() }, None, Some("Exit")),
                 (VillagePrompt { in_hall: true, has_destination: true, circle: true, change: true, ..Default::default() }, Some("Interact"), Some("Get Changed")),
                 (VillagePrompt { in_hall: true, has_destination: true, soak: true, ..Default::default() }, None, Some("Inside Hotspring")),
             ] {
@@ -1230,7 +1245,7 @@ mod tests {
                 assert!(controls[8].r > 0., "Sprint missing in village");
                 assert!(controls[11].r > 0., "Option missing in village");
                 assert!(controls[12].r > 0., "Exit missing in village");
-                if vp.has_destination {
+                if vp.has_destination && vp.at_door {
                     assert_eq!(controls[5].role, Key(0x1000));
                     assert_eq!(controls[5].label, "Select Destination");
                     assert!(controls[5].r > 0.);
@@ -1261,6 +1276,7 @@ mod tests {
                 }
             }
             let nav = layout_for_state(area, settings, None, MenuState::Navigation);
+            assert_eq!(nav[0].r, 0., "Analog stick must be hidden in menus / Quest Complete");
             assert_eq!(nav[1].role, Dpad);
             assert!(nav[1].r > 0.);
             assert_eq!(nav[4].role, Key(0x2000));
@@ -1272,6 +1288,14 @@ mod tests {
             assert_eq!(nav[8].r, 0., "Sprint must be hidden in NPC/item box/market/smithy");
             assert_eq!(nav[11].r, 0., "Option/settings must be hidden in NPC/item box/market/smithy");
         }
+        // Sheathed quest controls hide Interact when no active interaction prompt exists.
+        let mut q = Overlay::default();
+        let sheathed = Some(Attack { weapon: Weapon::SwordShield, drawn: false });
+        assert_eq!(q.controls(screen(), Settings::default(), sheathed)[4].r, 0.);
+        q.set_quest_interact(true);
+        assert!(q.controls(screen(), Settings::default(), sheathed)[4].r > 0.);
+        q.set_quest_interact(false);
+        assert_eq!(q.controls(screen(), Settings::default(), sheathed)[4].r, 0.);
         let mut o = Overlay::default();
         o.set_menu(MenuState::Village(VillagePrompt::default()));
         let controls = o.controls(screen(), Settings::default(), None);

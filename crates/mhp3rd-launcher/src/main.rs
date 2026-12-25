@@ -81,6 +81,8 @@ struct SharedFramebuffer {
     #[cfg(target_os = "android")]
     touch_menu: touch::MenuState,
     #[cfg(target_os = "android")]
+    quest_interact: bool,
+    #[cfg(target_os = "android")]
     wheel_offset: f32,
     previews: psp_hle::ge::item_preview::Previews,
     #[cfg(target_os = "android")]
@@ -183,6 +185,8 @@ impl RuntimeShared {
                 wheel_visible: false,
                 #[cfg(target_os = "android")]
                 touch_menu: Default::default(),
+                #[cfg(target_os = "android")]
+                quest_interact: false,
                 #[cfg(target_os = "android")]
                 wheel_offset: 0.,
                 previews: Default::default(),
@@ -1109,6 +1113,7 @@ fn spawn_emulation_worker(
                             }
                             #[cfg(target_os = "android")]
                             let lobby = last_lobby_cues;
+                            guard.quest_interact = playing && lobby.quest_interact;
                             guard.touch_menu = if in_movie || in_movie_now
                                 || loading_screen || cpu.osk.request.is_some()
                             {
@@ -1134,6 +1139,7 @@ fn spawn_emulation_worker(
                                     touch::MenuState::Village(touch::VillagePrompt {
                                         in_hall,
                                         has_destination,
+                                        at_door: lobby.lobby_door,
                                         change: lobby.spring_action
                                             == Some(psp_hle::mouse_menu::SpringAction::Change),
                                         soak: lobby.spring_action
@@ -2254,6 +2260,7 @@ impl LauncherApp {
                             {
                                 rt.touch.items.visible = guard.wheel_visible;
                                 rt.touch.set_menu(guard.touch_menu);
+                                rt.touch.set_quest_interact(guard.quest_interact);
                                 rt.wheel.offset = guard.wheel_offset;
                             }
                             // Texture creation and uploads can wait on the renderer.

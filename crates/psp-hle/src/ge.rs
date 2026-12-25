@@ -731,6 +731,11 @@ impl GeState {
             return None;
         }
         let [x0, y0, x1, y1] = rect;
+        // Skip small font glyphs (e.g. obtained-item banners overlapping the
+        // carving diamond); only scale icon/button-sized select-box sprites.
+        if (x1 - x0).abs() < 12.0 || (y1 - y0).abs() < 12.0 {
+            return None;
+        }
         let anchor = self.select_box_anchor_for_bounds(
             x0.min(x1),
             y0.min(y1),
@@ -946,6 +951,10 @@ impl GeState {
         self.resolution_scale
     }
 
+    fn in_result_overlay(mem: &PspMemory) -> bool {
+        mem.read_slice(0x0a1b_b020, 11) == Some(b"result.ovl\0")
+    }
+
     fn sync_scaled_surface(&mut self, mem: &PspMemory, fb: u32, stride: u32, fmt: u32) {
         if !self.buffered_rendering {
             return;
@@ -968,11 +977,12 @@ impl GeState {
         let page_start = key.0 & !4095;
         let end = key.0 as u64 + stride as u64 * 272 * bytes_per_pixel as u64;
         let page_count = ((end - page_start as u64 + 4095) / 4096) as usize;
+        let result_overlay = self.vulkan.is_some() && Self::in_result_overlay(mem);
         let surface = self
             .scaled_surfaces
             .entry(key)
             .or_insert_with(|| ScaledSurface {
-                pixels: vec![0; 480 * 272 * scale * scale],
+                pixels: vec![if result_overlay { 0xFF00_0000 } else { 0 }; 480 * 272 * scale * scale],
                 page_versions: vec![u64::MAX; page_count],
             });
         let mut any_dirty = false;
@@ -995,18 +1005,23 @@ impl GeState {
                     dirty[i] = true;
                 }
             }
-            let width = 480 * scale;
-            for y in 0..272usize {
-                for x in 0..480usize {
-                    let addr = key.0 as u64 + ((y * stride as usize + x) * bytes_per_pixel) as u64;
-                    let page = ((addr - page_start as u64) / 4096) as usize;
-                    if !dirty.get(page).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    let color = read_fb_pixel(mem, fb, stride, fmt, x as u32, y as u32);
-                    for sy in 0..scale {
-                        let start = (y * scale + sy) * width + x * scale;
-                        surface.pixels[start..start + scale].fill(color);
+            // Vulkan does not write quest frames back into guest VRAM. On the
+            // reward screen (result.ovl), avoid copying stale VRAM textures or
+            // font atlases into the display surface as garbage pixels.
+            if !result_overlay {
+                let width = 480 * scale;
+                for y in 0..272usize {
+                    for x in 0..480usize {
+                        let addr = key.0 as u64 + ((y * stride as usize + x) * bytes_per_pixel) as u64;
+                        let page = ((addr - page_start as u64) / 4096) as usize;
+                        if !dirty.get(page).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        let color = read_fb_pixel(mem, fb, stride, fmt, x as u32, y as u32);
+                        for sy in 0..scale {
+                            let start = (y * scale + sy) * width + x * scale;
+                            surface.pixels[start..start + scale].fill(color);
+                        }
                     }
                 }
             }
@@ -1468,24 +1483,41 @@ impl GeState {
         let textured = self.tex_enable && tex_size > 0 && self.tex_addr != 0;
         // Consume the vertex stream before suppressing mobile shortcut ribbons.
         if self.touch_menu && through && textured && !self.clear_mode
-            && (self.tex_width, self.tex_height, self.tex_format) == (256, 256, 4)
+            && (self.tex_width, self.tex_height) == (256, 256)
         {
+            let clut4_atlas = self.tex_format == 4;
             let mut suppress = false;
             if prim_type == 4 && count == 4 {
                 let a = vertex_address(mem, 0);
                 let b = vertex_address(mem, 3);
-                let (x, y, _) = read_pos_3d(mem, a + pos_off as u32, pos_fmt, true);
-                let (right, bottom, _) = read_pos_3d(mem, b + pos_off as u32, pos_fmt, true);
+                let (x, y, z0) = read_pos_3d(mem, a + pos_off as u32, pos_fmt, true);
+                let (right, bottom, z1) = read_pos_3d(mem, b + pos_off as u32, pos_fmt, true);
                 let (x0, x1) = (x.min(right), x.max(right));
                 let (y0, y1) = (y.min(bottom), y.max(bottom));
-                let in_shortcut_zone = (y0 >= 255. && x0 >= 312.) || (y0 <= 24. && x0 <= 144.);
-                let in_center_zone = x0 >= 16. && x1 <= 464. && y0 >= 24. && y1 <= 252.;
-                if in_shortcut_zone || (!self.menu_cues.hot_spring && in_center_zone) {
-                    let (u, v) = read_uv(mem, a + tex_off as u32, tex_fmt);
-                    let (u1, v1) = read_uv(mem, b + tex_off as u32, tex_fmt);
-                    suppress = self.menu_cues.touch_shortcut(mem, prim_type, [x, y, right, bottom], [u, v, u1, v1]);
+                let (w, h) = (x1 - x0, y1 - y0);
+                // Floating interaction prompt diamond (NPC, Item Box, carving, gathering, mining, fishing).
+                if self.vtype == 0x80011e && z0 == 0.0 && z1 == 0.0
+                    && (20.0..=44.0).contains(&w) && (20.0..=44.0).contains(&h)
+                    && x0 >= 185.0 && x1 <= 295.0 && y0 >= 85.0 && y1 <= 190.0
+                {
+                    if mem.read_slice(0x0a05_e620, 15) == Some(b"lobby_task.ovl\0")
+                        && crate::mouse_camera::gameplay(mem)
+                    {
+                        self.menu_cues.lobby_circle = true;
+                    } else if Self::in_quest_gameplay(mem) {
+                        self.menu_cues.quest_interact = true;
+                    }
                 }
-            } else if prim_type == 6 && count >= 2 {
+                if clut4_atlas {
+                    let in_shortcut_zone = (y0 >= 255. && x0 >= 312.) || (y0 <= 24. && x0 <= 144.);
+                    let in_center_zone = x0 >= 16. && x1 <= 464. && y0 >= 24. && y1 <= 252.;
+                    if in_shortcut_zone || (!self.menu_cues.hot_spring && in_center_zone) {
+                        let (u, v) = read_uv(mem, a + tex_off as u32, tex_fmt);
+                        let (u1, v1) = read_uv(mem, b + tex_off as u32, tex_fmt);
+                        suppress = self.menu_cues.touch_shortcut(mem, prim_type, [x, y, right, bottom], [u, v, u1, v1]);
+                    }
+                }
+            } else if prim_type == 6 && count >= 2 && clut4_atlas {
                 let mut idx = 0usize;
                 while idx + 1 < count {
                     let a = vertex_address(mem, idx);
@@ -1517,8 +1549,14 @@ impl GeState {
             if self.menu_cues.lobby_square {
                 self.lobby_cues.lobby_square = true;
             }
+            if self.menu_cues.lobby_door {
+                self.lobby_cues.lobby_door = true;
+            }
             if self.menu_cues.lobby_circle {
                 self.lobby_cues.lobby_circle = true;
+            }
+            if self.menu_cues.quest_interact {
+                self.lobby_cues.quest_interact = true;
             }
             if suppress {
                 return;
@@ -1993,6 +2031,22 @@ impl GeState {
                                 let end = y * width + cx1 as usize * scale;
                                 depth[start..end].fill(clear_z);
                             }
+                        }
+                    }
+                    idx += 2;
+                    continue;
+                }
+                let tex_in_vram = {
+                    let paddr = self.tex_addr & 0x1fff_ffff;
+                    paddr >= VRAM_BASE && paddr < VRAM_BASE + crate::memory::VRAM_SIZE as u32
+                };
+                if self.vulkan.is_some() && textured && tex_in_vram && Self::in_result_overlay(mem) {
+                    if let Some(surface) = scaled_surface.as_mut().filter(|_| cx0 < cx1 && cy0 < cy1) {
+                        let width = 480 * scale as usize;
+                        for y in cy0 * scale..cy1 * scale {
+                            let start = y as usize * width + (cx0 * scale) as usize;
+                            let end = y as usize * width + (cx1 * scale) as usize;
+                            surface.pixels[start..end].fill(0xFF00_0000);
                         }
                     }
                     idx += 2;
@@ -6136,6 +6190,8 @@ mod tests {
             ge.hud_sprite_rect(keycap, true),
             [255.0, 137.0, 263.0, 145.0]
         );
+        // Obtained-item banner text overlapping the carving diamond stays unscaled.
+        assert_eq!(ge.hud_sprite_rect(small_glyph, true), small_glyph);
 
         // Non-quest/menu context disables select box scaling.
         let mut mem = PspMemory::new();

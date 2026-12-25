@@ -53,7 +53,9 @@ pub struct LobbyCues {
     pub save_data: bool,
     pub spring_action: Option<SpringAction>,
     pub lobby_square: bool,
+    pub lobby_door: bool,
     pub lobby_circle: bool,
+    pub quest_interact: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -67,9 +69,12 @@ pub struct MenuCues {
     pub spring_action: Option<SpringAction>,
     spring_candidate: Option<SpringAction>,
     pub lobby_square: bool,
+    pub lobby_door: bool,
+    door_candidate: bool,
     square_candidate: bool,
     pub lobby_circle: bool,
     circle_candidate: bool,
+    pub quest_interact: bool,
     pub rows: Option<Rows>,
     pub selected: i32,
     pub page_arrows: Option<[i32; 2]>,
@@ -90,15 +95,34 @@ impl MenuCues {
         &mut self, mem: &PspMemory, prim: u32, rect: [f32; 4], uv: [f32; 4],
     ) -> bool {
         let in_lobby = mem.read_slice(0x0a05_e620, 15) == Some(b"lobby_task.ovl\0");
+        let in_quest = mem.read_slice(0x0a05_e620, 14) == Some(b"game_task.ovl\0")
+            && crate::mouse_camera::gameplay(mem);
         let in_hall = mem.read_slice(0x0a05_5ea0, 8) == Some(b"P_v00a01");
         let (x0, x1) = (rect[0].min(rect[2]), rect[0].max(rect[2]));
         let (y0, y1) = (rect[1].min(rect[3]), rect[1].max(rect[3]));
+        let norm_uv = [
+            uv[0].min(uv[2]),
+            uv[1].min(uv[3]),
+            uv[0].max(uv[2]),
+            uv[1].max(uv[3]),
+        ];
         let uv_near = |a: [f32; 4], b: [f32; 4]| {
             (a[0] - b[0]).abs() <= 1.
                 && (a[1] - b[1]).abs() <= 1.
                 && (a[2] - b[2]).abs() <= 1.
                 && (a[3] - b[3]).abs() <= 1.
         };
+        if in_quest && matches!(prim, 4 | 6) {
+            let (w, h) = (x1 - x0, y1 - y0);
+            let icon_size = (10.0..=20.0).contains(&w) && (10.0..=20.0).contains(&h);
+            let floating_icon = icon_size && x0 >= 16. && x1 <= 464. && y0 >= 24. && y1 <= 252.;
+            if floating_icon
+                && (uv_near(norm_uv, [0., 0., 16., 16.])
+                    || uv_near(norm_uv, [129., 1., 143., 15.]))
+            {
+                self.quest_interact = true;
+            }
+        }
         // Width 144 is shared by the Gathering Hall hot spring prompt
         // ("Stand Up" + "Gestures", P_v00a01 only) and the bed "Save Game Data"
         // prompt in the player's House. Outside P_v00a01, keep square/circle
@@ -129,6 +153,9 @@ impl MenuCues {
         {
             self.square_candidate = true;
             self.circle_candidate = true;
+            // Exits ("Exit" <= ~74px, "Return to Yukumo Village" >= ~214px) sit outside
+            // Farm/Hall activity ribbon widths ("Mine Ore" ~102px .. "Soak" 200px).
+            self.door_candidate = x1 <= 92. || x1 >= 204.;
             self.spring_candidate = if in_hall {
                 match x1 {
                     130. => Some(SpringAction::Change),
@@ -177,25 +204,33 @@ impl MenuCues {
             let icon_size = (10.0..=20.0).contains(&w) && (10.0..=20.0).contains(&h);
             let top_left_icon = x0 <= 24. && y0 <= 24. && w <= 20. && h <= 20.;
             let floating_icon = icon_size && x0 >= 16. && x1 <= 464. && y0 >= 24. && y1 <= 252.;
-            let square_uv = uv_near(uv, [48., 0., 64., 16.])
-                || uv_near(uv, [174., 1., 188., 15.]);
-            let circle_uv = uv_near(uv, [0., 0., 16., 16.])
-                || uv_near(uv, [129., 1., 143., 15.]);
+            let square_uv = uv_near(norm_uv, [48., 0., 64., 16.])
+                || uv_near(norm_uv, [174., 1., 188., 15.]);
+            let circle_uv = uv_near(norm_uv, [0., 0., 16., 16.])
+                || uv_near(norm_uv, [129., 1., 143., 15.]);
             if square_uv {
                 if top_left_icon && self.square_candidate {
                     if let Some(action) = self.spring_candidate.take() {
                         self.spring_action = Some(action);
                     } else {
                         self.lobby_square = true;
+                        if self.door_candidate {
+                            self.lobby_door = true;
+                        }
                     }
                     self.square_candidate = false;
+                    self.door_candidate = false;
                 } else if floating_icon {
                     self.lobby_square = true;
                 }
             } else if circle_uv {
                 if top_left_icon && self.circle_candidate {
                     self.lobby_circle = true;
+                    if self.door_candidate {
+                        self.lobby_door = true;
+                    }
                     self.circle_candidate = false;
+                    self.door_candidate = false;
                 } else if floating_icon {
                     self.lobby_circle = true;
                 }
@@ -501,6 +536,22 @@ mod tests {
         assert!(!f.touch_shortcut(&m, 6, [20., 8., 26., 21.], [99., 162., 113., 179.]));
         assert!(!f.save_data);
         assert!(f.lobby_square);
+        assert!(!f.lobby_door);
+
+        // Farm/Hall exit ribbons ("Exit" / "Return to Yukumo Village") mark lobby_door.
+        let mut exit = MenuCues::default();
+        assert!(!exit.touch_shortcut(&m, 4, [0., 6., 214., 22.], [53., 112., 54., 128.]));
+        assert!(!exit.touch_shortcut(&m, 6, [4., 7., 18., 21.], [174., 1., 188., 15.]));
+        assert!(exit.lobby_square);
+        assert!(exit.lobby_door);
+
+        // Quest floating Circle prompt activates quest_interact during live gameplay.
+        let mut qm = PspMemory::default();
+        qm.write_bytes(0x0a05_e620, b"game_task.ovl\0");
+        qm.write_u32(0x09ff_53b0, 0x09ff_53b4);
+        let mut qc = MenuCues::default();
+        assert!(!qc.touch_shortcut(&qm, 6, [259., 137., 275., 153.], [16., 0., 0., 16.]));
+        assert!(qc.quest_interact);
     }
 
     #[test]
