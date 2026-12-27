@@ -92,6 +92,7 @@ struct UpscaledTexture {
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Default))]
 struct Draw3DState {
+    world: bool,
     use_tex: bool,
     upscaled_idx: Option<usize>,
     color_write: bool,
@@ -231,6 +232,7 @@ pub struct GeState {
     pub offset_y: f32,
     /// Use touch actions in place of the native quest shortcut strip.
     pub touch_menu: bool,
+    pub track_interaction: bool,
     pub menu_cues: crate::mouse_menu::MenuCues,
     lobby_cues: crate::mouse_menu::LobbyCues,
     last_save_data: bool,
@@ -388,6 +390,7 @@ impl GeState {
             offset_x: 0.0,
             offset_y: 0.0,
             touch_menu: false,
+            track_interaction: false,
             menu_cues: Default::default(),
             lobby_cues: Default::default(),
             last_save_data: false,
@@ -1507,7 +1510,7 @@ impl GeState {
         }
         let textured = self.tex_enable && tex_size > 0 && self.tex_addr != 0;
         // Consume the vertex stream before suppressing mobile shortcut ribbons.
-        if self.touch_menu && through && textured && !self.clear_mode
+        if (self.touch_menu || self.track_interaction) && through && textured && !self.clear_mode
             && (self.tex_width, self.tex_height) == (256, 256)
         {
             let clut4_atlas = self.tex_format == 4;
@@ -1583,7 +1586,7 @@ impl GeState {
             if self.menu_cues.quest_interact {
                 self.lobby_cues.quest_interact = true;
             }
-            if suppress {
+            if self.touch_menu && suppress {
                 return;
             }
         }
@@ -1682,6 +1685,7 @@ impl GeState {
                                 } else {
                                     self.queued_target = Some((surface_key, z_key));
                                     let state = Draw3DState {
+                                        world: false,
                                         use_tex: false,
                                         upscaled_idx: None,
                                         color_write: write_color,
@@ -1730,6 +1734,7 @@ impl GeState {
                     None
                 };
                 let state = Draw3DState {
+                    world: false,
                     use_tex: textured,
                     upscaled_idx,
                     color_write: true,
@@ -2894,6 +2899,7 @@ impl GeState {
                     let z_key = (self.zbuf_ptr & 0x1fff_ffff, self.zbuf_width);
                     self.queued_target = Some((fb_key, z_key));
                     let state = Draw3DState {
+                        world: !through,
                         use_tex,
                         upscaled_idx,
                         color_write: true,
@@ -3334,6 +3340,7 @@ impl GeState {
         if let Some((pixels, depth)) = scaled {
             let scale = self.resolution_scale as i32;
             let state = Draw3DState {
+                world: false,
                 use_tex,
                 upscaled_idx,
                 color_write: true,
@@ -6534,6 +6541,7 @@ mod tests {
         mem.write_u32(RAM_BASE, 0xff00_0000);
         let original = ge.prepare_texture(&mem, 1).unwrap();
         ge.queued_batches.push(Draw3DState {
+            world: false,
             use_tex: true,
             upscaled_idx: Some(original),
             ..Default::default()

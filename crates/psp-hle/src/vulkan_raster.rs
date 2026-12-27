@@ -76,12 +76,10 @@ struct Image {
 
 impl Image {
     fn bytes(&self) -> u32 {
-        let base = self.texture.width() * self.texture.height() * 4;
-        if self.texture.mip_level_count() > 1 {
-            base + base / 3
-        } else {
-            base
-        }
+        let (w, h) = (self.texture.width(), self.texture.height());
+        (0..self.texture.mip_level_count())
+            .map(|level| (w >> level).max(1) * (h >> level).max(1) * 4)
+            .sum()
     }
 }
 
@@ -788,7 +786,8 @@ impl VulkanRaster {
                 batch_flags = u32::from(state.use_tex)
                     | (u32::from(state.tex_func & 7 == 3) << 1)
                     | (u32::from(state.tex_func & 0x100 != 0) << 2)
-                    | (u32::from(double_src) << 3);
+                    | (u32::from(double_src) << 3)
+                    | (u32::from(state.world) << 4);
                 batch_alpha = if state.a_test {
                     state.a_test_func | state.a_test_ref << 8 | state.a_test_mask << 16
                 } else {
@@ -798,7 +797,7 @@ impl VulkanRaster {
                     (t.uv_scale[0], t.uv_scale[1])
                 });
             }
-            let linear = use_linear_texture_filter(
+            let linear = batch_flags & 16 != 0 || use_linear_texture_filter(
                 batch_tex_filter,
                 [tri.v0, tri.v1, tri.v2],
                 tri.inv_area * inv_scale,
@@ -1054,7 +1053,8 @@ impl VulkanRaster {
                 batch_flags = u32::from(state.use_tex)
                     | (u32::from(state.tex_func & 7 == 3) << 1)
                     | (u32::from(state.tex_func & 0x100 != 0) << 2)
-                    | (u32::from(double_src) << 3);
+                    | (u32::from(double_src) << 3)
+                    | (u32::from(state.world) << 4);
                 batch_alpha = if state.a_test {
                     state.a_test_func | state.a_test_ref << 8 | state.a_test_mask << 16
                 } else {
@@ -1064,7 +1064,7 @@ impl VulkanRaster {
                     (t.uv_scale[0], t.uv_scale[1])
                 });
             }
-            let linear = use_linear_texture_filter(
+            let linear = batch_flags & 16 != 0 || use_linear_texture_filter(
                 batch_tex_filter,
                 [tri.v0, tri.v1, tri.v2],
                 tri.inv_area * inv_scale,
@@ -1689,9 +1689,9 @@ mod tests {
         gpu.ensure_image_binding(Draw { texture: 2, ..draw }, &[]);
         let binding = Arc::downgrade(gpu.images[&2].bindings[3].as_ref().unwrap());
         gpu.retire_image(2);
-        assert_eq!(gpu.image_pool.bytes, 128);
+        assert_eq!(gpu.image_pool.bytes, (8 * 4 + 4 * 2 + 2) * 4);
         gpu.upload_image(3, 4, 8, &[0; 32]);
-        assert_eq!(gpu.image_pool.bytes, 128);
+        assert_eq!(gpu.image_pool.bytes, (8 * 4 + 4 * 2 + 2) * 4);
         gpu.upload_image(4, 8, 4, &[0xff00_ff00; 32]);
         assert_eq!(gpu.image_pool.bytes, 0);
         assert!(Arc::ptr_eq(
@@ -1710,6 +1710,7 @@ mod tests {
         pixels[0] = 0xffab_cdef;
         depth[0] = 42;
         let state = Draw3DState {
+            world: false,
             use_tex: false,
             upscaled_idx: None,
             color_write: true,
@@ -1801,6 +1802,7 @@ mod tests {
         let mut pixels = vec![0u32; 480 * 272];
         let depth = vec![u16::MAX; pixels.len()];
         let state = Draw3DState {
+            world: false,
             use_tex: false,
             upscaled_idx: None,
             color_write: true,

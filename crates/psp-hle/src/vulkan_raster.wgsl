@@ -50,9 +50,25 @@ fn alpha_pass(alpha: u32, reference: u32, condition: u32) -> bool {
 }
 
 fn shade(input: FragmentInput) -> vec4<f32> {
+    // Derivatives must be evaluated before texture-dependent control flow.
+    let dx = dpdx(input.uv);
+    let dy = dpdy(input.uv);
     var color = input.color;
     if (input.flags & 1u) != 0u {
-        let texel = textureSampleLevel(image, image_sampler, input.uv, 0.0);
+        var texel: vec4<f32>;
+        if (input.flags & 16u) != 0u {
+            // Tighten bilinear transitions for close materials. Fade to the
+            // original gradients for mipmapped, anisotropic distant surfaces.
+            let size = vec2<f32>(textureDimensions(image, 0));
+            let footprint = max(length(dx * size), length(dy * size));
+            let f = fract(input.uv * size - 0.5);
+            let curve = f * (1.0 - f) * (2.0 * f - 1.0);
+            let uv = input.uv + curve * (0.65 * (1.0 - smoothstep(0.25, 1.0, footprint))) / size;
+            texel = textureSampleGrad(image, image_sampler, uv, dx, dy);
+        } else {
+            // Screen-space glyphs, HUD atlases and menus must stay on level zero.
+            texel = textureSampleLevel(image, image_sampler, input.uv, 0.0);
+        }
         if (input.flags & 2u) != 0u {
             color = texel;
         } else {

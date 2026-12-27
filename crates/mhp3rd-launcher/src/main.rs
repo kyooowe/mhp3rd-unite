@@ -14,6 +14,7 @@ mod mouse;
 mod navigation;
 mod item_wheel;
 mod quest_hud;
+mod quest_actions;
 mod targeting;
 mod saves;
 mod scene;
@@ -111,6 +112,8 @@ struct RuntimeShared {
     #[cfg(any(test, target_os = "android"))]
     guard_tap: touch::guard::GuardTap,
     visibility: scene::Visibility,
+    return_prompt: quest_actions::ReturnPrompt,
+    adhoc: bool,
     ctrl_buttons: AtomicU32,
     ctrl_lx: AtomicU8,
     ctrl_ly: AtomicU8,
@@ -155,6 +158,8 @@ impl RuntimeShared {
             #[cfg(any(test, target_os = "android"))]
             guard_tap: Default::default(),
             visibility: Default::default(),
+            return_prompt: Default::default(),
+            adhoc: false,
             ctrl_buttons: AtomicU32::new(0),
             ctrl_lx: AtomicU8::new(128),
             ctrl_ly: AtomicU8::new(128),
@@ -578,6 +583,7 @@ fn spawn_emulation_worker(
         .spawn(move || {
             #[cfg(target_os = "windows")]
             let _timer_guard = win_timer::TimerPeriodGuard::enable_1ms();
+            cpu.ge.track_interaction = cpu.is_portable_3rd_hd();
             cpu.ge.touch_menu = cfg!(target_os = "android") && cpu.is_portable_3rd_hd();
             // Start host audio only after the unrendered quest setup completes.
             if dev_save.is_some() {
@@ -642,7 +648,9 @@ fn spawn_emulation_worker(
 
             #[cfg(target_os = "android")]
             let mut last_task = [0u8; 16];
-            #[cfg(target_os = "android")]
+            let mut select_down = false;
+            let mut consume_select = false;
+            let mut gather = quest_actions::Gather::default();
             let mut last_lobby_cues = psp_hle::mouse_menu::LobbyCues::default();
             let mut scenes = scene::Detector::default();
             let mut skip_pulse = scene::SkipPulse::default();
@@ -762,6 +770,23 @@ fn spawn_emulation_worker(
                 }
                 cpu.ctrl_lx = if controls_enabled { shared.ctrl_lx.load(Ordering::Relaxed) } else { 128 };
                 cpu.ctrl_ly = if controls_enabled { shared.ctrl_ly.load(Ordering::Relaxed) } else { 128 };
+                let select = buttons & 1 != 0;
+                if !select { consume_select = false; }
+                if select && !select_down && shared.return_prompt.visible() {
+                    shared.return_prompt.request();
+                    consume_select = true;
+                }
+                select_down = select;
+                if consume_select { buttons &= !1; }
+                // The launcher has no synchronized ad-hoc ready messages.
+                // Never shorten a timer when networking is enabled.
+                let solo = !shared.adhoc && hunting && shared.visibility.get() == scene::Scene::Controls;
+                shared.return_prompt.update(&mut mem, solo);
+                let gathering = playing && buttons == 0x2000
+                    && cpu.ctrl_lx.abs_diff(128) <= 24 && cpu.ctrl_ly.abs_diff(128) <= 24
+                    && mem.read_u32(GUEST_TASK_NAME_ADDR) == u32::from_le_bytes(*b"game")
+                    && psp_hle::weapon::hunter(&mem).is_some_and(|a| mem.read_u32(a + 0x27c) & 8 == 0);
+                buttons = gather.filter(buttons, gathering, last_lobby_cues.quest_interact);
                 cpu.ctrl_buttons = buttons | fast_boot_buttons;
 
                 let action_bits = buttons & 0x0000_6008; // PSP_CIRCLE | PSP_CROSS | PSP_START
@@ -1098,6 +1123,9 @@ fn spawn_emulation_worker(
                     let geometry = if vulkan.is_none() && interpolation_enabled {
                         cpu.ge.take_geometry_frame(fb, stride, fmt)
                     } else { recorded };
+                    if cpu.ge.list_count != last_list_count {
+                        last_lobby_cues = cpu.ge.take_lobby_cues();
+                    }
                     if let Ok(mut guard) = shared.fb.lock() {
                         std::mem::swap(&mut guard.pixels, &mut scratch_pixels);
                         guard.quest = quest;
@@ -1107,10 +1135,6 @@ fn spawn_emulation_worker(
                             guard.edge_previews = edge_previews;
                             guard.wheel_offset = item_input.offset;
                             guard.wheel_visible = show_hud && cpu.ge.item_hud_visible() && playing;
-                            #[cfg(target_os = "android")]
-                            if cpu.ge.list_count != last_list_count {
-                                last_lobby_cues = cpu.ge.take_lobby_cues();
-                            }
                             #[cfg(target_os = "android")]
                             let lobby = last_lobby_cues;
                             guard.quest_interact = playing && lobby.quest_interact;
@@ -1833,6 +1857,7 @@ impl LauncherApp {
                         shared
                             .sfx_volume_bits
                             .store(self.config.sfx_volume.to_bits(), Ordering::Relaxed);
+                        shared.adhoc = self.config.adhoc.enabled;
                         let shared = Arc::new(shared);
                         shared
                             .capture_geometry
@@ -2377,6 +2402,21 @@ impl LauncherApp {
                             rt.touch.items.layout(rect, self.config.item_hud_percent);
                         }
                         rt.wheel.paint(ui.painter(), rect, self.config.item_hud_percent);
+                    }
+                    if show_overlay && text_request.is_none() && rt.shared.return_prompt.visible() {
+                        let button = quest_actions::skip_rect(ctx.screen_rect());
+                        let label = if cfg!(target_os = "android") {
+                            "Skip".to_owned()
+                        } else if device == weapon_hud::KEYBOARD {
+                            format!("Skip  [{}]", self.weapon_keys.select)
+                        } else {
+                            "Skip  [Select]".to_owned()
+                        };
+                        let gold = egui::Color32::from_rgb(255,207,124);
+                        ui.painter().rect(button, 14, egui::Color32::from_black_alpha(200),
+                            egui::Stroke::new(1.,gold), egui::StrokeKind::Inside);
+                        ui.painter().text(button.center(), egui::Align2::CENTER_CENTER, label,
+                            egui::FontId::proportional(button.height()*0.34),gold);
                     }
                     let target_inset = if targets_enabled && show_overlay && text_request.is_none() {
                         let mut hud = rt.shared.targets.lock().unwrap();

@@ -377,9 +377,8 @@ impl Overlay {
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn set_quest_interact(&mut self, active: bool) {
-        if self.quest_interact && !active && self.attack.is_some_and(|a| !a.drawn) {
-            self.fingers.retain(|f| !matches!(f.role, Action(4, _)));
-        }
+        // Keep ownership through the gathering animation. The emulation
+        // worker gates the next press on a fresh guest interaction prompt.
         self.quest_interact = active;
     }
 
@@ -581,6 +580,9 @@ impl Overlay {
         if self.attack.is_some_and(|a| a.drawn) && attack.is_some_and(|a| !a.drawn) {
             self.fingers.retain(|f| !matches!(f.role, Action(7, _)));
         }
+        if self.attack.is_some_and(|a| !a.drawn) && attack.is_some_and(|a| a.drawn) {
+            self.fingers.retain(|f| !matches!(f.role, Action(4, _)));
+        }
         self.attack = attack;
         let mut exit = false;
         let mut screen_tap = None;
@@ -604,6 +606,12 @@ impl Overlay {
             }
             for event in &i.events {
                 if let egui::Event::Touch { id, phase, pos, .. } = event {
+                    if *phase == TouchPhase::Start && shared.return_prompt.visible()
+                        && crate::quest_actions::skip_rect(area).contains(*pos)
+                    {
+                        shared.return_prompt.request();
+                        continue;
+                    }
                     if *phase == TouchPhase::Start && self.menu == MenuState::Closed
                         && shared.targets.lock().unwrap().tap(self.viewport.unwrap_or(area), *pos)
                     {
@@ -1294,8 +1302,15 @@ mod tests {
         assert_eq!(q.controls(screen(), Settings::default(), sheathed)[4].r, 0.);
         q.set_quest_interact(true);
         assert!(q.controls(screen(), Settings::default(), sheathed)[4].r > 0.);
+        let pad = q.controls(screen(), Settings::default(), sheathed);
+        q.attack = sheathed;
+        q.event(&pad, TouchId(42), TouchPhase::Start, pad[4].center, 0.);
         q.set_quest_interact(false);
-        assert_eq!(q.controls(screen(), Settings::default(), sheathed)[4].r, 0.);
+        let hidden = q.controls(screen(), Settings::default(), sheathed);
+        assert_eq!(hidden[4].r, 0.);
+        assert_eq!(q.state(&hidden).0, SECONDARY);
+        q.event(&hidden, TouchId(42), TouchPhase::End, pad[4].center, 0.);
+        assert_eq!(q.state(&hidden).0, 0);
         let mut o = Overlay::default();
         o.set_menu(MenuState::Village(VillagePrompt::default()));
         let controls = o.controls(screen(), Settings::default(), None);

@@ -51,6 +51,11 @@ python android/build.py --abi x86_64
 
 The script signs and verifies the APK in `target/android/`. It generates a local debug key on the first run. Keep that key for subsequent test updates. Use separate release signing before distribution. Game files and saves are excluded.
 
+## Quest shortcuts
+
+- Stand still with your weapon sheathed and hold **Interact** to gather, mine or carve repeatedly. Keep holding through the animation. Releasing the button stops the next action.
+- In an offline hunt, **Skip** appears at the top center during the return countdown. Tap it after carving to proceed to the normal quest finish and rewards. Ad-Hoc mode disables this shortcut.
+
 ## Android performance
 
 ARM64 uses the JIT with interpreter fallback. On compatible devices the launcher and renderer share a Vulkan device. The launcher falls back to OpenGL ES if Vulkan initialization fails. Android video decoding uses MediaCodec for planar YUV420 and NV12 output.
