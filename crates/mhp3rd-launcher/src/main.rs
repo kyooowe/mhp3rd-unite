@@ -1717,6 +1717,41 @@ impl LauncherApp {
                         #[cfg(not(target_os = "android"))]
                         cpu.ge
                             .set_keyboard_prompts(self.resolved_bindings.keyboard_prompts());
+                        let pack_dir = std::env::var_os("MHP3RD_TEXTURE_PACK")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from("textures"));
+                        if pack_dir.is_dir() {
+                            let pack = psp_hle::texture_pack::TexturePack::scan(
+                                &pack_dir,
+                                decode_texture_image,
+                            );
+                            if !pack.is_empty() {
+                                self.log(
+                                    "INFO",
+                                    &format!(
+                                        "Loaded {} HD texture replacement(s) from {}",
+                                        pack.len(),
+                                        pack_dir.display()
+                                    ),
+                                );
+                                cpu.ge.set_texture_pack(Some(pack));
+                            }
+                        }
+                        if let Some(dump_dir) = std::env::var_os("MHP3RD_DUMP_TEXTURES") {
+                            if let Some(dumper) = psp_hle::texture_pack::TextureDumper::new(
+                                &dump_dir,
+                                encode_texture_png,
+                            ) {
+                                self.log(
+                                    "INFO",
+                                    &format!(
+                                        "Dumping native textures to {}",
+                                        PathBuf::from(dump_dir).display()
+                                    ),
+                                );
+                                cpu.ge.set_texture_dump(Some(dumper));
+                            }
+                        }
                         let mut display = None;
                         if self.config.vulkan {
                             let adapter = if let Some(window) = &self.wgpu_display {
@@ -4006,6 +4041,26 @@ fn decode_png_texture(
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     Some(ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
+}
+
+fn decode_texture_image(bytes: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
+    let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let w = rgba.width();
+    let h = rgba.height();
+    let pixels = rgba
+        .as_raw()
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    Some((w, h, pixels))
+}
+
+fn encode_texture_png(path: &std::path::Path, width: u32, height: u32, pixels: &[u32]) -> bool {
+    let mut raw = Vec::with_capacity(pixels.len() * 4);
+    for &p in pixels {
+        raw.extend_from_slice(&p.to_le_bytes());
+    }
+    image::RgbaImage::from_raw(width, height, raw).is_some_and(|img| img.save(path).is_ok())
 }
 
 #[cfg(not(target_os = "android"))]

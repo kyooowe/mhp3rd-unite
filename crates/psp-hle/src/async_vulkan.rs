@@ -21,7 +21,7 @@ use super::{
 
 pub(in crate::ge) struct TexPacket {
     pub id: u64,
-    pub scale: u32,
+    pub uv_scale: [f32; 2],
     pub width: u32,
     pub height: u32,
     // A queued batch may have no surviving triangles. Only the renderer

@@ -17,7 +17,9 @@ pub mod nid;
 mod sas;
 mod savedata;
 mod skill_descriptions;
+pub mod texture_pack;
 mod vfpu;
+mod xbrz;
 pub mod utility;
 
 #[cfg(test)]

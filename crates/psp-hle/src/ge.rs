@@ -82,6 +82,7 @@ struct UpscaledTexture {
     page_start: u32,
     page_versions: Vec<u64>,
     scale: u32,
+    uv_scale: [f32; 2],
     width: u32,
     height: u32,
     pixels: std::sync::Arc<Vec<u32>>,
@@ -269,6 +270,8 @@ pub struct GeState {
     tex_addr_index: rustc_hash::FxHashMap<u32, Vec<usize>>,
     tex_rewrites: rustc_hash::FxHashMap<(u32, u32, u32, u32), u8>,
     list_tex_cache: rustc_hash::FxHashMap<TextureCacheKey, Option<usize>>,
+    texture_pack: Option<crate::texture_pack::TexturePack>,
+    texture_dump: Option<crate::texture_pack::TextureDumper>,
     in_execute_list: bool,
     synced_surfaces: HashSet<(u32, u32, u32)>,
     scratch_row: Vec<u32>,
@@ -426,6 +429,8 @@ impl GeState {
             tex_addr_index: rustc_hash::FxHashMap::default(),
             tex_rewrites: rustc_hash::FxHashMap::default(),
             list_tex_cache: rustc_hash::FxHashMap::default(),
+            texture_pack: None,
+            texture_dump: None,
             in_execute_list: false,
             synced_surfaces: HashSet::default(),
             scratch_row: Vec::new(),
@@ -834,6 +839,26 @@ impl GeState {
             return if glyph { scaled.map(f32::round) } else { scaled };
         }
         rect
+    }
+
+    pub fn set_texture_pack(&mut self, pack: Option<crate::texture_pack::TexturePack>) {
+        self.flush_queued_3d();
+        if let Some(gpu) = self.vulkan.as_mut() {
+            for texture in &self.upscaled_textures {
+                gpu.retire_image(texture.id);
+            }
+        }
+        self.upscaled_textures.clear();
+        self.tex_bytes_used = 0;
+        self.tex_addr_index.clear();
+        self.tex_rewrites.clear();
+        self.list_tex_cache.clear();
+        self.opaque_sprites.clear();
+        self.texture_pack = pack;
+    }
+
+    pub fn set_texture_dump(&mut self, dumper: Option<crate::texture_pack::TextureDumper>) {
+        self.texture_dump = dumper;
     }
 
     pub fn set_keyboard_prompts(&mut self, prompts: KeyboardPrompts) {
@@ -2379,9 +2404,12 @@ impl GeState {
                         } else {
                             None
                         };
-                        let tex_scale = upscaled_idx
-                            .map(|u_i| self.upscaled_textures[u_i].scale)
-                            .unwrap_or(1);
+                        let (u_scale, v_scale) = upscaled_idx
+                            .map(|u_i| {
+                                let t = &self.upscaled_textures[u_i];
+                                (t.uv_scale[0] * t.width as f32, t.uv_scale[1] * t.height as f32)
+                            })
+                            .unwrap_or((1.0, 1.0));
                         let mut all_opaque = texture_bytes.is_some();
                         let mut all_covered = texture_bytes.is_some();
                         let mut cached_pixels = if texture_bytes.is_some() {
@@ -2400,21 +2428,12 @@ impl GeState {
                         let u_start = lu0
                             + (lu1 - lu0) * ((start_x as f32 + 0.5) / scale as f32 - min_x as f32)
                                 / w;
-                        let u_scale = if upscaled_idx.is_some() {
-                            tex_scale as f32
-                        } else {
-                            1.0
-                        };
                         let mut copy_row = false;
                         let mut cached_v = None;
                         for y in cy0 * scale..cy1 * scale {
                             let ty = ((y as f32 + 0.5) / scale as f32 - min_y as f32) / h;
                             let fv = (lv0 + (lv1 - lv0) * ty).max(0.0);
-                            let tv = if upscaled_idx.is_some() {
-                                (fv * tex_scale as f32) as u32
-                            } else {
-                                fv as u32
-                            };
+                            let tv = (fv * v_scale) as u32;
                             if cached_v != Some(tv) {
                                 copy_row = true;
                                 let mut previous_texel = None;
@@ -3846,26 +3865,42 @@ impl GeState {
                 }
             }
         }
-        let (up_w, up_h, mut pixels) = match tex_scale {
-            1 => (w, h, base),
-            2 => (w * 2, h * 2, scale2x_rgba(&base, w, h)),
-            3 => (w * 3, h * 3, scale3x_rgba(&base, w, h)),
-            _ => {
-                let mid = scale2x_rgba(&base, w, h);
-                (w * 4, h * 4, scale2x_rgba(&mid, w * 2, h * 2))
+        let mut replacement = None;
+        if self.texture_pack.is_some() || self.texture_dump.is_some() {
+            let hash = crate::texture_pack::hash_rgba(w as u32, h as u32, &base);
+            if let Some(dumper) = self.texture_dump.as_mut() {
+                dumper.dump_once(hash, w as u32, h as u32, &base);
             }
+            if let Some(pack) = self.texture_pack.as_ref() {
+                replacement = pack.load(hash);
+            }
+        }
+        let (up_w, up_h, mut pixels, entry_scale) = if let Some((rw, rh, rpix)) = replacement {
+            let s = (rw / (w as u32).max(1)).max(1);
+            (rw as usize, rh as usize, rpix, s)
+        } else if tex_scale <= 1 {
+            (w, h, base, 1)
+        } else {
+            let (uw, uh, upix) = crate::xbrz::scale_rgba(&base, w, h, tex_scale);
+            (uw, uh, upix, tex_scale)
         };
+        let uv_scale = [1.0 / w as f32, 1.0 / h as f32];
         if let Some(prompts) = &self.keyboard_prompts {
-            if self.has_keyboard_atlas_format() && KeyboardPrompts::is_atlas(bytes) {
-                prompts.paint_atlas(&mut pixels, tex_scale as usize);
+            if up_w == w * entry_scale as usize
+                && up_h == h * entry_scale as usize
+                && self.has_keyboard_atlas_format()
+                && KeyboardPrompts::is_atlas(bytes)
+            {
+                prompts.paint_atlas(&mut pixels, entry_scale as usize);
             }
         }
 
         let entry_bytes = pixels.len() * 4 + if track_pages { 0 } else { bytes.len() };
-        // Tracked generations never revert. The same key has the same size,
-        // but queued batches must keep their original pixels until submission.
+        // Tracked generations never revert. Only reuse a stale slot when the
+        // replacement image keeps the same buffer size and is not queued.
         let replace = stale_slot.filter(|&idx| {
-            !self.queued_batches.iter().any(|b| b.upscaled_idx == Some(idx))
+            self.upscaled_textures[idx].pixels.len() == pixels.len()
+                && !self.queued_batches.iter().any(|b| b.upscaled_idx == Some(idx))
         });
         while replace.is_none()
             && (self.tex_bytes_used + entry_bytes > self.texture_budget
@@ -3955,7 +3990,8 @@ impl GeState {
             },
             page_start,
             page_versions,
-            scale: tex_scale,
+            scale: entry_scale,
+            uv_scale,
             width: up_w as u32,
             height: up_h as u32,
             pixels: std::sync::Arc::new(pixels),
@@ -4025,7 +4061,7 @@ impl GeState {
                             let idx = tex_packets.len();
                             tex_packets.push(vulkan_raster::TexPacket {
                                 id: tex.id,
-                                scale: tex.scale,
+                                uv_scale: tex.uv_scale,
                                 width: tex.width,
                                 height: tex.height,
                                 pixels: std::sync::Arc::clone(&tex.pixels),
@@ -4920,6 +4956,7 @@ fn texture_coordinate(raw: i32, size: u32, clamp: bool) -> u32 {
     }
 }
 
+#[cfg(test)]
 fn scale2x_rgba(src: &[u32], w: usize, h: usize) -> Vec<u32> {
     let mut dst = vec![0; 4 * w * h];
     if w == 0 || h == 0 {
@@ -4967,7 +5004,7 @@ fn scale2x_rgba(src: &[u32], w: usize, h: usize) -> Vec<u32> {
 
 // SSE2 is available on every x86-64 CPU. Process four adjacent interior
 // pixels per group. Return the start of the remaining scalar tail.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "sse2")]
 fn scale2x_interior(
     above: &[u32],
@@ -5002,77 +5039,6 @@ fn scale2x_interior(
         write(bottom, b);
     }
     end
-}
-
-fn scale3x_rgba(src: &[u32], w: usize, h: usize) -> Vec<u32> {
-    let out_w = w * 3;
-    let mut dst = vec![0u32; out_w * h * 3];
-    for y in 0..h {
-        let ym = y.saturating_sub(1);
-        let yp = (y + 1).min(h - 1);
-        let row_m = ym * w;
-        let row = y * w;
-        let row_p = yp * w;
-        let out0 = (y * 3) * out_w;
-        let out1 = out0 + out_w;
-        let out2 = out1 + out_w;
-        for x in 0..w {
-            let xm = x.saturating_sub(1);
-            let xp = (x + 1).min(w - 1);
-            let a = src[row_m + xm];
-            let b = src[row_m + x];
-            let c = src[row_m + xp];
-            let d = src[row + xm];
-            let e = src[row + x];
-            let f = src[row + xp];
-            let g = src[row_p + xm];
-            let h_px = src[row_p + x];
-            let i = src[row_p + xp];
-
-            let (e0, e1, e2, e3, e4, e5, e6, e7, e8) = if b != h_px && d != f {
-                (
-                    if d == b { d } else { e },
-                    if (d == b && e != c) || (b == f && e != a) {
-                        b
-                    } else {
-                        e
-                    },
-                    if b == f { f } else { e },
-                    if (d == b && e != g) || (d == h_px && e != a) {
-                        d
-                    } else {
-                        e
-                    },
-                    e,
-                    if (b == f && e != i) || (h_px == f && e != c) {
-                        f
-                    } else {
-                        e
-                    },
-                    if d == h_px { d } else { e },
-                    if (d == h_px && e != i) || (h_px == f && e != g) {
-                        h_px
-                    } else {
-                        e
-                    },
-                    if h_px == f { f } else { e },
-                )
-            } else {
-                (e, e, e, e, e, e, e, e, e)
-            };
-            let ox = x * 3;
-            dst[out0 + ox] = e0;
-            dst[out0 + ox + 1] = e1;
-            dst[out0 + ox + 2] = e2;
-            dst[out1 + ox] = e3;
-            dst[out1 + ox + 1] = e4;
-            dst[out1 + ox + 2] = e5;
-            dst[out2 + ox] = e6;
-            dst[out2 + ox + 1] = e7;
-            dst[out2 + ox + 2] = e8;
-        }
-    }
-    dst
 }
 
 #[inline(always)]
@@ -6756,17 +6722,21 @@ mod tests {
             let expected_scale = scale.min(4);
             assert_eq!(up.width, 3 * expected_scale);
             assert_eq!(up.height, 3 * expected_scale);
-            // Center texel (1,1) is `b`, surrounded by `a`, so its corner subpixel smooths to `a`.
-            assert_eq!(
-                sample_upscaled_coords(
-                    up,
-                    expected_scale as i32,
-                    expected_scale as i32,
-                    true,
-                    true
-                ),
-                a
+            // Center texel (1,1) is `b`, adjacent to `a` on its top-left diagonal.
+            // xBRZ 2x anti-aliases the corner (3/4 toward `a`); 3x/4x fill it with `a`.
+            let corner = sample_upscaled_coords(
+                up,
+                expected_scale as i32,
+                expected_scale as i32,
+                true,
+                true,
             );
+            if expected_scale == 2 {
+                assert_ne!(corner, b);
+                assert!((corner & 0xff) > (b & 0xff) && (corner & 0xff) <= (a & 0xff));
+            } else {
+                assert_eq!(corner, a);
+            }
         }
 
         // Mutating texture memory creates a fresh cache entry reflecting the new texel.

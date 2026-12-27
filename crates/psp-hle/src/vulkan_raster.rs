@@ -76,7 +76,12 @@ struct Image {
 
 impl Image {
     fn bytes(&self) -> u32 {
-        self.texture.width() * self.texture.height() * 4
+        let base = self.texture.width() * self.texture.height() * 4;
+        if self.texture.mip_level_count() > 1 {
+            base + base / 3
+        } else {
+            base
+        }
     }
 }
 
@@ -145,6 +150,7 @@ pub(super) struct VulkanRaster {
     pipelines: HashMap<PipelineKey, gpu::RenderPipeline>,
     images: HashMap<u64, Image>,
     image_pool: ImagePool,
+    mip_scratch: Vec<u32>,
     vertices: Vec<u32>,
     pipeline_keys: Vec<PipelineKey>,
     vertex_buffers: Vec<Arc<gpu::Buffer>>,
@@ -292,11 +298,15 @@ impl VulkanRaster {
             } else {
                 gpu::FilterMode::Nearest
             };
+            let linear = i & 4 != 0;
             device.create_sampler(&gpu::SamplerDescriptor {
                 address_mode_u: address(1),
                 address_mode_v: address(2),
                 mag_filter: filter,
                 min_filter: filter,
+                mipmap_filter: filter,
+                lod_max_clamp: if linear { 32.0 } else { 0.0 },
+                anisotropy_clamp: if linear { 16 } else { 1 },
                 ..Default::default()
             })
         });
@@ -322,6 +332,7 @@ impl VulkanRaster {
             pipelines: HashMap::default(),
             images: HashMap::default(),
             image_pool: ImagePool::default(),
+            mip_scratch: Vec::new(),
             vertices: Vec::new(),
             pipeline_keys: Vec::new(),
             draws: Vec::new(),
@@ -571,10 +582,12 @@ impl VulkanRaster {
 
     fn upload_image(&mut self, id: u64, width: u32, height: u32, pixels: &[u32]) {
         let size = extent(width, height);
+        let mip_levels = mip_levels_for(width, height);
         let image = self.image_pool.take(size).unwrap_or_else(|| {
-            let texture = make_texture(
+            let texture = make_texture_mips(
                 &self.device,
                 size,
+                mip_levels,
                 COLOR,
                 gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_DST,
             );
@@ -590,6 +603,54 @@ impl VulkanRaster {
             layout(width * 4, 0),
             size,
         );
+        if mip_levels > 1 {
+            let mut prev_w = width as usize;
+            let mut prev_h = height as usize;
+            let mut prev_start = 0usize;
+            self.mip_scratch.clear();
+            for level in 1..mip_levels {
+                let mw = (prev_w / 2).max(1);
+                let mh = (prev_h / 2).max(1);
+                let dst_start = self.mip_scratch.len();
+                let dst_len = mw * mh;
+                self.mip_scratch.resize(dst_start + dst_len, 0);
+                let (prev_buf, dst_all) = self.mip_scratch.split_at_mut(dst_start);
+                let src_slice = if level == 1 {
+                    pixels
+                } else {
+                    &prev_buf[prev_start..prev_start + prev_w * prev_h]
+                };
+                let dst_slice = &mut dst_all[..dst_len];
+                for y in 0..mh {
+                    let y0 = (y * 2).min(prev_h - 1);
+                    let y1 = (y * 2 + 1).min(prev_h - 1);
+                    let dst_row = &mut dst_slice[y * mw..(y + 1) * mw];
+                    for (x, out) in dst_row.iter_mut().enumerate() {
+                        let x0 = (x * 2).min(prev_w - 1);
+                        let x1 = (x * 2 + 1).min(prev_w - 1);
+                        let p00 = src_slice[y0 * prev_w + x0];
+                        let p10 = src_slice[y0 * prev_w + x1];
+                        let p01 = src_slice[y1 * prev_w + x0];
+                        let p11 = src_slice[y1 * prev_w + x1];
+                        *out = downsample_2x2_premul(p00, p10, p01, p11);
+                    }
+                }
+                self.queue.write_texture(
+                    gpu::TexelCopyTextureInfo {
+                        texture: &image.texture,
+                        mip_level: level,
+                        origin: gpu::Origin3d::ZERO,
+                        aspect: gpu::TextureAspect::All,
+                    },
+                    bytemuck::cast_slice(dst_slice),
+                    layout((mw as u32) * 4, 0),
+                    extent(mw as u32, mh as u32),
+                );
+                prev_start = dst_start;
+                prev_w = mw;
+                prev_h = mh;
+            }
+        }
         self.images.insert(id, image);
     }
 
@@ -734,10 +795,7 @@ impl VulkanRaster {
                     1
                 };
                 (batch_u_scale, batch_v_scale) = texture.map_or((1.0, 1.0), |t| {
-                    (
-                        t.scale as f32 / t.width as f32,
-                        t.scale as f32 / t.height as f32,
-                    )
+                    (t.uv_scale[0], t.uv_scale[1])
                 });
             }
             let linear = use_linear_texture_filter(
@@ -1003,10 +1061,7 @@ impl VulkanRaster {
                     1
                 };
                 (batch_u_scale, batch_v_scale) = texture.map_or((1.0, 1.0), |t| {
-                    (
-                        t.scale as f32 / t.width as f32,
-                        t.scale as f32 / t.height as f32,
-                    )
+                    (t.uv_scale[0], t.uv_scale[1])
                 });
             }
             let linear = use_linear_texture_filter(
@@ -1483,22 +1538,76 @@ fn extent(width: u32, height: u32) -> gpu::Extent3d {
     }
 }
 
-fn make_texture(
+fn mip_levels_for(width: u32, height: u32) -> u32 {
+    if width.min(height) < 4 {
+        return 1;
+    }
+    let mut levels = 1u32;
+    let mut w = width;
+    let mut h = height;
+    while w >= 2 && h >= 2 && levels < 6 {
+        w /= 2;
+        h /= 2;
+        levels += 1;
+    }
+    levels
+}
+
+/// Premultiplied-alpha-aware 2x2 box filter so cutout foliage/hair edges do
+/// not develop dark fringes when mipmapped in the distance.
+#[inline(always)]
+fn downsample_2x2_premul(p00: u32, p10: u32, p01: u32, p11: u32) -> u32 {
+    let ps = [p00, p10, p01, p11];
+    let mut sum_a = 0u32;
+    let mut sum_r = 0u32;
+    let mut sum_g = 0u32;
+    let mut sum_b = 0u32;
+    for p in ps {
+        let a = (p >> 24) & 0xFF;
+        sum_a += a;
+        sum_r += (p & 0xFF) * a;
+        sum_g += ((p >> 8) & 0xFF) * a;
+        sum_b += ((p >> 16) & 0xFF) * a;
+    }
+    let a = (sum_a + 2) / 4;
+    if sum_a == 0 {
+        let r = ps.iter().map(|p| p & 0xFF).sum::<u32>() / 4;
+        let g = ps.iter().map(|p| (p >> 8) & 0xFF).sum::<u32>() / 4;
+        let b = ps.iter().map(|p| (p >> 16) & 0xFF).sum::<u32>() / 4;
+        return r | (g << 8) | (b << 16);
+    }
+    let r = (sum_r + sum_a / 2) / sum_a;
+    let g = (sum_g + sum_a / 2) / sum_a;
+    let b = (sum_b + sum_a / 2) / sum_a;
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
+fn make_texture_mips(
     device: &gpu::Device,
     size: gpu::Extent3d,
+    mip_level_count: u32,
     format: gpu::TextureFormat,
     usage: gpu::TextureUsages,
 ) -> gpu::Texture {
     device.create_texture(&gpu::TextureDescriptor {
         label: None,
         size,
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: gpu::TextureDimension::D2,
         format,
         usage,
         view_formats: &[],
     })
+}
+
+fn make_texture(
+    device: &gpu::Device,
+    size: gpu::Extent3d,
+    format: gpu::TextureFormat,
+    usage: gpu::TextureUsages,
+) -> gpu::Texture {
+    make_texture_mips(device, size, 1, format, usage)
 }
 
 fn copy_texture(
@@ -1671,7 +1780,7 @@ mod tests {
         // Only the second packet below actually needs the image on the GPU.
         let textured = Draw3DState { use_tex: true, upscaled_idx: Some(0), ..state };
         let packets = [TexPacket {
-            id: 47, scale: 1, width: 1, height: 1, pixels: Arc::new(vec![0xffff_ffff]),
+            id: 47, uv_scale: [1.0, 1.0], width: 1, height: 1, pixels: Arc::new(vec![0xffff_ffff]),
         }];
         let first = triangle(100., 0xffff_ffff);
         assert!(gpu.draw_packets_with_fallback(
