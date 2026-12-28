@@ -49,6 +49,45 @@ fn alpha_pass(alpha: u32, reference: u32, condition: u32) -> bool {
     }
 }
 
+fn sample_bicubic_rgb(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
+    // Fast 5-tap Catmull-Rom cross filter using explicit gradients so hardware
+    // Repeat/Clamp addressing stays seamless across tile edges.
+    let inv_size = 1.0 / size;
+    let tc = uv * size - 0.5;
+    let f = fract(tc);
+    let f2 = f * f;
+    let f3 = f2 * f;
+
+    let w0 = f2 - 0.5 * (f3 + f);
+    let w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    let w3 = 0.5 * (f3 - f2);
+    let w2 = 1.0 - w0 - w1 - w3;
+
+    let w12 = w1 + w2;
+    let offset12 = w2 / max(w12, vec2<f32>(1e-5));
+    let tc0 = (tc - f - 0.5) * inv_size;
+    let tc3 = (tc - f + 2.5) * inv_size;
+    let tc12 = (tc - f + 0.5 + offset12) * inv_size;
+
+    let s_c = textureSampleGrad(image, image_sampler, tc12, dx, dy).rgb;
+    let s_l = textureSampleGrad(image, image_sampler, vec2<f32>(tc0.x, tc12.y), dx, dy).rgb;
+    let s_r = textureSampleGrad(image, image_sampler, vec2<f32>(tc3.x, tc12.y), dx, dy).rgb;
+    let s_u = textureSampleGrad(image, image_sampler, vec2<f32>(tc12.x, tc0.y), dx, dy).rgb;
+    let s_d = textureSampleGrad(image, image_sampler, vec2<f32>(tc12.x, tc3.y), dx, dy).rgb;
+
+    let wc = w12.x * w12.y;
+    let wl = w0.x * w12.y;
+    let wr = w3.x * w12.y;
+    let wu = w12.x * w0.y;
+    let wd = w12.x * w3.y;
+    let wsum = wc + wl + wr + wu + wd;
+    let filtered = (s_c * wc + s_l * wl + s_r * wr + s_u * wu + s_d * wd) / wsum;
+    // Clamp gently to the 4-neighbor envelope to keep silhouettes halo-free.
+    let lo = min(s_c, min(min(s_l, s_r), min(s_u, s_d)));
+    let hi = max(s_c, max(max(s_l, s_r), max(s_u, s_d)));
+    return clamp(filtered, lo, hi);
+}
+
 fn shade(input: FragmentInput) -> vec4<f32> {
     // Derivatives must be evaluated before texture-dependent control flow.
     let dx = dpdx(input.uv);
@@ -57,14 +96,16 @@ fn shade(input: FragmentInput) -> vec4<f32> {
     if (input.flags & 1u) != 0u {
         var texel: vec4<f32>;
         if (input.flags & 16u) != 0u {
-            // Tighten bilinear transitions for close materials. Fade to the
-            // original gradients for mipmapped, anisotropic distant surfaces.
+            // Use anti-ringing 5-tap Catmull-Rom filtering on close surfaces and
+            // smoothly fade back to hardware anisotropic mipmaps at distance.
             let size = vec2<f32>(textureDimensions(image, 0));
             let footprint = max(length(dx * size), length(dy * size));
-            let f = fract(input.uv * size - 0.5);
-            let curve = f * (1.0 - f) * (2.0 * f - 1.0);
-            let uv = input.uv + curve * (0.65 * (1.0 - smoothstep(0.25, 1.0, footprint))) / size;
-            texel = textureSampleGrad(image, image_sampler, uv, dx, dy);
+            texel = textureSampleGrad(image, image_sampler, input.uv, dx, dy);
+            if footprint < 1.0 {
+                let sharp = sample_bicubic_rgb(input.uv, dx, dy, size);
+                let blend_w = 1.0 - smoothstep(0.35, 1.0, footprint);
+                texel = vec4(mix(texel.rgb, sharp, blend_w), texel.a);
+            }
         } else {
             // Screen-space glyphs, HUD atlases and menus must stay on level zero.
             texel = textureSampleLevel(image, image_sampler, input.uv, 0.0);

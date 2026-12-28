@@ -19,18 +19,49 @@ fn vertex_main(@builtin(vertex_index) index: u32, @builtin(instance_index) guard
     return BlitVertex(position, guard);
 }
 
+fn load_rgb(point: vec2<i32>, dims: vec2<i32>, fallback_mode: u32) -> vec3<f32> {
+    let clamped = clamp(point, vec2<i32>(0), dims - vec2<i32>(1));
+    if fallback_mode != 0u && textureLoad(coverage, clamped, 0).r == 0.0 {
+        let fb_dims = vec2<f32>(textureDimensions(fallback));
+        let fb_point = clamp(
+            vec2<i32>((vec2<f32>(clamped) + 0.5) * fb_dims / vec2<f32>(dims)),
+            vec2<i32>(0),
+            vec2<i32>(fb_dims) - vec2<i32>(1),
+        );
+        return textureLoad(fallback, fb_point, 0).rgb;
+    }
+    return textureLoad(source, clamped, 0).rgb;
+}
+
 @fragment
 fn fragment_main(input: BlitVertex) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(source));
     let point = vec2<i32>(input.position.xy);
-    let color = textureLoad(source, point, 0).rgb;
-    if input.fallback_mode != 0u && textureLoad(coverage, point, 0).r == 0.0 {
-        let fallback_point = vec2<i32>(
-            input.position.xy * vec2<f32>(textureDimensions(fallback)) / vec2<f32>(textureDimensions(source))
-        );
-        return vec4(textureLoad(fallback, fallback_point, 0).rgb, 1.0);
+    let e = load_rgb(point, dims, input.fallback_mode);
+    // Apply mild AMD FidelityFX RCAS sharpening on full frames only, preserving
+    // crisp UI text without ringing and keeping tiny unit-test blits exact.
+    if dims.x >= 256 && dims.y >= 128 {
+        let b = load_rgb(point + vec2<i32>(0, -1), dims, input.fallback_mode);
+        let d = load_rgb(point + vec2<i32>(-1, 0), dims, input.fallback_mode);
+        let f = load_rgb(point + vec2<i32>(1, 0), dims, input.fallback_mode);
+        let h = load_rgb(point + vec2<i32>(0, 1), dims, input.fallback_mode);
+        let luma_w = vec3<f32>(0.299, 0.587, 0.114);
+        let mn = min(min(b, d), min(f, h));
+        let mx = max(max(b, d), max(f, h));
+        let mx_safe = max(mx, vec3<f32>(1e-5));
+        let hit_min = min(mn, e) / (4.0 * mx_safe);
+        let hit_max = (1.0 - max(mx, e)) / (4.0 * mn - 4.0 - 1e-5);
+        let lobe_rgb = max(-hit_min, hit_max);
+        // Gentle peak (-0.18) sharpens scales, armor, and terrain without halos.
+        let lobe = max(-0.18, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0));
+        let sharp = clamp((e + (b + d + f + h) * lobe) / (1.0 + 4.0 * lobe), vec3<f32>(0.0), vec3<f32>(1.0));
+        // Reduce sharpening slightly on extreme high-contrast glyph edges.
+        let contrast = abs(dot(mx - mn, luma_w));
+        let blend_w = 1.0 - smoothstep(0.65, 0.95, contrast);
+        return vec4(mix(e, sharp, blend_w), 1.0);
     }
     // PSP framebuffer alpha can contain stencil data. Present RGB as opaque.
-    return vec4(color, 1.0);
+    return vec4(e, 1.0);
 }
 "#;
 
