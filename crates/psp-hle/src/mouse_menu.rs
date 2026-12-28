@@ -208,6 +208,7 @@ impl MenuCues {
                 || uv_near(norm_uv, [174., 1., 188., 15.]);
             let circle_uv = uv_near(norm_uv, [0., 0., 16., 16.])
                 || uv_near(norm_uv, [129., 1., 143., 15.]);
+            let dpad_uv = uv_near(norm_uv, [144., 16., 159., 31.]);
             if square_uv {
                 if top_left_icon && self.square_candidate {
                     if let Some(action) = self.spring_candidate.take() {
@@ -234,6 +235,12 @@ impl MenuCues {
                 } else if floating_icon {
                     self.lobby_circle = true;
                 }
+            } else if dpad_uv && top_left_icon && y0 <= 12. && self.circle_candidate {
+                // Multi-NPC "[D-pad] Select Target" ribbon replaces the Circle icon
+                // while Circle still talks to the red-arrow-targeted NPC.
+                self.lobby_circle = true;
+                self.circle_candidate = false;
+                self.door_candidate = false;
             }
         }
         if self.hot_spring {
@@ -480,6 +487,20 @@ mod tests {
         assert!(s.touch_shortcut(&m, 6, [47., 23., 61., 37.], [129., 1., 143., 15.]));
         assert!(!s.lobby_circle);
         assert!(!s.lobby_square);
+
+        // Multi-NPC "[D-pad] Select Target" ribbon enables Interact without flagging a door.
+        let mut target = MenuCues::default();
+        assert!(!target.touch_shortcut(&m, 4, [0., 6., 120., 22.], [53., 112., 54., 128.]));
+        assert!(!target.touch_shortcut(&m, 6, [4., 7., 19., 22.], [144., 16., 159., 31.]));
+        assert!(target.lobby_circle);
+        assert!(!target.lobby_square);
+        assert!(!target.lobby_door);
+
+        // Second-row D-pad glyph (y0 == 23) must not trigger Select Target.
+        let mut row2 = MenuCues::default();
+        assert!(!row2.touch_shortcut(&m, 4, [0., 6., 120., 22.], [53., 112., 54., 128.]));
+        assert!(!row2.touch_shortcut(&m, 6, [5., 23., 20., 38.], [144., 16., 159., 31.]));
+        assert!(!row2.lobby_circle);
     }
 
     #[test]

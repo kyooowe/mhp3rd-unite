@@ -142,7 +142,10 @@ impl SasVoice {
         if predict >= VAG_F.len() {
             predict = 0;
         }
-        let shift = shift_filter & 0x0F;
+        let shift = match shift_filter & 0x0F {
+            s if s > 12 => 9, // Sony SPU/PSP hardware treats invalid shifts 13..=15 as 9.
+            s => s,
+        };
         let flags = block[1];
 
         // Flag 4 marks the loop start block; flag 2 signals a looping block; flag 1 marks end.
@@ -162,11 +165,12 @@ impl SasVoice {
             for nib in 0..2usize {
                 let raw = if nib == 0 { byte & 0x0F } else { byte >> 4 };
                 let mut sample = ((raw as i16) << 12) as i32;
-                sample >>= shift.min(12);
-                let val = sample + ((self.prev1 * k0 + self.prev2 * k1 + 32) >> 6);
+                sample >>= shift;
+                let val = (sample + ((self.prev1 * k0 + self.prev2 * k1 + 32) >> 6))
+                    .clamp(-32768, 32767);
                 self.prev2 = self.prev1;
                 self.prev1 = val;
-                self.decoded[1 + i * 2 + nib] = val.clamp(-32768, 32767) as i16;
+                self.decoded[1 + i * 2 + nib] = val as i16;
             }
         }
 
@@ -369,6 +373,8 @@ impl SasState {
         for v in &mut self.voices {
             *v = SasVoice::default();
         }
+        self.delay_buf.fill([0, 0]);
+        self.delay_pos = 0;
         0
     }
 
@@ -495,18 +501,19 @@ impl SasState {
         let wet_enabled = self.rev_wet && self.rev_type > 0 && (self.rev_vol_left != 0 || self.rev_vol_right != 0);
 
         for s_idx in 0..grain {
-            let mut dry_l = 0i32;
-            let mut dry_r = 0i32;
-            let mut wet_in_l = 0i32;
-            let mut wet_in_r = 0i32;
+            let mut dry_l = 0i64;
+            let mut dry_r = 0i64;
+            let mut wet_in_l = 0i64;
+            let mut wet_in_r = 0i64;
 
             for v in &mut self.voices[..max_v] {
                 if let Some(sample) = v.next_sample(mem) {
-                    dry_l += (sample * v.vol_left) >> 12;
-                    dry_r += (sample * v.vol_right) >> 12;
+                    let s = i64::from(sample);
+                    dry_l += (s * i64::from(v.vol_left)) >> 12;
+                    dry_r += (s * i64::from(v.vol_right)) >> 12;
                     if wet_enabled {
-                        wet_in_l += (sample * v.effect_left) >> 12;
-                        wet_in_r += (sample * v.effect_right) >> 12;
+                        wet_in_l += (s * i64::from(v.effect_left)) >> 12;
+                        wet_in_r += (s * i64::from(v.effect_right)) >> 12;
                     }
                 }
             }
@@ -516,18 +523,19 @@ impl SasState {
             if wet_enabled {
                 let read_pos = (self.delay_pos + delay_len - delay_tap) % delay_len;
                 let [tap_l, tap_r] = self.delay_buf[read_pos];
-                let fb = self.rev_feedback.min(96);
-                self.delay_buf[self.delay_pos] = [
-                    wet_in_l + ((tap_r * fb) >> 7),
-                    wet_in_r + ((tap_l * fb) >> 7),
-                ];
+                let fb = i64::from(self.rev_feedback.min(84));
+                let next_l = soft_limit_sas(wet_in_l + ((i64::from(tap_r) * fb) >> 7));
+                let next_r = soft_limit_sas(wet_in_r + ((i64::from(tap_l) * fb) >> 7));
+                self.delay_buf[self.delay_pos] = [i32::from(next_l), i32::from(next_r)];
                 self.delay_pos = (self.delay_pos + 1) % delay_len;
-                out_l += (tap_l * self.rev_vol_left) >> 12;
-                out_r += (tap_r * self.rev_vol_right) >> 12;
+                out_l += (i64::from(tap_l) * i64::from(self.rev_vol_left)) >> 12;
+                out_r += (i64::from(tap_r) * i64::from(self.rev_vol_right)) >> 12;
             }
 
-            let l16 = out_l.clamp(-32768, 32767) as i16;
-            let r16 = out_r.clamp(-32768, 32767) as i16;
+            // Soft-limit layered voices (e.g. multi-voice monster roars + reverb)
+            // instead of hard-clamping into square-wave crackling.
+            let l16 = soft_limit_sas(out_l);
+            let r16 = soft_limit_sas(out_r);
             let off = s_idx * 4;
             bytes[off..off + 2].copy_from_slice(&l16.to_le_bytes());
             bytes[off + 2..off + 4].copy_from_slice(&r16.to_le_bytes());
@@ -535,6 +543,25 @@ impl SasState {
 
         mem.write_bytes(out_ptr, &bytes);
         0
+    }
+}
+
+/// C1-continuous soft-knee limiter for summed SAS voices and reverb feedback.
+#[inline]
+fn soft_limit_sas(sample: i64) -> i16 {
+    const THRESHOLD: i64 = 24_576;
+    const HEADROOM: i64 = 32_767 - THRESHOLD;
+    let abs = sample.saturating_abs();
+    if abs <= THRESHOLD {
+        return sample as i16;
+    }
+    let over = abs - THRESHOLD;
+    let compressed = THRESHOLD + (over * HEADROOM) / (over + HEADROOM);
+    let limited = compressed.min(32_767);
+    if sample < 0 {
+        -(limited as i16)
+    } else {
+        limited as i16
     }
 }
 
@@ -643,5 +670,82 @@ mod tests {
 
         assert_eq!(sas.core(&mut mem, out_addr), 0);
         assert_eq!(sas.get_end_flag(), 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn vag_decoder_clamps_predictor_state_and_handles_reserved_shifts() {
+        let mut mem = PspMemory::new();
+        let vag_addr = RAM_BASE;
+        // High-resonance filter 4 with large positive deltas should stay clamped
+        // without runaway predictor overflow or rail lockup.
+        let mut block = [0u8; 16];
+        block[0] = 0x40; // predict=4 ([122,-60]), shift=0
+        block[1] = 0x01;
+        for b in &mut block[2..] {
+            *b = 0x77;
+        }
+        mem.write_bytes(vag_addr, &block);
+
+        let mut voice = SasVoice {
+            vag_addr,
+            vag_size: 16,
+            ..Default::default()
+        };
+        assert!(voice.decode_next_block(&mem));
+        assert!((-32768..=32767).contains(&voice.prev1));
+        assert!((-32768..=32767).contains(&voice.prev2));
+
+        // Reserved shift (>12) must behave identically to shift=9 on PSP hardware.
+        let mut b_reserved = [0u8; 16];
+        b_reserved[0] = 0x0D; // predict=0, shift=13 -> 9
+        b_reserved[1] = 0x01;
+        b_reserved[2] = 0x77;
+        let mut b_nine = b_reserved;
+        b_nine[0] = 0x09;
+        mem.write_bytes(RAM_BASE + 0x100, &b_reserved);
+        mem.write_bytes(RAM_BASE + 0x200, &b_nine);
+        let mut v_res = SasVoice { vag_addr: RAM_BASE + 0x100, vag_size: 16, ..Default::default() };
+        let mut v_nine = SasVoice { vag_addr: RAM_BASE + 0x200, vag_size: 16, ..Default::default() };
+        assert!(v_res.decode_next_block(&mem));
+        assert!(v_nine.decode_next_block(&mem));
+        assert_eq!(v_res.decoded, v_nine.decoded);
+    }
+
+    #[test]
+    fn layered_roar_voices_soft_limit_instead_of_hard_clipping() {
+        let mut sas = SasState::default();
+        assert_eq!(sas.init(256, 32, 0), 0);
+        let mut mem = PspMemory::new();
+        let out_addr = RAM_BASE + 0x2000;
+
+        // Build two loud VAG blocks with different amplitudes so we can verify
+        // summed roar peaks preserve dynamic range instead of flat-topping at 32767.
+        let mut loud = [0u8; 16];
+        loud[0] = 0x00;
+        loud[1] = 0x01;
+        for b in &mut loud[2..] {
+            *b = 0x77; // +28672 each
+        }
+        mem.write_bytes(RAM_BASE, &loud);
+
+        for v in 0..4u32 {
+            assert_eq!(sas.set_voice(v, RAM_BASE, 16, 0), 0);
+            assert_eq!(sas.set_pitch(v, PSP_SAS_PITCH_BASE), 0);
+            assert_eq!(sas.set_volume(v, PSP_SAS_VOL_MAX, PSP_SAS_VOL_MAX, PSP_SAS_VOL_MAX, PSP_SAS_VOL_MAX), 0);
+            assert_eq!(sas.set_simple_adsr(v, 0x00FF, 0x1FC0), 0);
+            assert_eq!(sas.set_key_on(v), 0);
+        }
+        assert_eq!(sas.set_rev_type(2), 0);
+        assert_eq!(sas.set_rev_param(16, 127), 0);
+        assert_eq!(sas.set_rev_von(1, 1), 0);
+        assert_eq!(sas.set_rev_evol(PSP_SAS_VOL_MAX, PSP_SAS_VOL_MAX), 0);
+
+        assert_eq!(sas.core(&mut mem, out_addr), 0);
+        let peak = (0..28u32)
+            .map(|i| (mem.read_u16(out_addr + i * 4) as i16).saturating_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(peak > 24_576 && peak < 32_767, "expected soft-limited peak, got {peak}");
+        assert!(sas.delay_buf.iter().all(|&[l, r]| l.abs() <= 32_767 && r.abs() <= 32_767));
     }
 }

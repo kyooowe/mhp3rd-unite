@@ -291,8 +291,10 @@ fn layout_for_state(
                 "Get Changed"
             } else if vp.soak {
                 "Inside Hotspring"
-            } else if vp.in_hall {
+            } else if vp.in_hall && vp.at_door {
                 "Exit"
+            } else if vp.has_destination && !vp.at_door {
+                "Interact"
             } else {
                 "Enter"
             };
@@ -818,7 +820,12 @@ impl Overlay {
                 Key(0x8000) => match self.menu {
                     MenuState::Village(vp) if vp.change => icons::change(&p, c.center, c.r),
                     MenuState::Village(vp) if vp.soak => icons::bath(&p, c.center, c.r),
-                    MenuState::Village(vp) if vp.in_hall => icons::exit(&p, c.center, c.r, false),
+                    MenuState::Village(vp) if vp.in_hall && vp.at_door => {
+                        icons::exit(&p, c.center, c.r, false)
+                    }
+                    MenuState::Village(vp) if vp.has_destination && !vp.at_door => {
+                        icons::interact(&p, c.center, c.r)
+                    }
                     MenuState::Village(_) => icons::enter(&p, c.center, c.r),
                     MenuState::SaveData => icons::save_data(&p, c.center, c.r),
                     _ => icons::stand_up(&p, c.center, c.r),
@@ -1240,8 +1247,11 @@ mod tests {
                 (VillagePrompt { circle: true, ..Default::default() }, Some("Interact"), None),
                 (VillagePrompt { square: true, ..Default::default() }, None, Some("Enter")),
                 (VillagePrompt { square: true, circle: true, ..Default::default() }, Some("Interact"), Some("Enter")),
+                (VillagePrompt { has_destination: true, square: true, ..Default::default() }, None, Some("Interact")),
+                (VillagePrompt { has_destination: true, square: true, at_door: true, ..Default::default() }, None, Some("Enter")),
                 (VillagePrompt { in_hall: true, has_destination: true, ..Default::default() }, None, None),
                 (VillagePrompt { in_hall: true, has_destination: true, circle: true, ..Default::default() }, Some("Interact"), None),
+                (VillagePrompt { in_hall: true, has_destination: true, square: true, ..Default::default() }, None, Some("Interact")),
                 (VillagePrompt { in_hall: true, has_destination: true, square: true, at_door: true, ..Default::default() }, None, Some("Exit")),
                 (VillagePrompt { in_hall: true, has_destination: true, circle: true, change: true, ..Default::default() }, Some("Interact"), Some("Get Changed")),
                 (VillagePrompt { in_hall: true, has_destination: true, soak: true, ..Default::default() }, None, Some("Inside Hotspring")),

@@ -21,11 +21,11 @@ pub const SCE_AUDIO_ERROR_INVALID_SIZE: u32 = 0x8026_0008;
 /// fast-forward runs never build unbounded latency.
 const MAX_CHANNEL_QUEUE_FRAMES: usize = 8_192;
 
-/// PSP games leave slight headroom below digital full scale; apply gentle makeup
-/// gain (+3.5 dB) with a high-threshold soft-knee limiter above 87.5% full scale
-/// so BGM and SFX stay clear and un-distorted without harsh clipping.
-const OUTPUT_MAKEUP_GAIN: f32 = 1.5;
-const SOFT_LIMIT_THRESHOLD: i64 = 28_672;
+/// PSP games leave slight headroom below digital full scale; apply modest makeup
+/// gain (+1.6 dB) with a wide-headroom soft-knee limiter above 69% full scale
+/// so loud monster roars mixed with BGM stay clear without buzzing or pumping.
+const OUTPUT_MAKEUP_GAIN: f32 = 1.2;
+const SOFT_LIMIT_THRESHOLD: i64 = 22_528;
 const SOFT_LIMIT_HEADROOM: i64 = 32_767 - SOFT_LIMIT_THRESHOLD;
 
 #[inline]
@@ -698,8 +698,9 @@ mod tests {
 
         let mut out = vec![0i16; 8];
         mixer.mix_interleaved_i16(&mut out);
-        // With 1.5x makeup gain: ch0 BGM (0.5x*1.5=0.75x): (750, 1500), ch1 SFX (1.0x*1.5=1.5x L, 0.75x R): (750, 375) -> (1500, 1875)
-        assert_eq!((out[0], out[1]), (1500, 1875));
+        // With 1.2x makeup gain in Q16 fixed point (truncating):
+        // ch0 BGM (0.5x*1.2=0.6x): (599, 1199), ch1 SFX (1.0x*1.2=1.2x L, 0.6x R): (599, 299) -> (1198, 1498)
+        assert_eq!((out[0], out[1]), (1198, 1498));
         assert_eq!(mixer.release(ch0), 0);
         assert_eq!(mixer.release(ch1), 0);
     }
@@ -718,7 +719,7 @@ mod tests {
         mixer.mix_interleaved_i16(&mut out);
         let last_real = out[63 * 2];
         let first_dry = out[64 * 2];
-        assert!(last_real > 20_000);
+        assert!(last_real > 18_000);
         // Must decay gently instead of jumping straight to 0.
         assert!(first_dry > last_real / 2 && first_dry < last_real);
         assert_eq!(mixer.release(ch), 0);
@@ -727,9 +728,9 @@ mod tests {
     #[test]
     fn soft_limiter_prevents_hard_clipping_and_overflow() {
         assert_eq!(soft_limit_i16(10_000), 10_000);
-        assert_eq!(soft_limit_i16(-28_672), -28_672);
+        assert_eq!(soft_limit_i16(-22_528), -22_528);
         let compressed = soft_limit_i16(40_000);
-        assert!(compressed > 28_672 && compressed < 32_767);
+        assert!(compressed > 22_528 && compressed < 32_767);
         let extreme = soft_limit_i16(1_000_000);
         assert!(extreme > compressed);
         assert_eq!(soft_limit_i16(-1_000_000), -extreme);
