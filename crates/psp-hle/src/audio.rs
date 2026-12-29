@@ -21,11 +21,9 @@ pub const SCE_AUDIO_ERROR_INVALID_SIZE: u32 = 0x8026_0008;
 /// fast-forward runs never build unbounded latency.
 const MAX_CHANNEL_QUEUE_FRAMES: usize = 8_192;
 
-/// PSP games leave slight headroom below digital full scale; apply modest makeup
-/// gain (+1.6 dB) with a wide-headroom soft-knee limiter above 69% full scale
-/// so loud monster roars mixed with BGM stay clear without buzzing or pumping.
-const OUTPUT_MAKEUP_GAIN: f32 = 1.2;
-const SOFT_LIMIT_THRESHOLD: i64 = 22_528;
+/// Keep normal playback at unity gain. SAS already limits layered voices,
+/// so reserve the final soft knee for peaks near full scale.
+const SOFT_LIMIT_THRESHOLD: i64 = 30_000;
 const SOFT_LIMIT_HEADROOM: i64 = 32_767 - SOFT_LIMIT_THRESHOLD;
 
 #[inline]
@@ -61,8 +59,11 @@ struct PspAudioChannel {
     right_vol: i32,
     role: ChannelRole,
     next_free_tick: u64,
-    last_sample: [i16; 2],
-    queue: VecDeque<[i16; 2]>,
+    last_sample: [i32; 2],
+    last_role: ChannelRole,
+    // PSP gain can approach 2x. Keep that headroom until after host gain
+    // and summation, and retain the source role even if the channel is reused.
+    queue: VecDeque<([i32; 2], ChannelRole)>,
 }
 
 impl Default for PspAudioChannel {
@@ -76,6 +77,7 @@ impl Default for PspAudioChannel {
             role: ChannelRole::General,
             next_free_tick: 0,
             last_sample: [0; 2],
+            last_role: ChannelRole::General,
             queue: VecDeque::with_capacity(2048),
         }
     }
@@ -145,6 +147,11 @@ impl AudioMixer {
         }
         let mut inner = self.inner.lock().unwrap();
         let p = addr & 0x1FFF_FFFF;
+        for old in &mut inner.atrac_buf_addrs {
+            if *old == p {
+                *old = 0;
+            }
+        }
         if !inner.sas_buf_addrs.contains(&p) {
             let idx = inner.sas_buf_cursor % inner.sas_buf_addrs.len();
             inner.sas_buf_addrs[idx] = p;
@@ -160,6 +167,11 @@ impl AudioMixer {
         }
         let mut inner = self.inner.lock().unwrap();
         let p = addr & 0x1FFF_FFFF;
+        for old in &mut inner.sas_buf_addrs {
+            if *old == p {
+                *old = 0;
+            }
+        }
         if !inner.atrac_buf_addrs.contains(&p) {
             let idx = inner.atrac_buf_cursor % inner.atrac_buf_addrs.len();
             inner.atrac_buf_addrs[idx] = p;
@@ -293,7 +305,9 @@ impl AudioMixer {
     ) -> (u32, u32) {
         let mut inner = self.inner.lock().unwrap();
         let paddr = buf_ptr & 0x1FFF_FFFF;
-        let detected_role = if inner.sas_buf_addrs.contains(&paddr) {
+        let detected_role = if paddr == 0 {
+            None
+        } else if inner.sas_buf_addrs.contains(&paddr) {
             Some(ChannelRole::Sfx)
         } else if inner.atrac_buf_addrs.contains(&paddr) {
             Some(ChannelRole::Bgm)
@@ -335,21 +349,15 @@ impl AudioMixer {
                 if excess > 0 {
                     ch.queue.drain(..excess.min(ch.queue.len()));
                 }
-                if stereo {
-                    for chunk in raw.chunks_exact(4) {
-                        let sl = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
-                        let sr = i16::from_le_bytes([chunk[2], chunk[3]]) as i32;
-                        let out_l = ((sl * lv) >> 15).clamp(-32768, 32767) as i16;
-                        let out_r = ((sr * rv) >> 15).clamp(-32768, 32767) as i16;
-                        ch.queue.push_back([out_l, out_r]);
-                    }
-                } else {
-                    for chunk in raw.chunks_exact(2) {
-                        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
-                        let out_l = ((s * lv) >> 15).clamp(-32768, 32767) as i16;
-                        let out_r = ((s * rv) >> 15).clamp(-32768, 32767) as i16;
-                        ch.queue.push_back([out_l, out_r]);
-                    }
+                for chunk in raw.chunks_exact(if stereo { 4 } else { 2 }) {
+                    let left = i32::from(i16::from_le_bytes([chunk[0], chunk[1]]));
+                    let right = if stereo {
+                        i32::from(i16::from_le_bytes([chunk[2], chunk[3]]))
+                    } else {
+                        left
+                    };
+                    let frame = [(left * lv) >> 15, (right * rv) >> 15];
+                    ch.queue.push_back((frame, ch.role));
                 }
             }
         }
@@ -381,9 +389,9 @@ impl AudioMixer {
         let master = f32::from_bits(self.master_vol.load(Ordering::Relaxed));
         let bgm = f32::from_bits(self.bgm_vol.load(Ordering::Relaxed));
         let sfx = f32::from_bits(self.sfx_vol.load(Ordering::Relaxed));
-        let g_general = (master * OUTPUT_MAKEUP_GAIN * 65536.0) as i64;
-        let g_bgm = (master * bgm * OUTPUT_MAKEUP_GAIN * 65536.0) as i64;
-        let g_sfx = (master * sfx * OUTPUT_MAKEUP_GAIN * 65536.0) as i64;
+        let g_general = (master * 65536.0) as i64;
+        let g_bgm = (master * bgm * 65536.0) as i64;
+        let g_sfx = (master * sfx * 65536.0) as i64;
 
         let mut inner = self.inner.lock().unwrap();
         for pair in out.chunks_exact_mut(2) {
@@ -393,26 +401,20 @@ impl AudioMixer {
                 if !ch.reserved {
                     continue;
                 }
-                let sample = if let Some(s) = ch.queue.pop_front() {
+                let sample = if let Some((s, role)) = ch.queue.pop_front() {
+                    ch.last_role = role;
                     ch.last_sample = s;
                     s
                 } else if ch.last_sample[0] != 0 || ch.last_sample[1] != 0 {
                     // Exponentially decay held sample on brief underrun to avoid hard click/pop steps.
-                    let decay = |v: i16| {
-                        let d = i32::from(v) - (i32::from(v) >> 5);
-                        if d.abs() < 32 {
-                            0
-                        } else {
-                            d as i16
-                        }
-                    };
+                    let decay = |v: i32| v * 31 / 32;
                     let s = [decay(ch.last_sample[0]), decay(ch.last_sample[1])];
                     ch.last_sample = s;
                     s
                 } else {
                     continue;
                 };
-                let gain = match ch.role {
+                let gain = match ch.last_role {
                     ChannelRole::General => g_general,
                     ChannelRole::Bgm => g_bgm,
                     ChannelRole::Sfx => g_sfx,
@@ -698,11 +700,42 @@ mod tests {
 
         let mut out = vec![0i16; 8];
         mixer.mix_interleaved_i16(&mut out);
-        // With 1.2x makeup gain in Q16 fixed point (truncating):
-        // ch0 BGM (0.5x*1.2=0.6x): (599, 1199), ch1 SFX (1.0x*1.2=1.2x L, 0.6x R): (599, 299) -> (1198, 1498)
-        assert_eq!((out[0], out[1]), (1198, 1498));
+        assert_eq!((out[0], out[1]), (1000, 1250));
         assert_eq!(mixer.release(ch0), 0);
         assert_eq!(mixer.release(ch1), 0);
+    }
+
+    #[test]
+    fn boosted_pcm_keeps_headroom_until_master_volume_is_applied() {
+        let mixer = AudioMixer::new();
+        let ch = mixer.reserve(-1, 64, PSP_AUDIO_FORMAT_STEREO as i32);
+        let mut mem = PspMemory::new();
+        mem.write_u16(RAM_BASE, 28_000);
+        mem.write_u16(RAM_BASE + 2, (-28_000i16) as u16);
+        mixer.set_volumes(0.5, 1.0, 1.0);
+        mixer.output_panned(&mem, ch, 0xc000, 0xc000, RAM_BASE, 0, 1);
+        let mut out = [0; 2];
+        mixer.mix_interleaved_i16(&mut out);
+        assert_eq!(out, [21_000, -21_000]);
+    }
+
+    #[test]
+    fn reused_buffer_keeps_each_queued_blocks_original_volume_group() {
+        let mixer = AudioMixer::new();
+        let ch = mixer.reserve(-1, 64, PSP_AUDIO_FORMAT_MONO as i32);
+        let mut mem = PspMemory::new();
+        for i in 0..64 {
+            mem.write_u16(RAM_BASE + 2 * i, 12_000);
+        }
+        mixer.set_volumes(1.0, 0.25, 1.0);
+        mixer.record_sas_buffer(RAM_BASE);
+        mixer.output_panned(&mem, ch, -1, -1, RAM_BASE, 0, 1);
+        mixer.record_atrac_buffer(RAM_BASE);
+        mixer.output_panned(&mem, ch, -1, -1, RAM_BASE, 0, 1);
+        let mut out = [0; 256];
+        mixer.mix_interleaved_i16(&mut out);
+        assert_eq!(out[..128], [12_000; 128]);
+        assert_eq!(out[128..], [3_000; 128]);
     }
 
     #[test]
@@ -719,7 +752,7 @@ mod tests {
         mixer.mix_interleaved_i16(&mut out);
         let last_real = out[63 * 2];
         let first_dry = out[64 * 2];
-        assert!(last_real > 18_000);
+        assert_eq!(last_real, 16_000);
         // Must decay gently instead of jumping straight to 0.
         assert!(first_dry > last_real / 2 && first_dry < last_real);
         assert_eq!(mixer.release(ch), 0);
@@ -730,7 +763,7 @@ mod tests {
         assert_eq!(soft_limit_i16(10_000), 10_000);
         assert_eq!(soft_limit_i16(-22_528), -22_528);
         let compressed = soft_limit_i16(40_000);
-        assert!(compressed > 22_528 && compressed < 32_767);
+        assert!(compressed > 30_000 && compressed < 32_767);
         let extreme = soft_limit_i16(1_000_000);
         assert!(extreme > compressed);
         assert_eq!(soft_limit_i16(-1_000_000), -extreme);
