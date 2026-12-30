@@ -783,12 +783,8 @@ fn spawn_emulation_worker(
                 }
                 cpu.ctrl_lx = if controls_enabled { shared.ctrl_lx.load(Ordering::Relaxed) } else { 128 };
                 cpu.ctrl_ly = if controls_enabled { shared.ctrl_ly.load(Ordering::Relaxed) } else { 128 };
-                if launch == Launch::Normal && !shared.adhoc && cpu.is_portable_3rd_hd()
-                    && shared.guild.lock().unwrap().frame(&mut mem, playing && shared.visibility.get() == scene::Scene::Controls, buttons)
-                {
-                    buttons = 0;
-                    cpu.ctrl_lx = 128;
-                    cpu.ctrl_ly = 128;
+                if launch == Launch::Normal && !shared.adhoc && cpu.is_portable_3rd_hd() {
+                    shared.guild.lock().unwrap().frame(&mut mem);
                 }
                 let select = buttons & 1 != 0;
                 if !select { consume_select = false; }
@@ -2325,9 +2321,8 @@ impl LauncherApp {
                 hud.continuous = self.config.target_camera_follow;
             }
             let scene = rt.shared.visibility.get();
-            let desk_open = rt.shared.guild.lock().unwrap().open;
             let controls = scene == scene::Scene::Controls;
-            let show_overlay = controls && !desk_open;
+            let show_overlay = controls;
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                 .show(ctx, |ui| {
@@ -2412,7 +2407,7 @@ impl LauncherApp {
                         ctx,
                         &self.config,
                         &rt.shared.mouse,
-                        desk_open || text_request.is_some() || close_requested || matches!(scene, scene::Scene::Movie | scene::Scene::Entrance),
+                        text_request.is_some() || close_requested || matches!(scene, scene::Scene::Movie | scene::Scene::Entrance),
                         rect,
                     );
                     if let Some(next) = rt.presentation.paint(
@@ -2456,7 +2451,7 @@ impl LauncherApp {
                         };
                         let gold = egui::Color32::from_rgb(255,207,124);
                         ui.painter().rect(button, 14, egui::Color32::from_black_alpha(200),
-                            egui::Stroke::new(1.,gold), egui::StrokeKind::Inside);
+                            egui::Stroke::new(1.0_f32, gold), egui::StrokeKind::Inside);
                         ui.painter().text(button.center(), egui::Align2::CENTER_CENTER, label,
                             egui::FontId::proportional(button.height()*0.34),gold);
                     }
@@ -2478,7 +2473,7 @@ impl LauncherApp {
                     } else {
                         0.
                     };
-                    if self.config.weapon_hud && !desk_open && text_request.is_none() {
+                    if self.config.weapon_hud && text_request.is_none() {
                         #[cfg(not(target_os = "android"))]
                         let input = weapon_hud::Input {
                             keys: &self.weapon_keys,

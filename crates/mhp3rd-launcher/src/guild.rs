@@ -1,9 +1,8 @@
 //! Offline Gathering Hall receptionist. The game owns departure, rewards and saving.
-use crate::dev_play::{self, matches_at};
-use eframe::egui::{self, vec2, Align2, Color32, FontId, Rect, Stroke};
+use crate::dev_play::matches_at;
+use eframe::egui::{self, vec2, Align2, Color32, FontId, Rect};
 use psp_hle::memory::PspMemory;
 
-const MONEY: u32 = 0x09fa_c8d4;
 const QUEST: u32 = 0x08a3_a630;
 const ACTORS: u32 = 0x0a1b_0ae0;
 const RANKS: [&str; 3] = ["G1  Single", "G2  Dual", "G3  Special"];
@@ -11,49 +10,49 @@ const RANKS: [&str; 3] = ["G1  Single", "G2  Dual", "G3  Special"];
 #[derive(Clone, Copy)]
 struct Job {
     id: u16,
+    #[cfg(test)]
     name: &'static str,
     targets: [u8; 2],
-    fee: u32,
 }
 
-const fn job(id: u16, name: &'static str, first: u8, second: u8, fee: u32) -> Job {
+const fn job(id: u16, _name: &'static str, first: u8, second: u8) -> Job {
     Job {
         id,
-        name,
+        #[cfg(test)]
+        name: _name,
         targets: [first, second],
-        fee,
     }
 }
 
-// NPJB40001 Hall quest IDs, objectives and fees checked against the loaded v005 headers.
+// NPJB40001 Hall quest IDs, objectives checked against the loaded v005 headers.
 const BOARD: [&[Job]; 3] = [
     &[
-        job(10817, "Zinogre", 40, 0, 800),
-        job(10818, "Tigrex", 58, 0, 900),
-        job(10802, "Duramboros", 46, 0, 850),
-        job(10807, "Diablos", 6, 0, 900),
-        job(10808, "Black Diablos", 20, 0, 950),
-        job(10820, "Glacial Agnaktor", 57, 0, 900),
-        job(10816, "Deviljho", 7, 0, 1000),
+        job(10817, "Zinogre", 40, 0),
+        job(10818, "Tigrex", 58, 0),
+        job(10802, "Duramboros", 46, 0),
+        job(10807, "Diablos", 6, 0),
+        job(10808, "Black Diablos", 20, 0),
+        job(10820, "Glacial Agnaktor", 57, 0),
+        job(10816, "Deviljho", 7, 0),
     ],
     &[
-        job(10722, "Barioth + Jade Barroth", 5, 54, 1000),
-        job(10814, "Green Nargacuga + Purple Ludroth", 32, 56, 1050),
-        job(10803, "Nargacuga + Duramboros", 59, 46, 1200),
-        job(10815, "Rathalos + Rathian", 2, 1, 1250),
-        job(10811, "Sand Barioth + Black Diablos", 53, 20, 1300),
-        job(10821, "Baleful Gigginox + Glacial Agnaktor", 52, 57, 1200),
-        job(10825, "Steel Uragaan + Black Tigrex", 55, 23, 1350),
+        job(10722, "Barioth + Jade Barroth", 5, 54),
+        job(10814, "Green Nargacuga + Purple Ludroth", 32, 56),
+        job(10803, "Nargacuga + Duramboros", 59, 46),
+        job(10815, "Rathalos + Rathian", 2, 1),
+        job(10811, "Sand Barioth + Black Diablos", 53, 20),
+        job(10821, "Baleful Gigginox + Glacial Agnaktor", 52, 57),
+        job(10825, "Steel Uragaan + Black Tigrex", 55, 23),
     ],
     &[
-        job(10805, "Silver Rathalos", 18, 0, 900),
-        job(10804, "Gold Rathian", 15, 0, 800),
-        job(10836, "Akantor", 60, 0, 3200),
-        job(10837, "Ukanlos", 61, 0, 3200),
-        job(10839, "Jhen Mohran", 25, 0, 2000),
-        job(10840, "Amatsu", 41, 0, 3000),
-        job(10838, "Alatreon", 24, 0, 3200),
-        job(10819, "Deviljho", 7, 0, 1000),
+        job(10805, "Silver Rathalos", 18, 0),
+        job(10804, "Gold Rathian", 15, 0),
+        job(10836, "Akantor", 60, 0),
+        job(10837, "Ukanlos", 61, 0),
+        job(10839, "Jhen Mohran", 25, 0),
+        job(10840, "Amatsu", 41, 0),
+        job(10838, "Alatreon", 24, 0),
+        job(10819, "Deviljho", 7, 0),
     ],
 ];
 
@@ -107,17 +106,123 @@ impl Active {
     }
 }
 
+// Offline Hall layout for NPJB40001. Keep the village and other stages' tables
+// intact. The PSP reserves the region below 0x08800000 from game allocation.
+const LAYOUT: u32 = 0x0a1a_d1a8;
+const ORIGINAL: u32 = 0x0a1a_d22c;
+const EXTENDED: u32 = 0x0870_0000;
+const POSITION: u32 = EXTENDED + 8 * 28;
+const HANDLER: u32 = 0x0a26_a680;
+const NEXT: u32 = 0x0a25_dd2c;
+// The saved quest ID persists after cancellation. Only this Hall flag
+// distinguishes a live booking from the last quest viewed or cancelled.
+const BOOKED: u32 = 0x0a25_de79;
+const PHASE: u32 = 0x0a26_7dd4;
+const CURSOR: u32 = 0x0a26_73d8;
+const FILES: u32 = 0x0a18_8aaa;
+const LIST: u32 = 0x0a26_7dec;
+const COUNTS: u32 = 0x0a26_8848;
+
+fn install(m: &mut PspMemory) {
+    if m.read_u32(LAYOUT) != 0x0103_0711
+        || m.read_u32(LAYOUT + 8) != ORIGINAL
+        || m.read_u32(ORIGINAL + 28) != 0x8801_0412
+        || m.read_u32(ORIGINAL + 52) != 0x0a1a_d740
+        || (m.read_u32(EXTENDED + 7 * 28 + 24) != POSITION
+            && (0..264).any(|i| m.read_u8(EXTENDED + i) != 0))
+    {
+        return;
+    }
+    // Append a second instance of the low-rank receptionist. The game owns
+    // her model, animation, targeting, camera, and welcome conversation.
+    for i in 0..8 {
+        let src = ORIGINAL + if i == 7 { 28 } else { i * 28 };
+        for j in (0..28).step_by(4) {
+            m.write_u32(EXTENDED + i * 28 + j, m.read_u32(src + j));
+        }
+    }
+    for j in (0..40).step_by(4) {
+        m.write_u32(POSITION + j, m.read_u32(0x0a1a_d740 + j));
+    }
+    m.write_u32(POSITION, (-826f32).to_bits());
+    m.write_u32(POSITION + 8, (-328f32).to_bits());
+    m.write_u32(EXTENDED + 7 * 28 + 24, POSITION);
+    m.write_u32(LAYOUT + 8, EXTENDED);
+    m.write_u8(LAYOUT + 1, 8);
+}
+
+fn selected(m: &PspMemory) -> bool {
+    let npc = m.read_u32(HANDLER);
+    (0x0880_0000..=0x0bff_fbec).contains(&npc)
+        && npc % 4 == 0
+        && m.read_u32(npc) == 0x0a1c_a828
+        && m.read_u32(npc + 0x410) == POSITION
+        && (m.read_u32(NEXT + 12) == npc || m.read_u32(NEXT + 8) == npc && m.read_u32(NEXT) == 2)
+}
+
+// The dual hunt 10722 is the only seven-star contract. The counter loads
+// one bank per list. Give it a card in an unused eight-star slot in the
+// transient preview buffer. The actual hunt still loads from quest 10722.
+fn tundra_card(m: &mut PspMemory) {
+    let bank = m.read_u32(0x0a26_7ddc);
+    if !(0x0880_0000..=0x0bff_a000).contains(&bank)
+        || bank % 4 != 0
+        || m.read_u16(0x0a26_7de8) != 4066
+        || m.read_u32(bank + 21 * 4) != 0x2e50
+        || m.read_u32(bank + 22 * 4) != 0x3068
+    {
+        return;
+    }
+    let card = bank + 0x2e50;
+    if m.read_u16(card + 28) != 10822 {
+        return;
+    }
+    let header = [
+        4,
+        1000,
+        12000,
+        4000,
+        90000,
+        0,
+        0x304c,
+        7 << 16 | 10722,
+        0x311,
+        2 << 24,
+        1,
+        1 << 16 | 5,
+        1,
+        1 << 16 | 54,
+        0,
+        54 << 16 | 5,
+        0,
+        0,
+    ];
+    for (i, value) in header.into_iter().enumerate() {
+        m.write_u32(card + i as u32 * 4, value)
+    }
+    let mut offset = 0x2e98;
+    let strings = [
+        "Icebound Rivals",
+        "Hunt Barioth and\nJade Barroth",
+        "Reward Zero\nTime Over",
+        "Two hunters of the ice\nblock the mountain pass.\nHunt both so our couriers\ncan cross safely.",
+        "Baggi\nBullfango",
+        "Guild Couriers",
+    ];
+    for (i, s) in strings.iter().enumerate() {
+        m.write_u32(bank + 0x3034 + 4 * i as u32, offset);
+        m.write_bytes(bank + offset, s.as_bytes());
+        m.write_u8(bank + offset + s.len() as u32, 0);
+        offset += (s.len() as u32 + 4) & !3;
+    }
+}
+
 #[derive(Default)]
 pub struct Desk {
-    visible: bool,
-    pub open: bool,
+    near: bool,
+    counter: bool,
+    choosing: bool,
     rank: usize,
-    row: usize,
-    previous: u32,
-    release: bool,
-    accept: bool,
-    balance: u32,
-    booked: bool,
     active: Option<Active>,
 }
 
@@ -129,295 +234,147 @@ impl Desk {
             .map(|_| self.rank + 1)
     }
 
-    pub fn frame(&mut self, m: &mut PspMemory, eligible: bool, buttons: u32) -> bool {
-        let pressed = buttons & !self.previous;
-        self.previous = buttons;
-        let hall = dev_play::idle_lobby(m, b"P_v00a01");
+    pub fn frame(&mut self, m: &mut PspMemory) {
+        self.near = false;
+        self.choosing = false;
         if let Some(active) = &mut self.active {
             active.update(m);
-            if (active.entered && matches_at(m, crate::GUEST_TASK_NAME_ADDR, b"lobby_task.ovl\0"))
-                || hall.is_some()
-            {
+            if active.entered && matches_at(m, crate::GUEST_TASK_NAME_ADDR, b"lobby_task.ovl\0") {
                 self.active = None;
             }
         }
-        self.visible = eligible && hall.is_some() && self.active.is_none();
-        if !self.visible {
-            self.open = false;
-            self.accept = false;
+        if !matches_at(m, crate::GUEST_TASK_NAME_ADDR, b"lobby_task.ovl\0") {
+            self.counter = false;
+            return;
         }
-        if self.release {
-            self.release = buttons != 0;
-            return self.release;
+        install(m);
+        if !matches_at(m, 0x0a05_5ea0, b"P_v00a01") || m.read_u32(NEXT - 4) != NEXT {
+            self.counter = false;
+            return;
         }
-        if !self.visible {
-            return false;
+        let state = m.read_u32(NEXT);
+        let at_desk = selected(m);
+        self.near = state == 0 && at_desk;
+        let character = m.read_u32(0x08ab_3640);
+        if !(0x0880_0000..=0x0bf9_fb84).contains(&character) || character % 4 != 0 {
+            return;
         }
-        let state = hall.unwrap();
-        self.balance = m.read_u32(MONEY);
-        self.booked = m.read_u16(state.0 + 0x60472) != 1;
-        if !self.open {
-            self.open = pressed & 1 != 0;
-            return self.open;
-        }
-        if pressed & (1 | 0x4000) != 0 {
-            self.open = false;
-            self.release = true;
-            self.accept = false;
-            return true;
-        }
-        if pressed & 0xa0 != 0 {
-            self.rank = (self.rank + if pressed & 0x20 != 0 { 1 } else { 2 }) % 3;
-            self.row = 0;
-        }
-        if pressed & 0x50 != 0 {
-            let count = BOARD[self.rank].len();
-            self.row = (self.row + if pressed & 0x40 != 0 { 1 } else { count - 1 }) % count;
-        }
-        let selected = BOARD[self.rank][self.row];
-        if (std::mem::take(&mut self.accept) || pressed & 0x2000 != 0)
-            && !self.booked
-            && (selected.fee..=9_999_999).contains(&self.balance)
+        let booked = (m.read_u8(BOOKED) == 1).then(|| m.read_u16(character + 0x60472));
+        if state == 0
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| Some(a.job.id) != booked)
         {
-            m.write_u32(MONEY, self.balance - selected.fee);
-            dev_play::depart(m, state, selected.id);
-            self.active = Some(Active {
-                job: selected,
-                scaled: [false; 2],
-                entered: false,
-            });
-            self.visible = false;
-            self.open = false;
-            self.release = true;
+            self.active = None
         }
-        true
-    }
-}
-
-const GOLD: Color32 = Color32::from_rgb(255, 209, 123);
-const PAPER: Color32 = Color32::from_rgb(250, 242, 217);
-const INK: Color32 = Color32::from_rgb(22, 28, 37);
-const TEAL: Color32 = Color32::from_rgb(29, 97, 95);
-
-fn suzu(p: &egui::Painter, rect: Rect) {
-    // Original pixel portrait for the Hall attendant.
-    let unit = rect.width() / 16.;
-    for (y, line) in [
-        "......rrr.......",
-        "....rrrrrrr.....",
-        "...rrrgggrrr....",
-        "..rrgggrgggrr...",
-        "..ggbbbbbbbgg...",
-        "..bbbbsbsbbbbg..",
-        "..bbsssssssbbgg.",
-        ".bbbsbsssbssbbr.",
-        ".bbbsbsssbssbb..",
-        ".bbbssssssssbb..",
-        "..bbbssrrssbb...",
-        "..bbbtsssstbb...",
-        "...tttgswgttt...",
-        "..ttwttgwttwtt..",
-        ".tttwwtgttwwttt.",
-        ".ttttwgggwwtttt.",
-    ]
-    .iter()
-    .enumerate()
-    {
-        for (x, c) in line.bytes().enumerate() {
-            let color = match c {
-                b'b' => Color32::from_rgb(54, 35, 46),
-                b'r' => Color32::from_rgb(207, 66, 60),
-                b'g' => GOLD,
-                b's' => Color32::from_rgb(255, 198, 154),
-                b'w' => PAPER,
-                b't' => Color32::from_rgb(58, 159, 147),
-                _ => continue,
-            };
-            let at = rect.min + vec2(x as f32, y as f32) * unit;
-            p.rect_filled(
-                Rect::from_min_size(at, vec2(unit + 0.3, unit + 0.3)),
-                0.,
-                color,
-            );
-        }
-    }
-}
-
-impl Desk {
-    pub fn draw(&mut self, ui: &mut egui::Ui, area: Rect) {
-        if !self.visible {
-            return;
-        }
-        let p = ui.painter();
-        let scale = (area.width() / 700.).min(area.height() / 400.).min(1.7);
-        if !self.open {
-            let size = vec2(164., 44.) * scale;
-            let r = Rect::from_center_size(area.center_top() + vec2(0., 31. * scale), size);
-            p.rect_filled(r, 8., INK);
-            suzu(
-                p,
-                Rect::from_min_size(r.min + vec2(4., 2.) * scale, vec2(40., 40.) * scale),
-            );
-            p.text(
-                r.min + vec2(49., 14.) * scale,
-                Align2::LEFT_CENTER,
-                "Suzu  /  G-Rank",
-                FontId::proportional(14. * scale),
-                GOLD,
-            );
-            p.text(
-                r.min + vec2(49., 31.) * scale,
-                Align2::LEFT_CENTER,
-                if cfg!(target_os = "android") {
-                    "Tap to talk"
-                } else {
-                    "Talk  [Select]"
-                },
-                FontId::proportional(12. * scale),
-                PAPER,
-            );
-            if ui
-                .interact(r, ui.id().with("suzu"), egui::Sense::click())
-                .clicked()
-            {
-                self.open = true;
+        if state != 2 {
+            if self.counter {
+                for i in 0..3 {
+                    if m.read_u16(FILES + i * 2) == 4066 {
+                        m.write_u16(FILES + i * 2, 4059 + i as u16);
+                    }
+                }
+                self.counter = false;
             }
             return;
         }
-        let frame = Rect::from_center_size(area.center(), vec2(660., 376.) * scale);
-        let at = |x, y| frame.min + vec2(x, y) * scale;
-        let rect = |x, y, w, h| Rect::from_min_size(at(x, y), vec2(w, h) * scale);
-        let label = |x, y, t: &str, size, color| {
-            p.text(
-                at(x, y),
-                Align2::LEFT_CENTER,
-                t,
-                FontId::proportional(size * scale),
-                color,
-            );
-        };
-        let button = |r: Rect, t: &str, selected: bool| {
-            let response = ui.interact(r, ui.id().with(("guild", t)), egui::Sense::click());
-            let fill = if selected {
-                TEAL
-            } else if response.hovered() {
-                Color32::from_rgb(65, 72, 81)
-            } else {
-                Color32::from_rgb(40, 49, 62)
+        let phase = m.read_u8(PHASE);
+        if !self.counter
+            && at_desk
+            && phase == 3
+            && booked.is_none()
+            && m.read_u32(0x0a26_7d70) == 1
+            && (0..3).all(|i| m.read_u16(FILES + i * 2) == 4059 + i as u16)
+        {
+            self.counter = true;
+            for (i, jobs) in BOARD.iter().enumerate() {
+                let r = i as u32;
+                m.write_u16(FILES + r * 2, 4066);
+                m.write_u8(COUNTS + r, jobs.len() as u8);
+                for (j, job) in jobs.iter().enumerate() {
+                    m.write_u16(LIST + r * 202 + j as u32 * 2, job.id)
+                }
+            }
+            m.write_u32(CURSOR, 0);
+        }
+        if !self.counter {
+            return;
+        }
+        self.choosing = phase == 3;
+        if self.choosing {
+            let cursor = m.read_u32(CURSOR);
+            self.rank = match cursor {
+                0..=2 => cursor as usize,
+                3 => 0,
+                _ => 2,
             };
-            p.rect_filled(r, 5., fill);
-            p.text(
-                r.center(),
+            if cursor > 2 {
+                m.write_u32(CURSOR, self.rank as u32)
+            }
+        }
+        if self.rank == 1 && phase == 5 {
+            tundra_card(m)
+        }
+        if self.active.is_none() && booked == Some(m.read_u16(0x0a26_7dc8)) {
+            if let Some(&job) = BOARD[self.rank].iter().find(|j| Some(j.id) == booked) {
+                self.active = Some(Active {
+                    job,
+                    scaled: [false; 2],
+                    entered: false,
+                });
+            }
+        }
+    }
+
+    pub fn draw(&self, ui: &mut egui::Ui, area: Rect) {
+        if !self.near && !self.choosing {
+            return;
+        }
+        let scale = area.width() / 480.;
+        let label = |x: f32, y: f32, w: f32, text: &str, highlight: bool| {
+            let rect = Rect::from_center_size(
+                area.min + vec2(x * scale, y * scale),
+                vec2(w * scale, 16. * scale),
+            );
+            let fg = if highlight {
+                Color32::from_rgb(255, 223, 139)
+            } else {
+                Color32::WHITE
+            };
+            ui.painter()
+                .rect_filled(rect, 2. * scale, Color32::from_rgb(29, 40, 47));
+            ui.painter().text(
+                rect.center(),
                 Align2::CENTER_CENTER,
-                t,
-                FontId::proportional(15. * scale),
-                if selected { GOLD } else { PAPER },
+                text,
+                FontId::proportional(11. * scale),
+                fg,
             );
-            response.clicked()
         };
-        p.rect_filled(area, 0., Color32::from_black_alpha(166));
-        p.rect_filled(frame, 12., INK);
-        p.line_segment([at(18., 70.), at(642., 70.)], Stroke::new(1_f32, GOLD));
-        suzu(p, rect(14., 5., 60., 60.));
-        label(84., 22., "Suzu  /  G-Rank receptionist", 19., GOLD);
-        label(84., 47., "Which hunt shall I arrange for you?", 14., PAPER);
-        if button(rect(554., 15., 88., 40.), "Close", false) {
-            self.open = false;
-            self.release = true;
-            return;
+        if self.near {
+            label(240., 21., 110., "Suzu  /  G-Rank", true);
         }
-        for (i, title) in RANKS.iter().enumerate() {
-            if button(
-                rect(18. + i as f32 * 110., 81., 106., 35.),
-                title,
-                self.rank == i,
-            ) {
-                self.rank = i;
-                self.row = 0;
+        if self.choosing {
+            for (i, title) in RANKS.iter().enumerate() {
+                let active = i == self.rank;
+                label(
+                    if active { 342. } else { 366. },
+                    16. + 38. * i as f32,
+                    158.,
+                    title,
+                    active,
+                );
             }
-        }
-        let step = 245.0 / BOARD[self.rank].len() as f32;
-        for (i, q) in BOARD[self.rank].iter().enumerate() {
-            if button(
-                rect(18., 122. + i as f32 * step, 326., step - 3.),
-                q.name,
-                self.row == i,
-            ) {
-                self.row = i;
-            }
-        }
-        let q = BOARD[self.rank][self.row];
-        let goal = match q.id {
-            10839 => "Slay or repel",
-            10836..=10840 => "Slay",
-            _ => "Hunt",
-        };
-        label(366., 99., goal, 16., GOLD);
-        if let Some((first, second)) = q.name.split_once(" + ") {
-            label(366., 122., first, 15., PAPER);
-            label(366., 141., second, 15., PAPER);
-        } else {
-            label(366., 129., q.name, 15., PAPER);
-        }
-        label(366., 164., "Target health   150%", 15., PAPER);
-        label(
-            366.,
-            189.,
-            if q.id == 10839 {
-                "Time limit   30 min"
-            } else {
-                "Time limit   50 min"
-            },
-            15.,
-            PAPER,
-        );
-        label(
-            366.,
-            214.,
-            &format!("Reward   {} z", q.fee * 12),
-            15.,
-            PAPER,
-        );
-        label(
-            366.,
-            239.,
-            &format!("Contract fee   {} z", q.fee),
-            15.,
-            PAPER,
-        );
-        label(
-            366.,
-            264.,
-            &format!("On hand   {} z", self.balance),
-            15.,
-            PAPER,
-        );
-        let reason = if self.booked {
-            Some("Cancel your current quest first.")
-        } else if self.balance < q.fee {
-            Some("You need more zenny.")
-        } else {
-            None
-        };
-        label(
-            366.,
-            294.,
-            reason.unwrap_or("Solo hunt using your current save."),
-            14.,
-            GOLD,
-        );
-        if reason.is_none() && button(rect(366., 316., 276., 44.), "Accept and depart", true) {
-            self.accept = true;
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::pos2;
+
     const CHAR: u32 = 0x09f4_f450;
-    const NEXT: u32 = 0x0a25_dd2c;
+
     fn hall() -> PspMemory {
         let mut m = PspMemory::new();
         m.write_bytes(crate::GUEST_TASK_NAME_ADDR, b"lobby_task.ovl\0");
@@ -425,7 +382,7 @@ mod tests {
         m.write_u32(0x08ab_3640, CHAR);
         m.write_u32(0x0a25_dd28, NEXT);
         m.write_u32(0x08ab_ae14, 0x0910_0000);
-        m.write_u32(MONEY, 5000);
+
         m.write_u16(CHAR + 0x60472, 1);
         m
     }
@@ -456,42 +413,91 @@ mod tests {
     }
 
     #[test]
-    fn desk_requires_idle_hall_and_never_replaces_another_booking() {
+    fn extra_actor_survives_reload_without_replacing_the_original() {
         let mut m = hall();
-        let mut d = Desk::default();
-        assert!(!d.frame(&mut m, false, 1));
-        m.write_bytes(0x0a05_5ea0, b"P_v00a00");
-        d.frame(&mut m, true, 0);
-        assert!(!d.frame(&mut m, true, 1));
-        m.write_bytes(0x0a05_5ea0, b"P_v00a01");
-        m.write_u32(NEXT, 12);
-        assert!(!d.frame(&mut m, true, 0));
-        assert!(!d.visible);
-        m.write_u32(NEXT, 0);
-        m.write_u16(CHAR + 0x60472, 10840);
-        for key in [1, 0, 0x2000, 0] {
-            assert!(d.frame(&mut m, true, key));
+        m.write_u32(ORIGINAL + 28, 0x8801_0412);
+        m.write_u32(ORIGINAL + 52, 0x0a1a_d740);
+        for _ in 0..2 {
+            m.write_u32(LAYOUT, 0x0103_0711);
+            m.write_u32(LAYOUT + 8, ORIGINAL);
+            install(&mut m);
+            assert_eq!(m.read_u8(LAYOUT + 1), 8);
+            assert_eq!(m.read_u32(LAYOUT + 8), EXTENDED);
+            assert_eq!(m.read_u32(EXTENDED + 52), 0x0a1a_d740);
+            assert_eq!(m.read_u32(EXTENDED + 7 * 28 + 24), POSITION);
+            assert_eq!(m.read_u32(POSITION), (-826f32).to_bits());
         }
-        assert_eq!(m.read_u32(MONEY), 5000);
-        assert_eq!(m.read_u16(CHAR + 0x60472), 10840);
-        m.write_u16(CHAR + 0x60472, 1);
-        m.write_u32(MONEY, 10);
-        d.frame(&mut m, true, 0x2000);
-        assert_eq!(m.read_u32(NEXT), 0);
-        assert_eq!(m.read_u32(MONEY), 10);
     }
 
     #[test]
-    fn controller_accepts_once_and_releases_guest_input() {
+    fn only_suzu_offers_g_rank_and_the_game_owns_payment_and_cancellation() {
         let mut m = hall();
         let mut d = Desk::default();
-        for key in [1, 0, 0x80, 0, 0x40, 0, 0x2000, 0x2000] {
-            assert!(d.frame(&mut m, true, key));
+        let actor = 0x0a4c_1790;
+        m.write_u32(HANDLER, actor);
+        m.write_u32(actor, 0x0a1c_a828);
+        m.write_u32(actor + 0x410, POSITION);
+        m.write_u32(NEXT, 2);
+        m.write_u32(0x0a26_7d70, 1);
+        m.write_u8(PHASE, 3);
+        for i in 0..3 {
+            m.write_u16(FILES + 2 * i, 4059 + i as u16);
         }
-        assert_eq!(m.read_u32(MONEY), 4200);
-        assert_eq!(m.read_u16(CHAR + 0x60472), 10804);
-        assert_eq!(m.read_u32(NEXT), 30);
-        assert!(!d.frame(&mut m, false, 0));
+        d.frame(&mut m);
+        assert!(!d.counter);
+        m.write_u32(NEXT + 12, actor);
+        d.frame(&mut m);
+        assert!(d.choosing);
+        for (i, jobs) in BOARD.iter().enumerate() {
+            assert_eq!(m.read_u8(COUNTS + i as u32), jobs.len() as u8);
+            for (j, job) in jobs.iter().enumerate() {
+                assert_eq!(m.read_u16(LIST + (202 * i + 2 * j) as u32), job.id);
+            }
+        }
+        m.write_u32(CURSOR, 2);
+        d.frame(&mut m);
+        m.write_u8(PHASE, 7);
+        m.write_u16(0x0a26_7dc8, 10819);
+        d.frame(&mut m);
+        assert!(d.active.is_none());
+        m.write_u16(CHAR + 0x60472, 10819);
+        d.frame(&mut m);
+        assert!(d.active.is_none());
+        m.write_u8(BOOKED, 1);
+        d.frame(&mut m);
+        m.write_u32(NEXT, 0);
+        d.frame(&mut m);
+        assert_eq!(m.read_u16(FILES + 4), 4061);
+        assert_eq!(d.active.as_ref().unwrap().job.id, 10819);
+        m.write_u8(BOOKED, 0);
+        d.frame(&mut m);
+        assert!(d.active.is_none());
+        m.write_u32(NEXT, 2);
+        m.write_u8(PHASE, 3);
+        d.frame(&mut m);
+        assert!(d.choosing);
+    }
+
+    #[test]
+    fn tundra_preview_keeps_the_language_table_and_adjacent_cards_intact() {
+        let mut m = hall();
+        let bank = 0x0a42_0070;
+        m.write_u32(0x0a26_7ddc, bank);
+        m.write_u16(0x0a26_7de8, 4066);
+        m.write_u32(bank + 21 * 4, 0x2e50);
+        m.write_u32(bank + 22 * 4, 0x3068);
+        m.write_u16(bank + 0x2e50 + 28, 10822);
+        m.write_u32(bank + 0x304c, 0x3034);
+        m.write_u32(bank + 0x3068, 42);
+        tundra_card(&mut m);
+        assert_eq!(m.read_u16(bank + 0x2e50 + 28), 10722);
+        assert_eq!(m.read_u32(bank + 0x304c), 0x3034);
+        assert!(matches_at(
+            &m,
+            bank + m.read_u32(bank + 0x3034),
+            b"Icebound Rivals\0"
+        ));
+        assert_eq!(m.read_u32(bank + 0x3068), 42);
     }
 
     #[test]
@@ -538,57 +544,5 @@ mod tests {
             a.update(&mut m);
             assert_eq!(m.read_u16(actor + 0x246), 7500);
         }
-    }
-
-    #[test]
-    fn controller_wraps_to_g3_deviljho_and_charges_once() {
-        let mut m = hall();
-        let mut d = Desk::default();
-        for key in [1, 0, 0x80, 0, 0x10, 0, 0x2000, 0x2000] {
-            assert!(d.frame(&mut m, true, key));
-        }
-        assert_eq!(m.read_u16(CHAR + 0x60472), 10819);
-        assert_eq!(m.read_u32(MONEY), 4000);
-    }
-
-    #[test]
-    fn tap_portrait_rank_row_and_depart() {
-        assert_eq!(tap_g3_row(178.), 10804);
-        assert_eq!(tap_g3_row(362.), 10819);
-    }
-
-    fn tap_g3_row(y: f32) -> u16 {
-        let mut m = hall();
-        let mut d = Desk::default();
-        d.frame(&mut m, true, 0);
-        let ctx = egui::Context::default();
-        let area = Rect::from_min_size(pos2(0., 0.), vec2(700., 400.));
-        for pos in [
-            pos2(350., 31.),
-            pos2(300., 110.),
-            pos2(160., y),
-            pos2(520., 345.),
-        ] {
-            for down in [None, Some(true), Some(false)] {
-                let mut input = egui::RawInput {
-                    screen_rect: Some(area),
-                    ..Default::default()
-                };
-                input.events.push(egui::Event::PointerMoved(pos));
-                if let Some(pressed) = down {
-                    input.events.push(egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    });
-                }
-                let _ = ctx.run(input, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| d.draw(ui, area));
-                });
-                d.frame(&mut m, true, 0);
-            }
-        }
-        m.read_u16(CHAR + 0x60472)
     }
 }

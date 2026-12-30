@@ -14,7 +14,9 @@ pub(super) use async_vulkan::{AsyncVulkan, TexPacket};
 mod gpu_timer;
 use gpu_timer::GpuTimer;
 
-use super::{use_linear_texture_filter, Draw3DState, MotionKey, QueuedTriangle, UpscaledTexture};
+#[cfg(test)]
+use super::UpscaledTexture;
+use super::{use_linear_texture_filter, Draw3DState, MotionKey, QueuedTriangle};
 
 #[path = "geometry_interpolation.rs"]
 mod geometry_interpolation;
@@ -652,6 +654,7 @@ impl VulkanRaster {
         self.images.insert(id, image);
     }
 
+    #[cfg(test)]
     fn ensure_image_binding(&mut self, draw: Draw, textures: &[UpscaledTexture]) {
         let image = match self.images.get_mut(&draw.texture) {
             Some(image) => image,
@@ -988,6 +991,7 @@ impl VulkanRaster {
         !self.failed.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &mut self,

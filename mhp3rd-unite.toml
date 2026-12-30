@@ -33,7 +33,7 @@ master_volume = 1.0
 bgm_volume = 1.0
 sfx_volume = 1.0
 enabled_mods = []
-total_playtime_secs = 16504
+total_playtime_secs = 16553
 
 [controller]
 speed = 180.0

@@ -81,7 +81,7 @@ See the [Android installation, touch controls, and APK build guide](android/READ
 
 ### Gathering Hall - G-Rank quests
 
-Use **Play** with the **NPJB40001** edition and Ad-Hoc disabled. Enter the Gathering Hall and close any open menus. Tap **Suzu / G-Rank** at the top of the screen or press **Select** (default **Tab**) to speak to the receptionist. Suzu appears as an interactive portrait in the Hall.
+Use **Play** with the **NPJB40001** edition and Ad-Hoc disabled. In the Gathering Hall, walk up to **Suzu**, the middle receptionist between the pink and green handlers. She uses the pink handler's 3D model. Target her until **Suzu / G-Rank** appears, then use **Interact** (Circle). Finish the Guild introduction on your first visit.
 
 | Rank | Hunts |
 | --- | --- |
@@ -89,7 +89,7 @@ Use **Play** with the **NPJB40001** edition and Ad-Hoc disabled. Enter the Gathe
 | G2 - Dual | Barioth + Jade Barroth, Green Nargacuga + Purple Ludroth, Nargacuga + Duramboros, Rathalos + Rathian, Sand Barioth + Black Diablos, Baleful Gigginox + Glacial Agnaktor, Steel Uragaan + Black Tigrex |
 | G3 - Special | Silver Rathalos, Gold Rathian, Akantor, Ukanlos, Jhen Mohran, Amatsu, Alatreon, Deviljho |
 
-Choose a rank and hunt by tapping, or use left/right to change rank and up/down to choose a hunt. **Accept and depart** (Circle) deducts the displayed fee and starts the hunt immediately. **Close** (Cross) leaves without booking. Cancel any existing quest at its original counter first.
+Use up/down to choose G1, G2, or G3 in the Hall quest picker. Browse hunts with left/right, confirm with **Circle** and depart at the Hall gate. **Cross** backs out. The Guild handles fees and cancellations. Cancel any existing booking first.
 
 G3 uses **Deviljho Stronghold**. The G1 Deviljho hunt remains available separately.
 
