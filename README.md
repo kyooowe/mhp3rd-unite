@@ -79,6 +79,26 @@ APK builds have been verified for `arm64-v8a` and `x86_64` using [`android/build
 
 See the [Android installation, touch controls, and APK build guide](android/README.md).
 
+### Gathering Hall - G-Rank quests
+
+Use **Play** with the **NPJB40001** edition and Ad-Hoc disabled. Enter the Gathering Hall and close any open menus. Tap **Suzu / G-Rank** at the top of the screen or press **Select** (default **Tab**) to speak to the receptionist. Suzu appears as an interactive portrait in the Hall.
+
+| Rank | Hunts |
+| --- | --- |
+| G1 - Single | Zinogre, Tigrex, Duramboros, Diablos, Black Diablos, Glacial Agnaktor, Deviljho |
+| G2 - Dual | Barioth + Jade Barroth, Green Nargacuga + Purple Ludroth, Nargacuga + Duramboros, Rathalos + Rathian, Sand Barioth + Black Diablos, Baleful Gigginox + Glacial Agnaktor, Steel Uragaan + Black Tigrex |
+| G3 - Special | Silver Rathalos, Gold Rathian, Akantor, Ukanlos, Jhen Mohran, Amatsu, Alatreon, Deviljho |
+
+Choose a rank and hunt by tapping, or use left/right to change rank and up/down to choose a hunt. **Accept and depart** (Circle) deducts the displayed fee and starts the hunt immediately. **Close** (Cross) leaves without booking. Cancel any existing quest at its original counter first.
+
+G3 uses **Deviljho Stronghold**. The G1 Deviljho hunt remains available separately.
+
+These solo variants give each target **50% more health**. They use your current hunter and the original Hall quest's objectives, time limit, rewards, and save system. Jhen Mohran can be slain or repelled. All three ranks are available immediately. There is no separate G-Rank completion record or HR requirement.
+
+### Standalone G3 trial - Eye of the Tempest
+
+For a one-faint Amatsu challenge, choose **G3 - Eye of the Tempest** on the Windows home page or **G3 Trial** on Android. Equip your default hunter, pack supplies and save before launching. The trial skips the village and uses a temporary copy of your hunter without Dev Play buffs. Items spent, rewards and results are discarded when the session ends.
+
 ## Development Status
 
 **Status:** 🚧 In Progress · ✅ Done · ⏳ Planned

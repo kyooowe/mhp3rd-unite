@@ -3,6 +3,9 @@ mod config;
 #[cfg(not(target_os = "android"))]
 mod controller;
 mod dev_play;
+use dev_play::Launch;
+mod g_rank;
+mod guild;
 mod frame_interpolation;
 #[cfg(any(test,target_os="android"))]
 mod mobile_policy;
@@ -113,6 +116,7 @@ struct RuntimeShared {
     guard_tap: touch::guard::GuardTap,
     visibility: scene::Visibility,
     return_prompt: quest_actions::ReturnPrompt,
+    guild: Mutex<guild::Desk>,
     adhoc: bool,
     ctrl_buttons: AtomicU32,
     ctrl_lx: AtomicU8,
@@ -159,6 +163,7 @@ impl RuntimeShared {
             guard_tap: Default::default(),
             visibility: Default::default(),
             return_prompt: Default::default(),
+            guild: Mutex::default(),
             adhoc: false,
             ctrl_buttons: AtomicU32::new(0),
             ctrl_lx: AtomicU8::new(128),
@@ -250,7 +255,7 @@ impl KeyboardTaps {
 struct RuntimeSession {
     #[cfg(target_os="android")]
     policy: mobile_policy::Policy,
-    dev: bool,
+    launch: Launch,
     shared: Arc<RuntimeShared>,
     worker: Option<JoinHandle<()>>,
     presentation: frame_interpolation::FrameInterpolation,
@@ -577,6 +582,7 @@ fn spawn_emulation_worker(
     mut mem: PspMemory,
     shared: Arc<RuntimeShared>,
     dev_save: Option<dev_play::DevSave>,
+    launch: Launch,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("psp-hle-emu".into())
@@ -585,12 +591,13 @@ fn spawn_emulation_worker(
             let _timer_guard = win_timer::TimerPeriodGuard::enable_1ms();
             cpu.ge.track_interaction = cpu.is_portable_3rd_hd();
             cpu.ge.touch_menu = cfg!(target_os = "android") && cpu.is_portable_3rd_hd();
+            let mut challenge = None;
             // Start host audio only after the unrendered quest setup completes.
             if dev_save.is_some() {
                 #[cfg(target_os = "android")]
                 mem.set_scaled_tracking(false);
                 let result = dev_play::prepare_with_progress(
-                    &mut cpu, &mut mem, &shared.stop,
+                    &mut cpu, &mut mem, &shared.stop, launch,
                     |stage, frame| {
                         *shared.dev_status.lock().unwrap() = Some((stage, frame));
                         #[cfg(target_os = "android")]
@@ -599,6 +606,12 @@ fn spawn_emulation_worker(
                         }
                     },
                 );
+                let result = result.and_then(|()| {
+                    if launch == Launch::GRank && !shared.stop.load(Ordering::Relaxed) {
+                        challenge = Some(g_rank::Hunt::start(&mut mem)?);
+                    }
+                    Ok(())
+                });
                 *shared.dev_status.lock().unwrap() = result.err().map(|message| (message, 0));
                 if result.is_err() || shared.stop.load(Ordering::Relaxed) {
                     shared.running.store(false, Ordering::Relaxed);
@@ -770,6 +783,13 @@ fn spawn_emulation_worker(
                 }
                 cpu.ctrl_lx = if controls_enabled { shared.ctrl_lx.load(Ordering::Relaxed) } else { 128 };
                 cpu.ctrl_ly = if controls_enabled { shared.ctrl_ly.load(Ordering::Relaxed) } else { 128 };
+                if launch == Launch::Normal && !shared.adhoc && cpu.is_portable_3rd_hd()
+                    && shared.guild.lock().unwrap().frame(&mut mem, playing && shared.visibility.get() == scene::Scene::Controls, buttons)
+                {
+                    buttons = 0;
+                    cpu.ctrl_lx = 128;
+                    cpu.ctrl_ly = 128;
+                }
                 let select = buttons & 1 != 0;
                 if !select { consume_select = false; }
                 if select && !select_down && shared.return_prompt.visible() {
@@ -876,6 +896,12 @@ fn spawn_emulation_worker(
                 let lists_before = cpu.ge.list_count;
                 let work_started = Instant::now();
                 psp_hle::interp::run_frame(&mut cpu, &mut mem, 1_500_000);
+                if let Some(hunt) = &challenge {
+                    if let Some(outcome) = hunt.outcome(&mem) {
+                        *shared.dev_status.lock().unwrap() = Some((outcome, 0));
+                        break;
+                    }
+                }
                 if skip_save_frame {
                     for _ in 0..15 {
                         if save_render_cooldown == 0
@@ -1664,7 +1690,11 @@ impl LauncherApp {
         }
     }
 
-    fn boot_builtin_runtime(&mut self, dev: bool) {
+    fn boot_builtin_runtime(&mut self, launch: Launch) {
+        if launch == Launch::GRank && self.config.adhoc.enabled {
+            self.error_msg = Some("G-Rank is solo only. Disable Ad-Hoc before departing.".into());
+            return;
+        }
         let Some(disc) = self.disc.as_ref() else {
             return;
         };
@@ -1725,11 +1755,11 @@ impl LauncherApp {
                         cpu.logging_enabled = false;
                         cpu.load_elf(&elf, &mut mem);
                         cpu.configure_disc(&disc_id);
-                        let dev_save = if dev {
+                        let dev_save = if launch != Launch::Normal {
                             match dev_play::DevSave::copy_from(&saves::savedata_dir()) {
                                 Ok(save) => Some(save),
                                 Err(e) => {
-                                    self.error_msg = Some(format!("Dev Play requires a saved hunter. Could not copy the save ({e})."));
+                                    self.error_msg = Some(format!("Direct launch requires a saved hunter. Could not copy the save ({e})."));
                                     return;
                                 }
                             }
@@ -1827,7 +1857,7 @@ impl LauncherApp {
                         if self.config.performance_overlay {
                             shared.profile = Some(Default::default());
                         }
-                        if dev {
+                        if launch != Launch::Normal {
                             *shared.dev_status.lock().unwrap() = Some(("Starting game", 0));
                         }
                         shared
@@ -1866,11 +1896,11 @@ impl LauncherApp {
                             cpu.ge.geometry_presenter(),
                             display,
                         );
-                        let worker = spawn_emulation_worker(cpu, mem, Arc::clone(&shared), dev_save);
+                        let worker = spawn_emulation_worker(cpu, mem, Arc::clone(&shared), dev_save, launch);
                         self.runtime = Some(RuntimeSession {
                             #[cfg(target_os="android")]
                             policy: Default::default(),
-                            dev,
+                            launch,
                             shared,
                             worker: Some(worker),
                             presentation,
@@ -2133,7 +2163,11 @@ impl LauncherApp {
                 .fb
                 .lock()
                 .map_or([480 * scale as usize, 272 * scale as usize], |fb| fb.size);
-            let mode = if rt.dev { "Dev Play - Amatsu (temporary save)" } else { "Built-in Runtime" };
+            let mode = match rt.launch {
+                Launch::Normal => "Built-in Runtime",
+                Launch::Dev => "Dev Play - Amatsu (temporary save)",
+                Launch::GRank => "G3 - Eye of the Tempest (temporary save)",
+            };
             let builder = egui::ViewportBuilder::default()
                 .with_title(format!(
                     "MHP3rd Unite — {mode} ({render_width}×{render_height})"
@@ -2223,7 +2257,7 @@ impl LauncherApp {
                 close_requested = true;
             }
 
-            if rt.dev {
+            if rt.launch != Launch::Normal {
                 let status = *rt.shared.dev_status.lock().unwrap();
                 if let Some((stage, frame)) = status {
                     let running = rt.shared.running.load(Ordering::Relaxed);
@@ -2232,7 +2266,13 @@ impl LauncherApp {
                         .show(ctx, |ui| {
                             ui.add_space((ui.available_height() * 0.5 - 70.).max(0.));
                             ui.vertical_centered(|ui| {
-                                ui.heading("Dev Play");
+                                if rt.launch == Launch::GRank {
+                                    ui.heading(g_rank::TITLE);
+                                    ui.label("Slay Amatsu at Sacred Pinnacle. One faint ends the hunt.");
+                                    ui.label("150% health  |  Your equipment and pouch  |  Temporary save");
+                                } else {
+                                    ui.heading("Dev Play");
+                                }
                                 ui.add_space(8.);
                                 ui.label(stage);
                                 if running {
@@ -2285,7 +2325,9 @@ impl LauncherApp {
                 hud.continuous = self.config.target_camera_follow;
             }
             let scene = rt.shared.visibility.get();
-            let show_overlay = scene == scene::Scene::Controls;
+            let desk_open = rt.shared.guild.lock().unwrap().open;
+            let controls = scene == scene::Scene::Controls;
+            let show_overlay = controls && !desk_open;
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                 .show(ctx, |ui| {
@@ -2370,7 +2412,7 @@ impl LauncherApp {
                         ctx,
                         &self.config,
                         &rt.shared.mouse,
-                        text_request.is_some() || close_requested || matches!(scene, scene::Scene::Movie | scene::Scene::Entrance),
+                        desk_open || text_request.is_some() || close_requested || matches!(scene, scene::Scene::Movie | scene::Scene::Entrance),
                         rect,
                     );
                     if let Some(next) = rt.presentation.paint(
@@ -2393,7 +2435,7 @@ impl LauncherApp {
                         rt.overlay.paint(ui.painter(), rect, profile, rt.presentation.painted, gpu, now, frame_interval);
                     }
                     if let Some(panel) = rt.quest.as_ref().filter(|_| show_overlay && text_request.is_none()) {
-                        quest_hud::paint(ui.painter(), rect, panel);
+                        quest_hud::paint(ui.painter(), rect, panel, rt.launch == Launch::GRank, rt.shared.guild.lock().unwrap().rank());
                     }
                     if show_overlay && text_request.is_none() {
                         #[cfg(target_os = "android")]
@@ -2436,7 +2478,7 @@ impl LauncherApp {
                     } else {
                         0.
                     };
-                    if self.config.weapon_hud && text_request.is_none() {
+                    if self.config.weapon_hud && !desk_open && text_request.is_none() {
                         #[cfg(not(target_os = "android"))]
                         let input = weapon_hud::Input {
                             keys: &self.weapon_keys,
@@ -2449,6 +2491,9 @@ impl LauncherApp {
                         }
                         #[cfg(not(target_os = "android"))]
                         weapon_hud::paint_desktop(ui.painter(), rect, &self.config, scene, rt.combat, input, target_inset);
+                    }
+                    if controls && text_request.is_none() {
+                        rt.shared.guild.lock().unwrap().draw(ui, rect);
                     }
                 });
 
@@ -2521,7 +2566,7 @@ impl LauncherApp {
                     !show_overlay || text_request.is_some() || platform::paused(),
                     self.config.touch,
                     rt.combat.map(|c| touch::Attack { weapon: c.weapon, drawn: c.drawn }),
-                    rt.dev,
+                    rt.launch == Launch::Dev,
                 );
                 if text_request.is_none() && !platform::paused() {
                     touch::scene::skip_button(ctx, &rt.shared.visibility, scene);
@@ -2682,17 +2727,27 @@ impl LauncherApp {
                         .fill(egui::Color32::from_rgb(44, 96, 178))
                         .min_size(egui::vec2(inner_w, 40.0));
                         if ui.add(play_btn).clicked() {
-                            self.boot_builtin_runtime(false);
+                            self.boot_builtin_runtime(Launch::Normal);
                         }
                         ui.add_space(6.0);
                         let dev_btn = egui::Button::new("Dev Play - Amatsu + Full Buffs")
                             .min_size(egui::vec2(inner_w, 34.0));
                         let supported = self.disc.as_ref().is_some_and(|d| d.disc_id.eq_ignore_ascii_case("NPJB40001"));
+                        let quest = egui::Button::new("G3 - Eye of the Tempest  |  Amatsu")
+                            .min_size(egui::vec2(inner_w, 34.0));
+                        if ui.add_enabled(supported && !self.config.adhoc.enabled, quest)
+                            .on_disabled_hover_text("Requires NPJB40001 with Ad-Hoc disabled.")
+                            .on_hover_text("Solo challenge. Amatsu has 150% health. One faint ends the hunt. Uses a temporary copy of your default hunter. No rewards transfer.")
+                            .clicked()
+                        {
+                            self.boot_builtin_runtime(Launch::GRank);
+                        }
+                        ui.add_space(6.0);
                         if ui.add_enabled(supported, dev_btn)
                             .on_hover_text("Start Sacred Pinnacle with the default saved hunter. Dev progress is discarded when you close the game.")
                             .clicked()
                         {
-                            self.boot_builtin_runtime(true);
+                            self.boot_builtin_runtime(Launch::Dev);
                         }
 
                         if let Some((frac, ref label)) = self.extract_progress {

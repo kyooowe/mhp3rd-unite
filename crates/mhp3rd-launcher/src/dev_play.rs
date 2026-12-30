@@ -1,4 +1,4 @@
-//! NPJB40001 only. All guest writes are confined to the disposable dev session.
+//! NPJB40001 only. All guest writes are confined to the disposable direct-launch session.
 use super::{CpuState, FastBoot, PspMemory, GUEST_TASK_NAME_ADDR, TITLE_MENU_ROW_ADDR};
 use std::{
     fs, io,
@@ -6,6 +6,13 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Launch {
+    Normal,
+    Dev,
+    GRank,
+}
 
 pub const HUNTER_FILE: &str = "ULJM05800/MHP3RD.BIN.runtime";
 
@@ -41,7 +48,7 @@ impl Drop for DevSave {
 const STAGE: u32 = 0x0a05_5ea0;
 const AMATSU: u16 = 10840;
 
-fn matches_at(m: &PspMemory, at: u32, name: &[u8]) -> bool {
+pub(crate) fn matches_at(m: &PspMemory, at: u32, name: &[u8]) -> bool {
     name.iter()
         .enumerate()
         .all(|(i, b)| m.read_u8(at + i as u32) == *b)
@@ -52,8 +59,12 @@ fn ptr(m: &PspMemory, at: u32, len: u32) -> Option<u32> {
 }
 
 fn village(m: &PspMemory) -> Option<(u32, u32, u32)> {
+    idle_lobby(m, b"P_v00a00")
+}
+
+pub(crate) fn idle_lobby(m: &PspMemory, stage: &[u8]) -> Option<(u32, u32, u32)> {
     if !matches_at(m, GUEST_TASK_NAME_ADDR, b"lobby_task.ovl\0")
-        || !matches_at(m, STAGE, b"P_v00a00")
+        || !matches_at(m, STAGE, stage)
     {
         return None;
     }
@@ -63,11 +74,14 @@ fn village(m: &PspMemory) -> Option<(u32, u32, u32)> {
     (m.read_u32(next) == 0 && m.read_u32(scene + 0x20) & 4 == 0).then_some((character, next, scene))
 }
 
-fn depart(m: &mut PspMemory, (character, next, scene): (u32, u32, u32)) {
+pub(crate) fn depart(m: &mut PspMemory, (character, next, scene): (u32, u32, u32), quest: u16) {
     // Request the game's own solo high-rank departure.
-    m.write_u16(character + 0x60472, AMATSU);
+    m.write_u16(character + 0x60472, quest);
     m.write_u8(character + 0x60478, 3);
-    m.write_u8(character + 0x60479, 0);
+    // Carry the offline Hall gate state through the return trip.
+    let gate_flag = ptr(m, 0x09fc_8be8, 0x014f_a828)
+        .map_or(0, |state| (m.read_u32(state + 0x014f_a824) & 1) as u8);
+    m.write_u8(character + 0x60479, gate_flag);
     m.write_u32(next + 0x28, u32::MAX);
     m.write_u32(next, 30);
     m.write_u32(scene + 0x20, m.read_u32(scene + 0x20) | 4);
@@ -147,17 +161,18 @@ pub fn prepare(
     m: &mut PspMemory,
     stop: &AtomicBool,
 ) -> Result<(), &'static str> {
-    prepare_with_progress(cpu, m, stop, |_, _| {})
+    prepare_with_progress(cpu, m, stop, Launch::Dev, |_, _| {})
 }
 
 pub fn prepare_with_progress(
     cpu: &mut CpuState,
     m: &mut PspMemory,
     stop: &AtomicBool,
+    launch: Launch,
     mut progress: impl FnMut(&'static str, u32),
 ) -> Result<(), &'static str> {
     if !cpu.is_portable_3rd_hd() {
-        return Err("Dev Play requires NPJB40001.");
+        return Err("Direct launch requires NPJB40001.");
     }
     let mut boot = FastBoot::new(true);
     let mut menu_frames = 0;
@@ -191,7 +206,7 @@ pub fn prepare_with_progress(
             if menu_frames >= 160 && menu_frames % 160 < 8 && !cpu.is_playing_movie() {
                 if matches_at(m, GUEST_TASK_NAME_ADDR, b"demo_task.ovl\0") && !confirmed {
                     if m.read_u32(TITLE_MENU_ROW_ADDR) != 1 {
-                        return Err("Dev Play needs a saved hunter with Continue selected.");
+                        return Err("Direct launch needs a saved hunter with Continue selected.");
                     }
                     cpu.ctrl_buttons = 0x2000;
                 } else if matches_at(m, GUEST_TASK_NAME_ADDR, b"cont_task.ovl\0") {
@@ -205,7 +220,7 @@ pub fn prepare_with_progress(
                 if village_frames >= 850 {
                     #[cfg(target_os = "android")]
                     eprintln!("Dev Play: departing village for Amatsu at frame {frame}");
-                    depart(m, scene);
+                    depart(m, scene, AMATSU);
                     departed = true;
                 }
             } else {
@@ -244,17 +259,17 @@ pub fn prepare_with_progress(
         cpu.hle_logs.clear();
         if departed {
             if let Some(a) = ready_hunter(m) {
-                buff(m, a);
-                stock_empty_pouch(m, a);
-                #[cfg(target_os = "android")]
-                eprintln!("Dev Play: Amatsu ready at frame {frame}, full buffs applied");
+                if launch == Launch::Dev {
+                    buff(m, a);
+                    stock_empty_pouch(m, a);
+                }
                 cpu.ctrl_buttons = 0;
                 cpu.ge.skip_render = false;
                 return Ok(());
             }
         }
     }
-    Err("Dev Play could not start Amatsu. Check the saved hunter and game version.")
+    Err("Direct launch could not start Amatsu. Check the saved hunter and game version.")
 }
 
 #[cfg(test)]
@@ -297,7 +312,7 @@ mod tests {
         m.write_bytes(GUEST_TASK_NAME_ADDR, b"lobby_task.ovl\0");
         m.write_bytes(STAGE, b"P_v00a00d.ovl\0");
         let state = village(&m).unwrap();
-        depart(&mut m, state);
+        depart(&mut m, state, AMATSU);
         assert_eq!(m.read_u16(player + 0x60472), 10840);
         assert_eq!(m.read_u8(player + 0x60478), 3);
         assert_eq!(m.read_u32(next), 30);

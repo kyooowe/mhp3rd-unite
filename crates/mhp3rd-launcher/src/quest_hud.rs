@@ -214,7 +214,7 @@ impl Row {
     }
 }
 
-pub fn paint(p: &Painter, rect: Rect, panel: &Panel) {
+pub fn paint(p: &Painter, rect: Rect, panel: &Panel, g_rank: bool, hall_rank: Option<usize>) {
     let unit = rect.height().min(rect.width() * 0.5625);
     let line = unit * 0.034;
     let top = rect.top()
@@ -235,12 +235,21 @@ pub fn paint(p: &Painter, rect: Rect, panel: &Panel) {
         )
     };
     use eframe::egui::{Shape, Stroke, StrokeKind};
-    let heading = layout(&panel.heading);
-    let rows: Vec<_> = panel
+    let heading = if g_rank {
+        layout(crate::g_rank::TITLE)
+    } else if let Some(rank) = hall_rank {
+        layout(&format!("G{rank} / {}", panel.heading))
+    } else {
+        layout(&panel.heading)
+    };
+    let mut rows: Vec<_> = panel
         .rows
         .iter()
         .map(|row| (layout(&row.display()), row.remaining == 0))
         .collect();
+    if g_rank {
+        rows.push((layout("Finish without fainting"), false));
+    }
     let width = rows
         .iter()
         .map(|(g, _)| g.size().x + line * 1.2)
@@ -436,6 +445,8 @@ mod tests {
                         &ctx.layer_painter(egui::LayerId::background()),
                         rect,
                         &panel,
+                        false,
+                        None,
                     )
                 },
             );

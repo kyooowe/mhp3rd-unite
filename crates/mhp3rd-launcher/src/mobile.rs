@@ -183,6 +183,7 @@ enum Action {
     Extract,
     Play,
     Dev,
+    GRank,
     Files,
     Graphics,
     Saves,
@@ -249,13 +250,13 @@ fn action(ui: &Ui, r: Rect, label: &str, primary: bool, play: bool) -> bool {
             Stroke::NONE,
         ));
     }
-    let dev = label == "Dev Play";
+    let dev = matches!(label, "Dev Play" | "G3 Trial");
     if dev {
         text(
             p,
             r.center() + vec2(0., 11.),
             Align2::CENTER_CENTER,
-            "Amatsu + Full Buffs",
+            if label == "G3 Trial" { "Amatsu / 1 faint" } else { "Amatsu + Full Buffs" },
             12.,
             GOLD,
         );
@@ -377,6 +378,12 @@ fn home(ui: &mut Ui, area: Rect, data: Home<'_>) -> Option<Action> {
             picked = Some(main);
         }
         let dev = Rect::from_min_size(button.min + vec2(192., 0.), vec2(164., 54.));
+        if data.stage == Stage::Ready && data.disc_id.eq_ignore_ascii_case("NPJB40001") {
+            let quest = Rect::from_center_size(pos2(hero.right() - 230., at(0.118).y), vec2(128., 48.));
+            if action(ui, quest, "G3 Trial", false, false) {
+                picked = Some(Action::GRank);
+            }
+        }
         if action(ui, dev, "Dev Play", false, false) {
             picked = Some(Action::Dev);
         }
@@ -495,18 +502,18 @@ pub(super) fn show(app: &mut LauncherApp, ctx: &egui::Context) {
                     match action {
                         Action::Select => app.pick_iso(ctx),
                         Action::Extract => app.extract_files(false),
-                        Action::Play => app.boot_builtin_runtime(false),
-                        Action::Dev => match id {
+                        Action::Play => app.boot_builtin_runtime(crate::Launch::Normal),
+                        Action::Dev | Action::GRank => match id {
                             None => app.pick_iso(ctx),
                             Some(disc) if !disc.eq_ignore_ascii_case("NPJB40001") => {
-                                app.error_msg=Some("Dev Play requires NPJB40001. Choose Change game in Game files.".into());
+                                app.error_msg=Some("Direct launch requires NPJB40001. Choose Change game in Game files.".into());
                             }
                             Some(_) if stage(id)==Stage::Prepare => app.extract_files(false),
                             Some(_) if !crate::saves::savedata_dir().join(crate::dev_play::HUNTER_FILE).is_file() => {
                                 app.tab=Tab::Saves;
-                                app.status_msg=Some("Dev Play needs a hunter. Import the ULJM05800 folder containing MHP3RD.BIN.runtime or use Play to create a save.".into());
+                                app.status_msg=Some("Direct launch needs a hunter. Import the ULJM05800 folder containing MHP3RD.BIN.runtime or use Play to create a save.".into());
                             }
-                            Some(_) => app.boot_builtin_runtime(true),
+                            Some(_) => app.boot_builtin_runtime(if action == Action::GRank { crate::Launch::GRank } else { crate::Launch::Dev }),
                         }
                         Action::Files => app.tab = Tab::Files,
                         Action::Graphics => app.tab = Tab::Graphics,
@@ -624,6 +631,7 @@ mod tests {
     fn phone_shortcuts_are_independent_of_navigation() {
         for (x, y, expected) in [
             (370., 280., Action::Dev),
+            (530., 40., Action::GRank),
             (670., 40., Action::Files),
             (420., 380., Action::Graphics),
             (638., 380., Action::Saves),
