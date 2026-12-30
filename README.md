@@ -162,6 +162,24 @@ The Vulkan renderer and game window share a GPU device. The window samples compl
 
 The game's animated **Now Loading** screen also uses Vulkan interpolation at the selected 60, 90, or 120 FPS target. The renderer interpolates the rotating diamonds and leaves the lettering and background in place. Loading and game timing still follow the guest clock.
 
+## Audio Playback
+
+Adjust volume during play on Windows or Android. Each slider runs from 0% to 100%. The launcher saves your settings.
+
+| Windows | Android | Default | Controls |
+| :--- | :--- | ---: | :--- |
+| Master Volume | Master | 100% | Overall output |
+| BGM Volume | Music | 85% | Background music |
+| SFX Volume | Effects | 100% | Sound effects and reverb |
+
+Playback may sound slightly quieter than in earlier builds because the mixer no longer adds a 20% boost. It preserves loud peaks until it applies your volume settings. At 100% volume, a sound effect playing alone stays below the final limiter's threshold. When several sounds overlap, the limiter softens the loudest peaks.
+
+### Troubleshooting sound
+
+- **Roars or weapon hits overpower the music.** Lower **SFX Volume** or **Effects**. The mixer keeps music and effects separate even when the game reuses an audio buffer. It clears old echoes when the game changes or disables reverb.
+- **Audio skips during fast-forward.** Switch to **30 FPS** or **60 FPS** to check playback at normal speed. The mixer smooths transitions when the queue runs dry or fills up. Sustained fast-forward can still force it to skip older samples to keep audio from falling behind.
+- **Music briefly cuts out.** The ATRAC3 decoder reads preceding frames when looping or seeking to keep playback continuous. If a packet is damaged or missing, playback fades out and back in. A short gap can remain.
+
 ## Architecture
 
 1. **Disc Load & Decryption (`psp-iso`, `psp-decrypt`, `psp-elf`)**:

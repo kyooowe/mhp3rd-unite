@@ -373,8 +373,7 @@ impl SasState {
         for v in &mut self.voices {
             *v = SasVoice::default();
         }
-        self.delay_buf.fill([0, 0]);
-        self.delay_pos = 0;
+        self.clear_reverb();
         0
     }
 
@@ -455,7 +454,15 @@ impl SasState {
         0
     }
 
+    fn clear_reverb(&mut self) {
+        self.delay_buf.fill([0, 0]);
+        self.delay_pos = 0;
+    }
+
     pub fn set_rev_type(&mut self, rev_type: i32) -> u32 {
+        if self.rev_type != rev_type {
+            self.clear_reverb();
+        }
         self.rev_type = rev_type;
         0
     }
@@ -468,6 +475,9 @@ impl SasState {
 
     pub fn set_rev_von(&mut self, dry: u32, wet: u32) -> u32 {
         self.rev_dry = dry != 0;
+        if self.rev_wet && wet == 0 {
+            self.clear_reverb();
+        }
         self.rev_wet = wet != 0;
         0
     }
@@ -498,7 +508,7 @@ impl SasState {
         let mut bytes = vec![0u8; grain * 4];
         let delay_len = self.delay_buf.len();
         let delay_tap = ((self.rev_delay.max(8) as usize) * 48).min(delay_len - 1);
-        let wet_enabled = self.rev_wet && self.rev_type > 0 && (self.rev_vol_left != 0 || self.rev_vol_right != 0);
+        let wet_enabled = self.rev_wet && self.rev_type > 0;
 
         for s_idx in 0..grain {
             let mut dry_l = 0i64;
@@ -524,8 +534,13 @@ impl SasState {
                 let read_pos = (self.delay_pos + delay_len - delay_tap) % delay_len;
                 let [tap_l, tap_r] = self.delay_buf[read_pos];
                 let fb = i64::from(self.rev_feedback.min(84));
-                let next_l = soft_limit_sas(wet_in_l + ((i64::from(tap_r) * fb) >> 7));
-                let next_r = soft_limit_sas(wet_in_r + ((i64::from(tap_l) * fb) >> 7));
+                // Keep the total input and feedback weights at unity. Divide
+                // toward zero so negative echoes eventually decay to silence.
+                let echo = |input: i64, tap: i32| {
+                    soft_limit_sas((input * (128 - fb) + i64::from(tap) * fb) / 128)
+                };
+                let next_l = echo(wet_in_l, tap_r);
+                let next_r = echo(wet_in_r, tap_l);
                 self.delay_buf[self.delay_pos] = [i32::from(next_l), i32::from(next_r)];
                 self.delay_pos = (self.delay_pos + 1) % delay_len;
                 out_l += (i64::from(tap_l) * i64::from(self.rev_vol_left)) >> 12;
@@ -550,7 +565,9 @@ impl SasState {
 #[inline]
 fn soft_limit_sas(sample: i64) -> i16 {
     const THRESHOLD: i64 = 24_576;
-    const HEADROOM: i64 = 32_767 - THRESHOLD;
+    // Stay in the host mixer's linear range at unity gain. The host
+    // only needs to limit when other channels or boosts add more energy.
+    const HEADROOM: i64 = crate::audio::SOFT_LIMIT_THRESHOLD - THRESHOLD;
     let abs = sample.saturating_abs();
     if abs <= THRESHOLD {
         return sample as i16;
@@ -712,6 +729,28 @@ mod tests {
     }
 
     #[test]
+    fn reverb_decays_symmetrically_and_cannot_resume_a_stale_tail() {
+        let mut sas = SasState::default();
+        let mut mem = PspMemory::new();
+        sas.init(64, 1, 0);
+        sas.set_rev_type(2);
+        sas.set_rev_param(8, 127);
+        sas.set_rev_von(0, 1);
+        sas.set_rev_evol(4096, 4096);
+        let tap = sas.delay_buf.len() - 8 * 48;
+        sas.delay_buf[tap] = [1, -1];
+        sas.delay_buf[tap + 1] = [12_800, -12_800];
+        sas.core(&mut mem, RAM_BASE);
+        assert_eq!(sas.delay_buf[0], [0, 0]);
+        assert_eq!(sas.delay_buf[1], [-8400, 8400]);
+        sas.set_rev_von(1, 0);
+        assert!(sas.delay_buf.iter().all(|&v| v == [0, 0]));
+        sas.delay_buf[0] = [10, 10];
+        sas.set_rev_type(1);
+        assert_eq!(sas.delay_buf[0], [0, 0]);
+    }
+
+    #[test]
     fn layered_roar_voices_soft_limit_instead_of_hard_clipping() {
         let mut sas = SasState::default();
         assert_eq!(sas.init(256, 32, 0), 0);
@@ -745,7 +784,7 @@ mod tests {
             .map(|i| (mem.read_u16(out_addr + i * 4) as i16).saturating_abs())
             .max()
             .unwrap_or(0);
-        assert!(peak > 24_576 && peak < 32_767, "expected soft-limited peak, got {peak}");
+        assert!(peak > 24_576 && i64::from(peak) <= crate::audio::SOFT_LIMIT_THRESHOLD, "expected soft-limited peak, got {peak}");
         assert!(sas.delay_buf.iter().all(|&[l, r]| l.abs() <= 32_767 && r.abs() <= 32_767));
     }
 }

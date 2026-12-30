@@ -20,10 +20,11 @@ pub const SCE_AUDIO_ERROR_INVALID_SIZE: u32 = 0x8026_0008;
 /// Maximum queued frames per PSP channel (~180 ms @ 44.1 kHz) so headless or
 /// fast-forward runs never build unbounded latency.
 const MAX_CHANNEL_QUEUE_FRAMES: usize = 8_192;
+const RECOVERY_FRAMES: usize = 64; // ~1.45 ms at 44.1 kHz
 
 /// Keep normal playback at unity gain. SAS already limits layered voices,
 /// so reserve the final soft knee for peaks near full scale.
-const SOFT_LIMIT_THRESHOLD: i64 = 30_000;
+pub(crate) const SOFT_LIMIT_THRESHOLD: i64 = 30_000;
 const SOFT_LIMIT_HEADROOM: i64 = 32_767 - SOFT_LIMIT_THRESHOLD;
 
 #[inline]
@@ -43,6 +44,12 @@ fn soft_limit_i16(sample: i64) -> i16 {
     }
 }
 
+fn blend(old: [i32; 2], new: [i32; 2], remaining: usize) -> [i32; 2] {
+    std::array::from_fn(|i| {
+        new[i] + (old[i] - new[i]) * remaining as i32 / RECOVERY_FRAMES as i32
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelRole {
     General,
@@ -60,7 +67,9 @@ struct PspAudioChannel {
     role: ChannelRole,
     next_free_tick: u64,
     last_sample: [i32; 2],
-    last_role: ChannelRole,
+    fade_from: [i32; 2],
+    recovery: usize,
+    started: bool,
     // PSP gain can approach 2x. Keep that headroom until after host gain
     // and summation, and retain the source role even if the channel is reused.
     queue: VecDeque<([i32; 2], ChannelRole)>,
@@ -77,7 +86,9 @@ impl Default for PspAudioChannel {
             role: ChannelRole::General,
             next_free_tick: 0,
             last_sample: [0; 2],
-            last_role: ChannelRole::General,
+            fade_from: [0; 2],
+            recovery: 0,
+            started: false,
             queue: VecDeque::with_capacity(2048),
         }
     }
@@ -213,6 +224,8 @@ impl AudioMixer {
         ch.role = ChannelRole::General;
         ch.next_free_tick = 0;
         ch.last_sample = [0; 2];
+        ch.recovery = 0;
+        ch.started = false;
         ch.queue.clear();
         idx as u32
     }
@@ -227,6 +240,8 @@ impl AudioMixer {
         }
         ch.reserved = false;
         ch.last_sample = [0; 2];
+        ch.recovery = 0;
+        ch.started = false;
         ch.queue.clear();
         0
     }
@@ -347,7 +362,12 @@ impl AudioMixer {
                     .saturating_add(samples)
                     .saturating_sub(MAX_CHANNEL_QUEUE_FRAMES);
                 if excess > 0 {
-                    ch.queue.drain(..excess.min(ch.queue.len()));
+                    // Bound latency. Crossfade from the last audible frame
+                    // after applying each source's own volume.
+                    if ch.started {
+                        ch.recovery = RECOVERY_FRAMES;
+                    }
+                    ch.queue.drain(..excess);
                 }
                 for chunk in raw.chunks_exact(if stereo { 4 } else { 2 }) {
                     let left = i32::from(i16::from_le_bytes([chunk[0], chunk[1]]));
@@ -367,7 +387,15 @@ impl AudioMixer {
         let ticks_per_sec = 1_000_000 * ticks_per_us.max(1);
         let sample_ticks = (samples as u64 * ticks_per_sec) / u64::from(PSP_AUDIO_SAMPLE_RATE);
         let wait_ticks = ch.next_free_tick.saturating_sub(now_tick);
-        let wait_us = (wait_ticks / ticks_per_us.max(1)) as u32;
+        let mut wait_us = (wait_ticks / ticks_per_us.max(1)) as u32;
+        // If the real device falls behind the virtual clock, allow enough
+        // drain time for the next block. Limit extra delay to one callback
+        // (~10 ms) so a stalled device cannot block the guest indefinitely.
+        if buf_ptr != 0 && self.is_host_attached() {
+            let needed = (ch.queue.len() + samples).saturating_sub(MAX_CHANNEL_QUEUE_FRAMES);
+            let drain_us = (needed as u64 * 1_000_000).div_ceil(u64::from(PSP_AUDIO_SAMPLE_RATE));
+            wait_us = wait_us.max((drain_us as u32).min(wait_us.saturating_add(10_000)));
+        }
         ch.next_free_tick = ch.next_free_tick.max(now_tick) + sample_ticks;
         (samples as u32, wait_us)
     }
@@ -381,6 +409,7 @@ impl AudioMixer {
                 let n = frames.min(ch.queue.len());
                 ch.queue.drain(..n);
                 ch.last_sample = [0; 2];
+                ch.recovery = RECOVERY_FRAMES;
             }
             out.fill(0);
             return;
@@ -402,10 +431,30 @@ impl AudioMixer {
                     continue;
                 }
                 let sample = if let Some((s, role)) = ch.queue.pop_front() {
-                    ch.last_role = role;
+                    ch.started = true;
+                    let gain = match role {
+                        ChannelRole::General => g_general,
+                        ChannelRole::Bgm => g_bgm,
+                        ChannelRole::Sfx => g_sfx,
+                    };
+                    let s = s.map(|v| ((i64::from(v) * gain) >> 16) as i32);
+                    let s = if ch.recovery > 0 {
+                        if ch.recovery == RECOVERY_FRAMES {
+                            ch.fade_from = ch.last_sample;
+                        }
+                        let mixed = blend(ch.fade_from, s, ch.recovery);
+                        ch.recovery -= 1;
+                        mixed
+                    } else {
+                        s
+                    };
                     ch.last_sample = s;
                     s
-                } else if ch.last_sample[0] != 0 || ch.last_sample[1] != 0 {
+                } else if ch.started {
+                    ch.recovery = RECOVERY_FRAMES;
+                    if ch.last_sample == [0; 2] {
+                        continue;
+                    }
                     // Exponentially decay held sample on brief underrun to avoid hard click/pop steps.
                     let decay = |v: i32| v * 31 / 32;
                     let s = [decay(ch.last_sample[0]), decay(ch.last_sample[1])];
@@ -414,13 +463,8 @@ impl AudioMixer {
                 } else {
                     continue;
                 };
-                let gain = match ch.last_role {
-                    ChannelRole::General => g_general,
-                    ChannelRole::Bgm => g_bgm,
-                    ChannelRole::Sfx => g_sfx,
-                };
-                acc_l += (i64::from(sample[0]) * gain) >> 16;
-                acc_r += (i64::from(sample[1]) * gain) >> 16;
+                acc_l += i64::from(sample[0]);
+                acc_r += i64::from(sample[1]);
             }
             pair[0] = soft_limit_i16(acc_l);
             pair[1] = soft_limit_i16(acc_r);
@@ -756,6 +800,59 @@ mod tests {
         // Must decay gently instead of jumping straight to 0.
         assert!(first_dry > last_real / 2 && first_dry < last_real);
         assert_eq!(mixer.release(ch), 0);
+    }
+
+    #[test]
+    fn full_device_queue_requests_bounded_drain_time_only_when_attached() {
+        let mem = PspMemory::new();
+        for attached in [false, true] {
+            let mixer = AudioMixer::new();
+            mixer.host_attached.store(attached, Ordering::Relaxed);
+            let ch = mixer.reserve(-1, 4096, PSP_AUDIO_FORMAT_MONO as i32);
+            let submit = |tick| mixer.output_panned(&mem, ch, -1, -1, RAM_BASE, tick, 1).1;
+            assert_eq!(submit(0), 0);
+            assert_eq!(submit(100_000), if attached { 10_000 } else { 0 });
+            mixer.mix_interleaved_i16(&mut [0; 16_384]);
+            assert_eq!(submit(200_000), 0);
+        }
+    }
+
+    #[test]
+    fn underrun_and_overflow_rejoin_without_a_full_scale_step() {
+        for overflow in [false, true] {
+            let mixer = AudioMixer::new();
+            let ch = mixer.reserve(-1, 64, PSP_AUDIO_FORMAT_MONO as i32);
+            let mut mem = PspMemory::new();
+            let submit = |mem: &mut PspMemory, value: i16| {
+                for i in 0..64 {
+                    mem.write_u16(RAM_BASE + i * 2, value as u16);
+                }
+                mixer.output_panned(mem, ch, -1, -1, RAM_BASE, 0, 1);
+            };
+            submit(&mut mem, 20_000);
+            mixer.mix_interleaved_i16(&mut [0; 128]);
+            let mut previous = 20_000;
+            if overflow {
+                submit(&mut mem, 20_000);
+                for _ in 0..MAX_CHANNEL_QUEUE_FRAMES / 64 {
+                    submit(&mut mem, -20_000);
+                }
+                let inner = mixer.inner.lock().unwrap();
+                assert_eq!(inner.channels[0].queue.len(), MAX_CHANNEL_QUEUE_FRAMES);
+            } else {
+                let mut gap = [0; 16];
+                mixer.mix_interleaved_i16(&mut gap);
+                previous = gap[14];
+                submit(&mut mem, -20_000);
+                submit(&mut mem, -20_000);
+            }
+            let mut out = [0; 130];
+            mixer.mix_interleaved_i16(&mut out[..12]);
+            mixer.mix_interleaved_i16(&mut out[12..]);
+            assert_eq!(out[0], previous);
+            assert_eq!(out[128], -20_000);
+            assert!(out.windows(2).all(|p| p[0].abs_diff(p[1]) <= 625));
+        }
     }
 
     #[test]

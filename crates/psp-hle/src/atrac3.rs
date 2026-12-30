@@ -1052,7 +1052,7 @@ fn parse_atrac3_riff(data: &[u8]) -> Option<ParsedRiff> {
     }
     let total_samples_est = ((data_size / block_align) * SAMPLES_PER_FRAME) as i32;
     if end_sample <= 0 {
-        end_sample = (total_samples_est - first_offset).max(0);
+        end_sample = (total_samples_est - first_offset - 1).max(0);
     }
     Some(ParsedRiff {
         channels,
@@ -1079,6 +1079,62 @@ struct AtracStream {
     loop_num: i32,
     loop_status: i32,
     pcm_scratch: Vec<i16>,
+    needs_preroll: bool,
+    last_output: [i16; 2],
+    recovering: bool,
+}
+
+impl AtracStream {
+    fn decode_packet(&mut self, mem: &PspMemory, frame: usize) -> bool {
+        let size = self.info.block_align;
+        let offset = self.info.data_offset + frame * size;
+        if offset + size > self.bytes_in_buf as usize {
+            return false;
+        }
+        let Some(addr) = self.buf_addr.checked_add(offset as u32) else {
+            return false;
+        };
+        mem.read_slice(addr, size)
+            .is_some_and(|pkt| self.decoder.decode_frame(pkt, &mut self.pcm_scratch))
+    }
+
+    fn decode_at(&mut self, mem: &PspMemory, frame: usize, skip: usize, emit: usize) {
+        if self.needs_preroll {
+            // Rebuild transform overlap, joint stereo and QMF history before
+            // emitting samples at a loop point or a non-frame-aligned seek.
+            self.decoder.reset();
+            for prev in frame.saturating_sub(3)..frame {
+                if !self.decode_packet(mem, prev) {
+                    self.decoder.reset();
+                }
+            }
+            self.needs_preroll = false;
+        }
+
+        let ok = self.decode_packet(mem, frame);
+        if !ok {
+            // A rejected packet may already have modified one channel.
+            self.decoder.reset();
+            self.pcm_scratch.clear();
+            self.pcm_scratch.resize(SAMPLES_PER_FRAME * 2, 0);
+        }
+        let pcm = &mut self.pcm_scratch[skip * 2..(skip + emit) * 2];
+        if !ok || self.recovering {
+            // Fade at both edges of a damaged packet without changing the
+            // guest's sample count or replaying a stale block of music.
+            let n = emit.min(128) as i32;
+            for (i, pair) in pcm.chunks_exact_mut(2).take(n as usize).enumerate() {
+                for (v, prev) in pair.iter_mut().zip(self.last_output) {
+                    *v = ((i32::from(prev) * (n - i as i32 - 1)
+                        + i32::from(*v) * (i as i32 + 1)) / n) as i16;
+                }
+            }
+        }
+        self.recovering = !ok;
+        if let Some(pair) = pcm.last_chunk::<2>() {
+            self.last_output = *pair;
+        }
+    }
 }
 
 /// Manages active `sceAtrac3plus` tracks on `CpuState`.
@@ -1121,6 +1177,9 @@ impl AtracState {
                 loop_num: 0,
                 loop_status: 0,
                 pcm_scratch: Vec::with_capacity(SAMPLES_PER_FRAME * 2),
+                needs_preroll: true,
+                last_output: [0; 2],
+                recovering: false,
             },
         );
         id
@@ -1239,7 +1298,9 @@ impl AtracState {
             return SCE_ATRAC_ERROR_BAD_ATRACID;
         };
         s.current_sample = (sample as i32).clamp(0, s.info.end_sample);
-        s.decoder.reset();
+        s.needs_preroll = true;
+        s.last_output = [0; 2];
+        s.recovering = false;
         0
     }
 
@@ -1294,7 +1355,7 @@ impl AtracState {
                 }
                 s.loop_status = 1;
                 s.current_sample = s.info.loop_start;
-                s.decoder.reset();
+                s.needs_preroll = true;
             } else {
                 if samples_out_ptr != 0 {
                     mem.write_u32(samples_out_ptr, 0);
@@ -1312,20 +1373,10 @@ impl AtracState {
         let stream_pos = s.current_sample + s.info.first_offset;
         let frame_idx = (stream_pos.max(0) as usize) / SAMPLES_PER_FRAME;
         let frame_skip = (stream_pos.max(0) as usize) % SAMPLES_PER_FRAME;
-        let byte_off = s.info.data_offset + frame_idx * s.info.block_align;
-
-        let mut decoded_ok = false;
-        if let Some(pkt) = mem.read_slice(s.buf_addr + byte_off as u32, s.info.block_align) {
-            decoded_ok = s.decoder.decode_frame(pkt, &mut s.pcm_scratch);
-        }
-        if !decoded_ok {
-            s.pcm_scratch.clear();
-            s.pcm_scratch.resize(SAMPLES_PER_FRAME * 2, 0);
-        }
-
         let avail = SAMPLES_PER_FRAME - frame_skip;
         let until_stop = (stop_sample - s.current_sample + 1).max(0) as usize;
         let emit = avail.min(until_stop);
+        s.decode_at(mem, frame_idx, frame_skip, emit);
 
         if out_samples_ptr != 0 && emit > 0 {
             let pcm_slice = &s.pcm_scratch[frame_skip * 2..(frame_skip + emit) * 2];
@@ -1345,7 +1396,7 @@ impl AtracState {
                 }
                 s.loop_status = 1;
                 s.current_sample = s.info.loop_start;
-                s.decoder.reset();
+                s.needs_preroll = true;
             } else {
                 finished = 1;
             }
@@ -1442,8 +1493,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn atrac_state_parses_riff_and_loops_cleanly() {
+    fn synthetic_riff() -> Vec<u8> {
         // Build a synthetic valid RIFF WAVE 0x0270 (ATRAC3 132 kbps stereo, 3 frames)
         let mut riff = Vec::new();
         let data_size = 384u32 * 3;
@@ -1482,6 +1532,59 @@ mod tests {
             riff.extend_from_slice(&silent_frame);
         }
 
+        riff
+    }
+
+    #[test]
+    fn loop_and_seek_rebuild_overlap_before_emitting_pcm() {
+        let mut riff = synthetic_riff();
+        let offset = parse_atrac3_riff(&riff).unwrap().data_offset;
+        // One nonzero fixed-length spectral coefficient in the first packet.
+        riff[offset..offset + 5].copy_from_slice(&[0xa0, 0, 5, 0x3c, 0x40]);
+        let mut mem = PspMemory::new();
+        let base = crate::memory::RAM_BASE;
+        mem.write_bytes(base, &riff);
+        let mut state = AtracState::default();
+        let id = state.set_data_and_get_id(&mem, base, riff.len() as u32);
+        state.set_loop_num(id, -1);
+        let out = base + 0x20_000;
+        let decode = |state: &mut AtracState, mem: &mut PspMemory| {
+            assert_eq!(state.decode_data(mem, id, out, 0, 0, 0), 0);
+            mem.read_slice(out, 4096).unwrap().to_vec()
+        };
+        decode(&mut state, &mut mem);
+        let expected = decode(&mut state, &mut mem);
+        assert!(expected.iter().any(|&b| b != 0));
+        assert_eq!(decode(&mut state, &mut mem), expected);
+        state.reset_play_position(id, 1024 + 17);
+        mem.write_bytes(out, &[0; 4096]);
+        let sought = decode(&mut state, &mut mem);
+        assert_eq!(sought[..4096 - 68], expected[68..]);
+    }
+
+    #[test]
+    fn invalid_packet_fades_and_never_reads_past_registered_bytes() {
+        let riff = synthetic_riff();
+        let mut mem = PspMemory::new();
+        let base = crate::memory::RAM_BASE;
+        mem.write_bytes(base, &riff);
+        let mut state = AtracState::default();
+        let id = state.set_data_and_get_id(&mem, base, riff.len() as u32 - 1);
+        let s = state.streams.get_mut(&id).unwrap();
+        assert!(!s.decode_packet(&mem, 2));
+        mem.write_u16(base + s.info.data_offset as u32, 0);
+        s.last_output = [16_384, -16_384];
+        s.decode_at(&mem, 0, 0, 1024);
+        assert!(s.recovering);
+        assert_eq!(s.pcm_scratch[..2], [16_256, -16_256]);
+        assert!(s.pcm_scratch[254..].iter().all(|&v| v == 0));
+        s.decode_at(&mem, 1, 0, 1024);
+        assert!(!s.recovering);
+    }
+
+    #[test]
+    fn atrac_state_parses_riff_and_loops_cleanly() {
+        let riff = synthetic_riff();
         let mut mem = PspMemory::new();
         let base = crate::memory::RAM_BASE;
         mem.write_bytes(base, &riff);
