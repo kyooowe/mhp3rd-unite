@@ -247,18 +247,23 @@ impl Desk {
             self.counter = false;
             return;
         }
-        install(m);
+        let character = m.read_u32(0x08ab_3640);
+        if !(0x0880_0000..=0x0bf9_fb84).contains(&character) || character % 4 != 0 {
+            self.counter = false;
+            return;
+        }
+        // NPJB40001 stores Hunter Rank zero-based at character + 0x5148 (5 = HR 6).
+        let hr6 = m.read_u8(character + 0x5148) >= 5;
+        if hr6 {
+            install(m);
+        }
         if !matches_at(m, 0x0a05_5ea0, b"P_v00a01") || m.read_u32(NEXT - 4) != NEXT {
             self.counter = false;
             return;
         }
         let state = m.read_u32(NEXT);
         let at_desk = selected(m);
-        self.near = state == 0 && at_desk;
-        let character = m.read_u32(0x08ab_3640);
-        if !(0x0880_0000..=0x0bf9_fb84).contains(&character) || character % 4 != 0 {
-            return;
-        }
+        self.near = hr6 && state == 0 && at_desk;
         let booked = (m.read_u8(BOOKED) == 1).then(|| m.read_u16(character + 0x60472));
         if state == 0
             && self
@@ -281,6 +286,7 @@ impl Desk {
         }
         let phase = m.read_u8(PHASE);
         if !self.counter
+            && hr6
             && at_desk
             && phase == 3
             && booked.is_none()
@@ -383,8 +389,42 @@ mod tests {
         m.write_u32(0x0a25_dd28, NEXT);
         m.write_u32(0x08ab_ae14, 0x0910_0000);
 
+        m.write_u8(CHAR + 0x5148, 5); // HR 6
         m.write_u16(CHAR + 0x60472, 1);
         m
+    }
+
+    #[test]
+    fn suzu_requires_hr6_to_spawn_and_open_g_rank() {
+        let mut m = hall();
+        m.write_u8(CHAR + 0x5148, 4); // HR 5
+        m.write_u32(LAYOUT, 0x0103_0711);
+        m.write_u32(LAYOUT + 8, ORIGINAL);
+        m.write_u32(ORIGINAL + 28, 0x8801_0412);
+        m.write_u32(ORIGINAL + 52, 0x0a1a_d740);
+        let actor = 0x0a4c_1790;
+        m.write_u32(HANDLER, actor);
+        m.write_u32(actor, 0x0a1c_a828);
+        m.write_u32(actor + 0x410, POSITION);
+        m.write_u32(NEXT, 2);
+        m.write_u32(NEXT + 12, actor);
+        m.write_u32(0x0a26_7d70, 1);
+        m.write_u8(PHASE, 3);
+        for i in 0..3 {
+            m.write_u16(FILES + 2 * i, 4059 + i as u16);
+        }
+        let mut d = Desk::default();
+        d.frame(&mut m);
+        assert_eq!(m.read_u32(LAYOUT + 8), ORIGINAL);
+        assert!(!d.near);
+        assert!(!d.counter);
+        assert!(!d.choosing);
+
+        m.write_u8(CHAR + 0x5148, 5); // HR 6
+        d.frame(&mut m);
+        assert_eq!(m.read_u32(LAYOUT + 8), EXTENDED);
+        assert!(d.counter);
+        assert!(d.choosing);
     }
 
     #[test]

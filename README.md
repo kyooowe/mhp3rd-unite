@@ -81,7 +81,7 @@ See the [Android installation, touch controls, and APK build guide](android/READ
 
 ### Gathering Hall - G-Rank quests
 
-Use **Play** with the **NPJB40001** edition and Ad-Hoc disabled. In the Gathering Hall, walk up to **Suzu**, the middle receptionist between the pink and green handlers. She uses the pink handler's 3D model. Target her until **Suzu / G-Rank** appears, then use **Interact** (Circle). Finish the Guild introduction on your first visit.
+Use **Play** with the **NPJB40001** edition and Ad-Hoc disabled. Reach **HR 6**, then in the Gathering Hall walk up to **Suzu**, the middle receptionist between the pink and green handlers. She uses the pink handler's 3D model. Target her until **Suzu / G-Rank** appears, then use **Interact** (Circle). Finish the Guild introduction on your first visit.
 
 | Rank | Hunts |
 | --- | --- |
@@ -93,7 +93,7 @@ Use up/down to choose G1, G2, or G3 in the Hall quest picker. Browse hunts with 
 
 G3 uses **Deviljho Stronghold**. The G1 Deviljho hunt remains available separately.
 
-These solo variants give each target **50% more health**. They use your current hunter and the original Hall quest's objectives, time limit, rewards, and save system. Jhen Mohran can be slain or repelled. All three ranks are available immediately. There is no separate G-Rank completion record or HR requirement.
+These solo variants give each target **50% more health**. They use your current hunter and the original Hall quest's objectives, time limit, rewards, and save system. Jhen Mohran can be slain or repelled. All three ranks unlock together at **HR 6**. There is no separate G-Rank completion record.
 
 ### Standalone G3 trial - Eye of the Tempest
 
