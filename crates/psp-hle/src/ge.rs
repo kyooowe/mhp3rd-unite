@@ -137,6 +137,56 @@ enum MotionKey {
     LoadingGlyph { key: u64, title_row: bool },
 }
 
+/// Last 3D perspective camera/viewport transform seen by the PSP GE in the current frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneCamera {
+    pub view_mtx: [f32; 16],
+    pub proj_mtx: [f32; 16],
+    pub vp_xscale: f32,
+    pub vp_yscale: f32,
+    pub vp_xoffset: f32,
+    pub vp_yoffset: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScenePass {
+    hunter_world: [f32;16],
+    chest: [f32;16],
+    cam: SceneCamera,
+    vp_zscale: f32,
+    vp_zoffset: f32,
+    min_z: i32,
+    max_z: i32,
+    z_func: u32,
+    fb_key: (u32, u32, u32),
+    z_key: (u32, u32),
+}
+
+impl SceneCamera {
+    /// Projects a world-space point into PSP screen coordinates `(sx, sy, view_depth)`.
+    /// Returns `None` if the point lies behind or on the camera plane.
+    pub fn project(&self, [wx, wy, wz]: [f32; 3]) -> Option<[f32; 3]> {
+        let v = &self.view_mtx;
+        let p = &self.proj_mtx;
+        let vx = v[0] * wx + v[4] * wy + v[8] * wz + v[12];
+        let vy = v[1] * wx + v[5] * wy + v[9] * wz + v[13];
+        let vz = v[2] * wx + v[6] * wy + v[10] * wz + v[14];
+        let cx = p[0] * vx + p[4] * vy + p[8] * vz + p[12];
+        let cy = p[1] * vx + p[5] * vy + p[9] * vz + p[13];
+        let cw = p[3] * vx + p[7] * vy + p[11] * vz + p[15];
+        if !cw.is_finite() || cw <= 1e-4 {
+            return None;
+        }
+        let inv_w = 1.0 / cw;
+        let sx = (cx * inv_w) * self.vp_xscale + self.vp_xoffset;
+        let sy = (cy * inv_w) * self.vp_yscale + self.vp_yoffset;
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        Some([sx, sy, cw])
+    }
+}
+
 /// Local hunter nameplate sprite, decoded from the currently bound game atlas.
 pub struct WeaponIcon {
     pub weapon: crate::weapon::Weapon,
@@ -222,6 +272,9 @@ pub struct GeState {
     pub view_idx: usize,
     pub proj_mtx: [f32; 16],
     pub proj_idx: usize,
+    pub scene_camera: Option<SceneCamera>,
+    cb_drawn: bool,
+    pub charge_blade_visual: Option<(crate::charge_blade::VisualSnapshot, f32)>,
     pub vp_xscale: f32,
     pub vp_yscale: f32,
     pub vp_zscale: f32,
@@ -381,6 +434,9 @@ impl GeState {
             view_idx: 0,
             proj_mtx: identity_mtx(),
             proj_idx: 0,
+            scene_camera: None,
+            cb_drawn: false,
+            charge_blade_visual: None,
             vp_xscale: 240.0,
             vp_yscale: -136.0,
             vp_zscale: 0.0,
@@ -1122,6 +1178,7 @@ impl GeState {
     ) -> Option<String> {
         self.synced_surfaces.clear();
         self.list_tex_cache.clear();
+        self.cb_drawn = false;
         self.in_execute_list = true;
         self.item_hud_active = false;
         self.wheel.begin_list();
@@ -1509,6 +1566,19 @@ impl GeState {
             self.iaddr = self.iaddr.wrapping_add((count * idx_fmt as usize) as u32);
         }
         let textured = self.tex_enable && tex_size > 0 && self.tex_addr != 0;
+        // A previously loaded Sword & Shield can survive a weapon swap.
+        // Consume its indices normally, but omit only the local weapon PMO.
+        let cb_actor = if !through && self.buffered_rendering && self.charge_blade_visual.is_some()
+            && matches!(prim_type, 3..=5) && !self.skip_render {
+            crate::weapon::hunter(mem)
+        } else { None };
+        if let Some(actor) = cb_actor {
+            if crate::charge_blade_visual::equipment_group(
+                mem, actor, 7, vertex_base, self.vtype, stride as u32,
+            ).is_some() {
+                return;
+            }
+        }
         // Consume the vertex stream before suppressing mobile shortcut ribbons.
         if (self.touch_menu || self.track_interaction) && through && textured && !self.clear_mode
             && (self.tex_width, self.tex_height) == (256, 256)
@@ -1619,7 +1689,6 @@ impl GeState {
         if self.skip_render {
             return;
         }
-
         if through && prim_type == 6 && count >= 2 {
             let scale = self.resolution_scale as i32;
             let surface_key = (self.fb_ptr & 0x1fff_ffff, self.fb_width, self.pixel_format);
@@ -2588,8 +2657,58 @@ impl GeState {
             let mut verts = std::mem::take(&mut self.scratch_verts);
             verts.clear();
             verts.reserve(count);
+            let cb_palette = self.charge_blade_visual.and_then(|(v,_)| {
+                let actor = cb_actor?;
+                let mut world_pose = v;
+                // GE can consume this list a frame after the combat snapshot.
+                world_pose.hunter_pos = [0x80, 0x84, 0x88]
+                    .map(|off| f32::from_bits(mem.read_u32(actor + off)));
+                crate::charge_blade_visual::hunter_palette(
+                    mem, world_pose, &self.world_mtx, vertex_base, self.vtype,
+                    weight_count, stride as u32, &self.bone_mtx,
+                )
+            });
             let needs_lighting = !through && self.lighting_enable;
             let vp_mtx = if !through {
+                if self.proj_mtx[11].abs() > 0.1 && self.vp_xscale.abs() > 1.0 && self.vp_yscale.abs() > 1.0 {
+                    let cam = SceneCamera {
+                        view_mtx: self.view_mtx,
+                        proj_mtx: self.proj_mtx,
+                        vp_xscale: self.vp_xscale,
+                        vp_yscale: self.vp_yscale,
+                        vp_xoffset: self.vp_xoffset - self.offset_x,
+                        vp_yoffset: self.vp_yoffset - self.offset_y,
+                    };
+                    self.scene_camera = Some(cam);
+                    // Only the hunter's torso can select the weapon camera and depth target.
+                    let chest = cb_actor.filter(|_| self.ztest_enable && !self.cb_drawn
+                        && matches!(self.ztest_func, 4..=7)).and_then(|actor| {
+                            crate::charge_blade_visual::chest_matrix(
+                                mem, actor, vertex_base, self.vtype, &self.bone_mtx,
+                            )
+                        });
+                    if let Some(chest) = chest {
+                        let (vp_zscale, vp_zoffset) = if self.vp_zscale != 0.0 || self.vp_zoffset != 0.0 {
+                            (self.vp_zscale, self.vp_zoffset)
+                        } else {
+                            (32767.5, 32767.5)
+                        };
+                        // Queue with the armor, before effects such as fire can
+                        // write depth across the transparent part of a sprite.
+                        self.emit_charge_blade(ScenePass {
+                            hunter_world: self.world_mtx,
+                            chest,
+                            cam,
+                            vp_zscale,
+                            vp_zoffset,
+                            min_z: self.min_z as i32,
+                            max_z: self.max_z as i32,
+                            z_func: self.ztest_func,
+                            fb_key: (self.fb_ptr & 0x1fff_ffff, self.fb_width, self.pixel_format),
+                            z_key: (self.zbuf_ptr & 0x1fff_ffff, self.zbuf_width),
+                        });
+                    }
+                }
                 Some(mul_proj_affine(&self.proj_mtx, &self.view_mtx))
             } else {
                 None
@@ -2711,7 +2830,7 @@ impl GeState {
                             if weight == 0.0 {
                                 continue;
                             }
-                            let m = &self.bone_mtx[bone];
+                            let m = &cb_palette.as_ref().unwrap_or(&self.bone_mtx)[bone];
                             skinned[0] += weight
                                 * (m[0] * px + m[4] * py + m[8] * pz + m[12]);
                             skinned[1] += weight
@@ -4023,6 +4142,220 @@ impl GeState {
             self.list_tex_cache.insert(key, Some(idx));
         }
         Some(idx)
+    }
+
+    // Synthetic cache key outside the PSP address space. Use the ordinary
+    // texture cache so eviction and Vulkan image retirement work unchanged.
+    fn weapon_finish(&mut self) -> usize {
+        const KEY: u32 = u32::MAX;
+        self.upscale_lru_tick += 1;
+        let tick = self.upscale_lru_tick;
+        if let Some(&idx) = self
+            .tex_addr_index
+            .get(&KEY)
+            .and_then(|slots| slots.first())
+        {
+            self.upscaled_textures[idx].last_used = tick;
+            return idx;
+        }
+        let (pixels, height) = if let Some(rgba) = crate::charge_blade_visual::imported_texture() {
+            let pixels = rgba.chunks_exact(4)
+                .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]))
+                .collect::<Vec<_>>();
+            (pixels, 256)
+        } else {
+            let mut seed = 0xdefacedu32;
+            let mut noise = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as i32
+            };
+            let mut pixels = Vec::with_capacity(128 * 128);
+            for _ in 0..128 {
+                let grain = noise() / 10;
+                for _ in 0..128 {
+                    let light = (169 + grain + noise() / 4) as u8;
+                    pixels.push(u32::from_le_bytes([light, light, light, 255]));
+                }
+            }
+            for _ in 0..165 {
+                let x = noise() as usize;
+                let y = noise() as usize;
+                let len = 3 + noise() as usize % 19;
+                for i in 0..len {
+                    let index = ((y + i / 4) % 128) * 128 + (x + i) % 128;
+                    pixels[index] = if i % 3 == 0 { 0xffaaaaaa } else { 0xfff8f8f8 };
+                }
+            }
+            (pixels, 128)
+        };
+        let idx = self.upscaled_textures.len();
+        self.tex_bytes_used += pixels.len() * 4;
+        self.upscaled_textures.push(UpscaledTexture {
+            id: tick,
+            key: TextureCacheKey {
+                addr: KEY,
+                buf_width: 128,
+                format: 3,
+                width: 128,
+                height,
+                swizzle: false,
+                tex_scale: 1,
+                clut_shift: 0,
+                clut_mask: 0,
+                clut_start: 0,
+            },
+            palette: [0; 256],
+            texture_bytes: Vec::new(),
+            page_start: 0,
+            page_versions: Vec::new(),
+            scale: 1,
+            uv_scale: [1. / 128., 1. / height as f32],
+            width: 128,
+            height,
+            pixels: std::sync::Arc::new(pixels),
+            last_used: tick,
+        });
+        self.tex_addr_index.entry(KEY).or_default().push(idx);
+        idx
+    }
+
+    fn emit_charge_blade(&mut self, mut pass: ScenePass) {
+        if self.cb_drawn || !self.buffered_rendering {
+            return;
+        }
+        let Some((mut visual, time)) = self.charge_blade_visual else {
+            return;
+        };
+        self.cb_drawn = true;
+        if !self.queued_tris.is_empty() && self.queued_target != Some((pass.fb_key, pass.z_key)) {
+            self.flush_queued_3d();
+        }
+        // The actor transform is sampled at draw time. Sheathed geometry
+        // additionally follows the spine, whose bind origin is at the hips.
+        {
+            let chest = pass.chest;
+            let mut model = pass.hunter_world;
+            visual.hunter_yaw = Some(0.);
+            visual.hunter_pos = [0.;3];
+            if !visual.drawn {
+                model = mul_proj_affine(&model, &chest);
+                visual.hunter_pos[1] = -100.;
+            }
+            pass.cam.view_mtx = mul_proj_affine(&pass.cam.view_mtx, &model);
+        }
+        let (opaque, translucent) =
+            crate::charge_blade_visual::build_scene_triangles(visual, &pass.cam, time);
+        if opaque.is_empty() && translucent.is_empty() {
+            return;
+        }
+        let vp_mtx = mul_proj_affine(&pass.cam.proj_mtx, &pass.cam.view_mtx);
+        let min_zf = pass.min_z as f32;
+        let max_zf = pass.max_z as f32;
+        let scale = self.resolution_scale as i32;
+        self.queued_target = Some((pass.fb_key, pass.z_key));
+
+        let finish = self.weapon_finish();
+        let capturing = self.vulkan.as_ref().is_some_and(|gpu| gpu.capturing());
+        let mut push_group = |tris: &[crate::charge_blade_visual::WorldTri],
+                              z_write: bool,
+                              a_blend: bool| {
+            if tris.is_empty() {
+                return;
+            }
+            let state = Draw3DState {
+                world: true,
+                use_tex: z_write,
+                upscaled_idx: z_write.then_some(finish),
+                color_write: true,
+                z_en: true,
+                z_func: pass.z_func,
+                z_write,
+                a_test: false,
+                a_test_func: 7,
+                a_test_ref: 0,
+                a_test_mask: 0xFF,
+                a_blend,
+                blend_mode: 0x0000_0032,
+                blend_sfix: 0x00FF_FFFF,
+                blend_dfix: 0x00FF_FFFF,
+                tex_func: 0,
+                tex_filter: 0,
+                clamp_u: false,
+                clamp_v: false,
+                min_zi: pass.min_z,
+                max_zi: pass.max_z,
+                scissor: [0, 0, 479, 271],
+            };
+            let batch_idx = if self.queued_batches.last() == Some(&state) {
+                self.queued_batches.len() - 1
+            } else {
+                self.queued_batches.push(state);
+                self.queued_batches.len() - 1
+            };
+            for (index, tri) in tris.iter().enumerate() {
+                let project = |i:usize| -> Option<Vertex3D> {
+                    let p=tri.v[i];
+                    let cx = vp_mtx[0] * p[0] + vp_mtx[4] * p[1] + vp_mtx[8] * p[2] + vp_mtx[12];
+                    let cy = vp_mtx[1] * p[0] + vp_mtx[5] * p[1] + vp_mtx[9] * p[2] + vp_mtx[13];
+                    let cz = vp_mtx[2] * p[0] + vp_mtx[6] * p[1] + vp_mtx[10] * p[2] + vp_mtx[14];
+                    let cw = vp_mtx[3] * p[0] + vp_mtx[7] * p[1] + vp_mtx[11] * p[2] + vp_mtx[15];
+                    if !cw.is_finite() || cw <= 1e-4 {
+                        return None;
+                    }
+                    let inv_w = 1.0 / cw;
+                    let sx = (cx * inv_w) * pass.cam.vp_xscale + pass.cam.vp_xoffset;
+                    let sy = (cy * inv_w) * pass.cam.vp_yscale + pass.cam.vp_yoffset;
+                    let sz = ((cz * inv_w) * pass.vp_zscale + pass.vp_zoffset).clamp(min_zf, max_zf);
+                    if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() {
+                        return None;
+                    }
+                    Some(Vertex3D {
+                        sx,
+                        sy,
+                        sz,
+                        inv_w,
+                        u: tri.uv[i][0],
+                        v: tri.uv[i][1],
+                        col: tri.col,
+                    })
+                };
+                let (Some(v0), Some(v1), Some(v2)) =
+                    (project(0), project(1), project(2))
+                else {
+                    continue;
+                };
+                let min_x = (v0.sx.min(v1.sx).min(v2.sx).floor() as i32).max(0);
+                let max_x = (v0.sx.max(v1.sx).max(v2.sx).ceil() as i32).min(479);
+                let min_y = (v0.sy.min(v1.sy).min(v2.sy).floor() as i32).max(0);
+                let max_y = (v0.sy.max(v1.sy).max(v2.sy).ceil() as i32).min(271);
+                if min_x > max_x || min_y > max_y {
+                    continue;
+                }
+                let area = edge(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
+                if area.abs() < 1e-4 {
+                    continue;
+                }
+                self.queued_tris.push(QueuedTriangle {
+                    v0,
+                    v1,
+                    v2,
+                    min_x,
+                    max_x,
+                    sy0: min_y * scale,
+                    sy1: (max_y + 1) * scale - 1,
+                    inv_area: 1.0 / area,
+                    batch_idx,
+                    // Use the mesh index before clipping, so interpolated frames
+                    // track the same surface as the hunter turns.
+                    motion_key: (capturing && z_write).then_some(
+                        MotionKey::World(0xcb00_0000_0000_0000 | index as u64)
+                    ),
+                });
+            }
+        };
+
+        push_group(&opaque, true, false);
+        push_group(&translucent, false, true);
     }
 
     fn flush_queued_3d(&mut self) {
@@ -6954,5 +7287,142 @@ mod tests {
         assert_eq!(ge.pixels_written, 0);
         let cues = ge.confirmation_cues.take().unwrap();
         assert_eq!(cues.observed_count(), 1);
+    }
+
+    #[test]
+    fn charge_blade_emits_depth_tested_native_3d_triangles_once_per_list() {
+        let mut ge = GeState::new();
+        ge.buffered_rendering = true;
+        let mut view = [0.0_f32; 16];
+        view[0] = 1.0;
+        view[5] = 1.0;
+        view[10] = 1.0;
+        view[13] = -100.0;
+        view[14] = -320.0;
+        view[15] = 1.0;
+        let mut proj = [0.0_f32; 16];
+        proj[0] = 1.4;
+        proj[5] = 2.4;
+        proj[10] = -1.0;
+        proj[11] = -1.0;
+        let mut pass = ScenePass {
+            hunter_world: identity_mtx(),
+            chest: identity_mtx(),
+            cam: SceneCamera {
+                view_mtx: view,
+                proj_mtx: proj,
+                vp_xscale: 240.0,
+                vp_yscale: -136.0,
+                vp_xoffset: 240.0,
+                vp_yoffset: 136.0,
+            },
+            vp_zscale: 32767.5,
+            vp_zoffset: 32767.5,
+            min_z: 0,
+            max_z: 0xFFFF,
+            z_func: 5,
+            fb_key: (0, 512, 3),
+            z_key: (0x0010_0000, 512),
+        };
+        ge.charge_blade_visual = Some((
+            crate::charge_blade::VisualSnapshot {
+                phial_type: crate::charge_blade::PhialType::Impact,
+                mode: crate::charge_blade::Mode::Axe,
+                current_move: crate::charge_blade::Move::SuperAmpedElementDischarge,
+                move_progress: 0.5,
+                drawn: true,
+                phial_energy: 70,
+                phials: 5,
+                shield_timer: 60.0,
+                guard_point: true,
+                burst_pulse: 0.8,
+                burst_count: 4,
+                hunter_pos: [0.0, 0.0, 0.0],
+                walking: false,
+                stance_phase: 0.,
+                hunter_yaw: Some(0.25),
+            },
+            1.0,
+        ));
+        ge.emit_charge_blade(pass);
+        let first_count = ge.queued_tris.len();
+        assert!(first_count > 100);
+        assert!(ge.queued_batches[0].use_tex && !ge.queued_batches[1].use_tex);
+        let slot=ge.queued_batches[0].upscaled_idx.unwrap();
+        assert_eq!(ge.weapon_finish(),slot);
+        let texture = &ge.upscaled_textures[slot];
+        let expected = if cfg!(local_charge_blade) { 256 } else { 128 };
+        assert_eq!(texture.pixels.len(), 128 * expected);
+        assert_eq!(texture.uv_scale, [1. / 128., 1. / expected as f32]);
+        assert_eq!(ge.queued_batches.len(), 2);
+        assert!(ge.queued_batches[0].z_en && ge.queued_batches[0].z_write && !ge.queued_batches[0].a_blend);
+        assert!(ge.queued_batches[1].z_en && !ge.queued_batches[1].z_write && ge.queued_batches[1].a_blend);
+        ge.emit_charge_blade(pass);
+        assert_eq!(ge.queued_tris.len(), first_count);
+
+        // The same actor snapshot should move with the animated spine.
+        let mut sample = |offset: f32| {
+            ge.queued_tris.clear();
+            ge.cb_drawn = false;
+            pass.chest[13] = 100.;
+            pass.chest[12] = offset;
+            let v = &mut ge.charge_blade_visual.as_mut().unwrap().0;
+            v.drawn = false;
+            v.mode = crate::charge_blade::Mode::Sword;
+            v.current_move = crate::charge_blade::Move::Idle;
+            v.shield_timer = 0.;
+            v.burst_pulse = 0.;
+            ge.emit_charge_blade(pass);
+            ge.queued_tris[0].v0.sx
+        };
+        let rest = sample(0.);
+        assert!(sample(25.) > rest + 15.);
+
+        // A torso draw must queue the weapon before any later sprite or HUD draw.
+        let mut mem = PspMemory::new();
+        let actor = 0x09eb22c0;
+        let pmo = 0x09ea12e0;
+        for (addr, value) in [
+            (0x09fb_e794, 0x09000000),
+            (0x09000008, actor),
+            (0x088b_6b68, 0x8c42_0008),
+            (0x088e_49c8, 0x3042_0008),
+            (actor, 0x09100000),
+            (0x091000a8, 0x088a_58dc),
+            (actor + 0xe04, pmo),
+            (actor + 0xe08, 0x040cc000),
+            (pmo, 0x006f6d70),
+            (pmo + 36, 0x70),
+            (pmo + 44, 0x80),
+            (pmo + 52, 0x100),
+            (pmo + 0x70, 0x200),
+            (pmo + 0x78, 0x40),
+            (pmo + 0x7c, 0x120),
+            (pmo + 0x80, 0x03010500),
+            (pmo + 0x110, 0x12004b22),
+        ] {
+            mem.write_u32(addr, value);
+        }
+        ge.queued_tris.clear();
+        ge.queued_batches.clear();
+        ge.cb_drawn = false;
+        ge.fb_ptr = VRAM_BASE;
+        ge.fb_width = 512;
+        ge.vtype = 0x4b22;
+        ge.vaddr = 0x040cc040;
+        ge.iaddr = RAM_BASE;
+        ge.world_mtx = identity_mtx();
+        ge.bone_mtx[1] = pass.chest;
+        ge.view_mtx = view;
+        ge.proj_mtx = proj;
+        ge.vp_xscale = 240.;
+        ge.vp_yscale = -136.;
+        ge.vp_xoffset = 240.;
+        ge.vp_yoffset = 136.;
+        ge.ztest_enable = true;
+        ge.ztest_func = 5;
+        ge.draw_prim(&mut mem, 3, 3);
+        assert!(ge.cb_drawn && ge.queued_tris.len() > 1);
+        assert_eq!(ge.queued_batches[0].upscaled_idx, Some(slot));
     }
 }

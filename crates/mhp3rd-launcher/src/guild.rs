@@ -107,10 +107,10 @@ impl Active {
 }
 
 // Offline Hall layout for NPJB40001. Keep the village and other stages' tables
-// intact. The PSP reserves the region below 0x08800000 from game allocation.
+// intact. Keep the table above the Charge Blade code and outside volatile RAM.
 const LAYOUT: u32 = 0x0a1a_d1a8;
 const ORIGINAL: u32 = 0x0a1a_d22c;
-const EXTENDED: u32 = 0x0870_0000;
+const EXTENDED: u32 = psp_hle::memory::RAM_BASE + 0x800;
 const POSITION: u32 = EXTENDED + 8 * 28;
 const HANDLER: u32 = 0x0a26_a680;
 const NEXT: u32 = 0x0a25_dd2c;

@@ -1,6 +1,8 @@
 pub mod audio;
 mod atrac3;
 mod character_save;
+pub mod charge_blade;
+pub mod charge_blade_visual;
 pub mod cpu;
 mod game_font;
 pub mod ge;

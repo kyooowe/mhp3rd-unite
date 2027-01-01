@@ -79,6 +79,26 @@ APK builds have been verified for `arm64-v8a` and `x86_64` using [`android/build
 
 See the [Android installation, touch controls, and APK build guide](android/README.md).
 
+### Charge Blade
+
+Use **Play** with Ad-Hoc disabled on NPJB40001. Look for **Proto Impact CB** and **Proto Element CB** in the Equipment Box. Leave two empty equipment slots for the prototypes.
+
+| Input | Action |
+| --- | --- |
+| Triangle | Draw or chain sword strikes. In axe mode, alternate rising and overhead swings. |
+| Circle | Tap for a short sword stroke or hold through the wind-up for two cuts. In axe mode, chain discharges. |
+| R + Circle | Load energy into phials. Yellow loads three and red loads five. Release R and press Circle during recovery to enter the first axe discharge. |
+| R + Triangle | Draw or morph into axe mode. R alone in axe mode returns to sword. |
+| Triangle + Circle | Advance from neutral or thrust after a sword slash. Repeat after the thrust for an amped discharge. |
+| R during discharge wind-up | Spend loaded phials to charge the shield for 30 seconds each. |
+| Back + Triangle during super discharge wind-up | Switch to a regular amped discharge and keep the shield charge. |
+
+The five lights show loaded phials. The strip underneath shows sword energy. **Load!** warns of overheating. The timer shows remaining shield charge. Early follow-up presses are remembered for up to 150 ms before the next combo window.
+
+Both prototypes can use the first Charge Blade model, texture and weapon motion tracks from a locally supplied, directly readable MH4U USA image. Run `python tools/import_charge_blade.py "path/to/game.3ds"` before building. Desktop and Android builds embed [the local import](extracted/charge_blade.bin) when present. Keep those builds private. To return to the [Kestrel models](assets/charge_blade), move the import out of that folder and rebuild.
+
+Re-run the importer for the CB06 format. It includes 23 hunter clips and four weapon tracks. Clip assignments and joint pivots are approximate. The game still supplies the Sword & Shield actor, initial draw hit, movement, roll, guard and sheathing. After drawing, attacks use Charge Blade timing and approximate range checks against large monster positions. Damage goes directly to monster HP. Native hit zones, part damage, stagger, KO and small monster collision are unsupported. This experimental weapon is offline only.
+
 ### Gathering Hall - G-Rank quests
 
 Use **Play** with the **NPJB40001** edition and Ad-Hoc disabled. Reach **HR 6**, then in the Gathering Hall walk up to **Suzu**, the middle receptionist between the pink and green handlers. She uses the pink handler's 3D model. Target her until **Suzu / G-Rank** appears, then use **Interact** (Circle). Finish the Guild introduction on your first visit.

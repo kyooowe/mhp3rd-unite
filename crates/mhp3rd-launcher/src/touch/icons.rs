@@ -521,6 +521,7 @@ fn weapon_rows(weapon: Weapon) -> &'static [&'static str; 15] {
             "...............",
             "...............",
         ],
+        ChargeBlade => &psp_hle::charge_blade::ORIGINAL_CB_GLYPH,
         Lance => &[
             "............555",
             "..........55543",
@@ -825,10 +826,10 @@ pub(super) fn button(
             profile.drawn
                 && matches!(
                     profile.weapon,
-                    SwitchAxe | LongSword | Hammer | DualBlades | HuntingHorn
+                    SwitchAxe | LongSword | Hammer | DualBlades | HuntingHorn | ChargeBlade
                 )
         }
-        13 => matches!(profile.weapon, SwordShield | Lance),
+        13 => matches!(profile.weapon, SwordShield | Lance | ChargeBlade),
         _ => false,
     };
     if weapon_action {
@@ -937,6 +938,9 @@ mod tests {
             (DualBlades, 8),
             (Hammer, 8),
             (HuntingHorn, 8),
+            (ChargeBlade, 8),
+            (ChargeBlade, 9),
+            (ChargeBlade, 13),
             (Lance, 9),
             (Lance, 13),
             (Gunlance, 9),

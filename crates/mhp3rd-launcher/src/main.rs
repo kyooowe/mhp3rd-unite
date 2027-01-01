@@ -21,6 +21,7 @@ mod quest_actions;
 mod targeting;
 mod saves;
 mod scene;
+mod charge_blade_visual;
 mod weapon_hud;
 #[cfg(any(test, target_os = "android"))]
 mod touch;
@@ -664,6 +665,10 @@ fn spawn_emulation_worker(
             let mut select_down = false;
             let mut consume_select = false;
             let mut gather = quest_actions::Gather::default();
+            let mut charge_blade = psp_hle::charge_blade::Runtime::default();
+            let mut cb_clock = 0.0_f32;
+            let mut cb_granted = false;
+            let mut cb_icon_stamped = false;
             let mut last_lobby_cues = psp_hle::mouse_menu::LobbyCues::default();
             let mut scenes = scene::Detector::default();
             let mut skip_pulse = scene::SkipPulse::default();
@@ -785,6 +790,23 @@ fn spawn_emulation_worker(
                 cpu.ctrl_ly = if controls_enabled { shared.ctrl_ly.load(Ordering::Relaxed) } else { 128 };
                 if launch == Launch::Normal && !shared.adhoc && cpu.is_portable_3rd_hd() {
                     shared.guild.lock().unwrap().frame(&mut mem);
+                    psp_hle::charge_blade::install_kind10(&mut mem);
+                    // Automatically place both prototype Charge Blades into empty
+                    // Equipment Box slots once per loaded hunter (never overwrites gear).
+                    // The equipment box and its icon atlas belong to the lobby.
+                    // Never scan or write them while a quest is loading.
+                    let in_lobby = dev_play::matches_at(&mem, GUEST_TASK_NAME_ADDR, b"lobby_task.ovl\0");
+                    if !in_lobby {
+                        cb_granted = false;
+                        cb_icon_stamped = false;
+                    } else {
+                        if !cb_icon_stamped {
+                            cb_icon_stamped = psp_hle::charge_blade::stamp_icon_atlas(&mut mem);
+                        }
+                        if !cb_granted && psp_hle::charge_blade::grant_proto_charge_blades(&mut mem).is_ok() {
+                            cb_granted = true;
+                        }
+                    }
                 }
                 let select = buttons & 1 != 0;
                 if !select { consume_select = false; }
@@ -890,8 +912,32 @@ fn spawn_emulation_worker(
                 let pixels_before = cpu.ge.pixels_written;
                 let draws_before = cpu.ge.non_through_prim_count;
                 let lists_before = cpu.ge.list_count;
+                let cb_buttons = cpu.ctrl_buttons;
+                let cb_ly = cpu.ctrl_ly;
+                if launch == Launch::Normal && !shared.adhoc && cpu.is_portable_3rd_hd() {
+                    (cpu.ctrl_buttons, cpu.ctrl_lx, cpu.ctrl_ly) =
+                        charge_blade.guest_input(&mem, cb_buttons, cpu.ctrl_lx, cb_ly);
+                }
                 let work_started = Instant::now();
                 psp_hle::interp::run_frame(&mut cpu, &mut mem, 1_500_000);
+                let cb_dt = GUEST_VBLANK.as_secs_f32();
+                cb_clock += cb_dt;
+                let cb_state = if launch == Launch::Normal && !shared.adhoc && cpu.is_portable_3rd_hd() {
+                    charge_blade.frame(&mut mem, cb_buttons, cb_ly, cb_dt)
+                } else {
+                    None
+                };
+                cpu.ge.charge_blade_visual = if launch == Launch::Normal
+                    && !shared.adhoc
+                    && cpu.is_portable_3rd_hd()
+                    && !cpu.is_playing_movie()
+                    && cpu.osk.request.is_none()
+                {
+                    let time_secs = cb_clock;
+                    charge_blade.visual_snapshot(&mem).map(|v| (v, time_secs))
+                } else {
+                    None
+                };
                 if let Some(hunt) = &challenge {
                     if let Some(outcome) = hunt.outcome(&mem) {
                         *shared.dev_status.lock().unwrap() = Some((outcome, 0));
@@ -1220,7 +1266,14 @@ fn spawn_emulation_worker(
                         };
                         guard.combat = if sample_weapon {
                             let moving = cpu.ctrl_lx.abs_diff(128) > 24 || cpu.ctrl_ly.abs_diff(128) > 24;
-                            psp_hle::weapon::sample(&mem, buttons, moving)
+                            psp_hle::weapon::sample(&mem, buttons, moving).map(|mut c| {
+                                if c.weapon == psp_hle::weapon::Weapon::ChargeBlade {
+                                    if let Some(state) = cb_state {
+                                        c.state = state;
+                                    }
+                                }
+                                c
+                            })
                         } else {
                             None
                         };
