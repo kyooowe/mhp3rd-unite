@@ -5,7 +5,45 @@ use psp_hle::memory::PspMemory;
 
 const QUEST: u32 = 0x08a3_a630;
 const ACTORS: u32 = 0x0a1b_0ae0;
-const RANKS: [&str; 3] = ["G1  Single", "G2  Dual", "G3  Special"];
+pub const STATUS: u32 = 0x0880_1000;
+pub fn native(m: &PspMemory) -> bool {
+    m.read_u32(STATUS) == u32::from_le_bytes(*b"URG1") && m.read_u32(0x0887_6784) == 0x0a20_0404
+}
+
+// Stock ISO fallback. These are relative offsets into NPJB40001's text bank.
+fn rank_menu(m: &mut PspMemory, on: bool) {
+    const ROWS: u32 = 0x0a0b_3fac;
+    const TEXT: u32 = 0x096f_e9c4;
+    const STARS: u32 = TEXT + 4 * 0x1bb;
+    const LV: u32 = TEXT + 4 * 0x1c3;
+    const LABELS: u32 = EXTENDED + 264;
+    if m.read_u32(ROWS) != if on { 0x2415_0007 } else { 0x2415_0003 }
+        || m.read_u32(STARS)
+            != if on {
+                0x5452
+            } else {
+                LABELS.wrapping_sub(TEXT)
+            }
+        || m.read_u32(LV) != if on { 0x54c6 } else { 0x25d0 }
+    {
+        return;
+    }
+    for (i, label) in ["G1 Single\0", "G2 Dual\0", "G3 Special\0"]
+        .iter()
+        .enumerate()
+    {
+        let addr = LABELS + 16 * i as u32;
+        let offset = if on {
+            m.write_bytes(addr, label.as_bytes());
+            addr.wrapping_sub(TEXT)
+        } else {
+            [0x5452, 0x5456, 0x545d][i]
+        };
+        m.write_u32(STARS + 4 * i as u32, offset);
+    }
+    m.write_u32(LV, if on { 0x25d0 } else { 0x54c6 });
+    m.write_u32(ROWS, if on { 0x2415_0003 } else { 0x2415_0007 });
+}
 
 #[derive(Clone, Copy)]
 struct Job {
@@ -60,6 +98,7 @@ struct Active {
     job: Job,
     // Targets have distinct species, even if the game reuses an actor slot.
     scaled: [bool; 2],
+    attack: [u32; 2],
     entered: bool,
 }
 
@@ -69,9 +108,6 @@ impl Active {
             return;
         }
         self.entered = true;
-        if self.scaled[0] && (self.job.targets[1] == 0 || self.scaled[1]) {
-            return;
-        }
         let off = m.read_u32(QUEST);
         if !(0x40..0x1000).contains(&off)
             || !matches_at(m, QUEST + 4, b"v005")
@@ -90,10 +126,13 @@ impl Active {
             if species == 0 {
                 continue;
             }
-            let Some(index) = (0..2).find(|&i| self.job.targets[i] == species && !self.scaled[i])
-            else {
+            let Some(index) = (0..2).find(|&i| self.job.targets[i] == species) else {
                 continue;
             };
+            if self.scaled[index] {
+                crate::g_rank::boost_attack(m, actor, &mut self.attack[index]);
+                continue;
+            }
             let max = m.read_u16(actor + 0x288);
             if max == 0 || max > i16::MAX as u16 || m.read_u16(actor + 0x246) != max {
                 continue;
@@ -101,6 +140,7 @@ impl Active {
             let raised = (max + max / 2).min(i16::MAX as u16);
             m.write_u16(actor + 0x288, raised);
             m.write_u16(actor + 0x246, raised);
+            crate::g_rank::boost_attack(m, actor, &mut self.attack[index]);
             self.scaled[index] = true;
         }
     }
@@ -219,6 +259,7 @@ fn tundra_card(m: &mut PspMemory) {
 
 #[derive(Default)]
 pub struct Desk {
+    native_rank: Option<usize>,
     near: bool,
     counter: bool,
     choosing: bool,
@@ -228,6 +269,9 @@ pub struct Desk {
 
 impl Desk {
     pub fn rank(&self) -> Option<usize> {
+        if self.native_rank.is_some() {
+            return self.native_rank;
+        }
         self.active
             .as_ref()
             .filter(|a| a.entered)
@@ -235,6 +279,15 @@ impl Desk {
     }
 
     pub fn frame(&mut self, m: &mut PspMemory) {
+        if native(m) {
+            self.near = m.read_u8(STATUS + 5) == 1;
+            self.native_rank =
+                (m.read_u8(STATUS + 7) == 1).then(|| m.read_u8(STATUS + 6) as usize + 1);
+            return;
+        }
+        if self.choosing && (m.read_u32(NEXT) != 2 || m.read_u8(PHASE) != 3) {
+            rank_menu(m, false);
+        }
         self.near = false;
         self.choosing = false;
         if let Some(active) = &mut self.active {
@@ -309,6 +362,7 @@ impl Desk {
         }
         self.choosing = phase == 3;
         if self.choosing {
+            rank_menu(m, true);
             let cursor = m.read_u32(CURSOR);
             self.rank = match cursor {
                 0..=2 => cursor as usize,
@@ -327,6 +381,7 @@ impl Desk {
                 self.active = Some(Active {
                     job,
                     scaled: [false; 2],
+                    attack: [0; 2],
                     entered: false,
                 });
             }
@@ -334,45 +389,21 @@ impl Desk {
     }
 
     pub fn draw(&self, ui: &mut egui::Ui, area: Rect) {
-        if !self.near && !self.choosing {
+        if !self.near {
             return;
         }
         let scale = area.width() / 480.;
-        let label = |x: f32, y: f32, w: f32, text: &str, highlight: bool| {
-            let rect = Rect::from_center_size(
-                area.min + vec2(x * scale, y * scale),
-                vec2(w * scale, 16. * scale),
-            );
-            let fg = if highlight {
-                Color32::from_rgb(255, 223, 139)
-            } else {
-                Color32::WHITE
-            };
-            ui.painter()
-                .rect_filled(rect, 2. * scale, Color32::from_rgb(29, 40, 47));
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                text,
-                FontId::proportional(11. * scale),
-                fg,
-            );
-        };
-        if self.near {
-            label(240., 21., 110., "Suzu  /  G-Rank", true);
-        }
-        if self.choosing {
-            for (i, title) in RANKS.iter().enumerate() {
-                let active = i == self.rank;
-                label(
-                    if active { 342. } else { 366. },
-                    16. + 38. * i as f32,
-                    158.,
-                    title,
-                    active,
-                );
-            }
-        }
+        let rect =
+            Rect::from_center_size(area.min + vec2(240., 21.) * scale, vec2(110., 16.) * scale);
+        ui.painter()
+            .rect_filled(rect, 2. * scale, Color32::from_rgb(29, 40, 47));
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Suzu  /  G-Rank",
+            FontId::proportional(11. * scale),
+            Color32::from_rgb(255, 223, 139),
+        );
     }
 }
 #[cfg(test)]
@@ -546,6 +577,7 @@ mod tests {
         let mut a = Active {
             job: BOARD[1][1],
             scaled: [false; 2],
+            attack: [0; 2],
             entered: false,
         };
         m.write_bytes(crate::GUEST_TASK_NAME_ADDR, b"game_task.ovl\0");
@@ -562,17 +594,23 @@ mod tests {
             let actor = 0x0a50_0000 + i * 0x10000;
             m.write_u32(ACTORS + 4 * i, actor);
             m.write_u8(actor + 0x62, [32, 7, 56][i as usize]);
+            m.write_u32(actor + 0x1e0, 3.2f32.to_bits());
+            m.write_u32(actor + 0x1e4, 0.75f32.to_bits());
             m.write_u16(actor + 0x288, 4500);
             m.write_u16(actor + 0x246, 4500);
             a.update(&mut m);
             a.update(&mut m);
             assert_eq!(m.read_u16(actor + 0x246), if i == 1 { 4500 } else { 6750 });
+            let expected = if i == 1 { 3.2f32 } else { 3.2f32 * 1.2 };
+            assert_eq!(m.read_u32(actor + 0x1e0), expected.to_bits());
+            assert_eq!(m.read_u32(actor + 0x1e4), 0.75f32.to_bits());
         }
         assert_eq!(m.read_u16(0x0a50_0288), 6750);
 
         // A later spawn can reuse the same memory address.
         a.job = BOARD[1][6];
         a.scaled = [false; 2];
+        a.attack = [0; 2];
         m.write_u32(ACTORS + 4, 0);
         m.write_u16(QUEST + 0x9c, a.job.id);
         for species in a.job.targets {
@@ -584,5 +622,185 @@ mod tests {
             a.update(&mut m);
             assert_eq!(m.read_u16(actor + 0x246), 7500);
         }
+    }
+    #[test]
+    #[ignore = "requires local NPJB40001 system files and Hall RAM capture"]
+    fn patched_iso_counter() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let bytes = crate::iso_patch::executable(
+            std::fs::read(root.join("../extracted/NPJB40001/PSP_GAME/SYSDIR/EBOOT_DEC.BIN"))
+                .unwrap(),
+        )
+        .unwrap();
+        let elf = crate::PspElf::parse(&bytes).unwrap();
+        let mut cpu = crate::CpuState::new();
+        let mut m = PspMemory::new();
+        m.write_bytes(
+            psp_hle::memory::RAM_BASE,
+            &std::fs::read(root.join("bed-trace-live/guest.bin")).unwrap(),
+        );
+        cpu.load_elf(&elf, &mut m);
+        assert!(native(&m));
+        assert_eq!(cpu.nid_map[&0x089659c8], 0x289d82fe);
+        let mut tick = |m: &mut PspMemory| {
+            cpu.gpr[4] = 0x04000000;
+            cpu.gpr[5] = 512;
+            cpu.gpr[6] = 3;
+            cpu.pc = 0x08876784;
+            cpu.gpr[29] = 0x0bff0000;
+            for _ in 0..150000 {
+                if cpu.pc == 0x089659c8 {
+                    return;
+                }
+                psp_hle::interp::step(&mut cpu, m);
+            }
+            panic!("display did not return, pc={:08x}", cpu.pc);
+        };
+        m.write_u32(0x08ab3640, CHAR);
+        m.write_u8(CHAR + 0x5148, 5);
+        m.write_bytes(0x0a055ea0, b"P_v00a01");
+        m.write_u32(NEXT - 4, NEXT);
+        m.write_u32(NEXT, 0);
+        m.write_u8(BOOKED, 0);
+        tick(&mut m);
+        assert_eq!(m.read_u8(LAYOUT + 1), 8);
+        let pos = m.read_u32(m.read_u32(LAYOUT + 8) + 7 * 28 + 24);
+        assert_eq!(m.read_u32(pos), (-826f32).to_bits());
+        let npc = 0x0a4c1790;
+        m.write_u32(HANDLER, npc);
+        m.write_u32(npc, 0x0a1ca828);
+        m.write_u32(npc + 0x410, pos);
+        m.write_u32(NEXT + 12, npc);
+        m.write_u32(NEXT, 2);
+        m.write_u32(0x0a267d70, 1);
+        m.write_u8(PHASE, 3);
+        tick(&mut m);
+        assert_eq!(m.read_u32(0x0a0b3fac), 0x24150003);
+        // Execute the game's mode-1 row loop, skipping the GE submissions.
+        let mut draw = crate::CpuState::new();
+        draw.load_elf(&elf, &mut PspMemory::new());
+        draw.pc = 0x0a0b3f4c;
+        draw.gpr[4] = 1;
+        draw.gpr[19] = 0x0a267d6c;
+        draw.gpr[29] = 0x0bfe0000;
+        let mut rows = vec![];
+        for _ in 0..1000 {
+            match draw.pc {
+                0x0a0b3f1c => break,
+                0x0a0b3140 => {
+                    rows.push(draw.gpr[5]);
+                    draw.pc = draw.gpr[31];
+                }
+                _ => psp_hle::interp::step(&mut draw, &mut m),
+            }
+        }
+        assert_eq!(rows, [0, 1, 2]);
+        let base = 0x096fe9c4u32;
+        for (i, jobs) in BOARD.iter().enumerate() {
+            let ptr = base.wrapping_add(m.read_u32(base + 4 * (0x1bb + i as u32)));
+            draw.pc = 0x0a09c680;
+            draw.gpr[4] = m.read_u32(0x0a25dd28);
+            draw.gpr[5] = 0x1bb + i as u32;
+            draw.gpr[31] = 0x08804000;
+            for _ in 0..5000 {
+                if draw.pc == 0x08804000 {
+                    break;
+                }
+                psp_hle::interp::step(&mut draw, &mut m);
+            }
+            assert_eq!(draw.gpr[2], ptr);
+            assert!(matches_at(
+                &m,
+                ptr,
+                ["G1 Single\0", "G2 Dual\0", "G3 Special\0"][i].as_bytes()
+            ));
+            assert_eq!(m.read_u8(COUNTS + i as u32), jobs.len() as u8);
+            for (j, job) in jobs.iter().enumerate() {
+                assert_eq!(m.read_u16(LIST + 202 * i as u32 + 2 * j as u32), job.id);
+            }
+        }
+        m.write_u32(CURSOR, 1);
+        tick(&mut m);
+        m.write_u8(PHASE, 7);
+        m.write_u16(0x0a267dc8, 10814);
+        m.write_u16(CHAR + 0x60472, 10814);
+        m.write_u8(BOOKED, 1);
+        tick(&mut m);
+        assert_eq!(m.read_u32(0x0a0b3fac), 0x24150007);
+        assert_eq!(m.read_u32(base + 4 * 0x1bb), 0x5452);
+        m.write_u32(NEXT, 0);
+        tick(&mut m);
+        assert_eq!(m.read_u16(FILES), 4059);
+        m.write_bytes(crate::GUEST_TASK_NAME_ADDR, b"game_task.ovl\0");
+        m.write_u32(QUEST, 0x80);
+        m.write_bytes(QUEST + 4, b"v005");
+        m.write_u16(QUEST + 0x9c, 10814);
+        m.write_u32(0x09fbe794, 0x09000000);
+        m.write_bytes(0x09000000, &[0; 32]);
+        m.write_u32(0x09000008, 0x09200000);
+        m.write_u32(0x09200000, 0x0a1a5cc8);
+        m.write_u16(0x09200060, 0);
+        m.write_u32(0x0a1a5cc8 + 0xa8, 0x088a58dc);
+        m.write_bytes(ACTORS, &[0; 80]);
+        for i in 0..3 {
+            let actor = 0x0a500000 + i * 0x10000;
+            m.write_u32(ACTORS + 4 * i, actor);
+            m.write_u8(actor + 0x62, [32, 7, 56][i as usize]);
+            m.write_u32(actor + 0x1e0, 3.2f32.to_bits());
+            m.write_u32(actor + 0x1e4, 0.75f32.to_bits());
+            m.write_u16(actor + 0x288, 4500);
+            m.write_u16(actor + 0x246, 4500);
+            tick(&mut m);
+            m.write_u32(actor + 0x1e0, 3.2f32.to_bits());
+            tick(&mut m);
+            tick(&mut m);
+            assert_eq!(m.read_u16(actor + 0x246), if i == 1 { 4500 } else { 6750 });
+            let expected = if i == 1 { 3.2f32 } else { 3.2f32 * 1.2 };
+            assert_eq!(m.read_u32(actor + 0x1e0), expected.to_bits());
+            assert_eq!(m.read_u32(actor + 0x1e4), 0.75f32.to_bits());
+        }
+
+        let manager = 0x09fb2ca0;
+        m.write_u32(0x09fbe874, manager);
+        m.write_u32(manager + 16, manager + 20);
+        m.write_u32(manager + 0x34, 3);
+        m.write_u32(manager + 0x58, 1);
+        m.write_u32(manager + 0x5c, 120);
+        tick(&mut m);
+        assert_eq!(m.read_u8(STATUS + 8), 0);
+        m.write_u32(manager + 0x58, 2);
+        tick(&mut m);
+        assert_eq!(m.read_u8(STATUS + 8), 1);
+        assert_eq!(m.read_u32(manager + 0x5c), 120);
+        assert_ne!(m.read_u32(0x04000000 + (6 * 512 + 176) * 4), 0);
+        let prompt = crate::quest_actions::ReturnPrompt::default();
+        prompt.forward_touch(&mut m, true);
+        prompt.request();
+        prompt.forward_touch(&mut m, true);
+        tick(&mut m);
+        assert_eq!(m.read_u32(manager + 0x5c), 1);
+        assert_eq!(m.read_u8(STATUS + 8), 0);
+
+        m.write_u32(manager + 0x5c, 120);
+        tick(&mut m);
+        let mut pad = crate::CpuState::new();
+        pad.load_elf(&elf, &mut PspMemory::new());
+        pad.ctrl_buttons = 1;
+        pad.gpr[29] = 0x0bfd0000;
+        pad.gpr[4] = 0x0bfc0000;
+        pad.gpr[5] = 1;
+        pad.gpr[31] = 0x08804000;
+        pad.pc = 0x08803e00;
+        for _ in 0..500 {
+            if pad.pc == 0x08804000 {
+                break;
+            }
+            psp_hle::interp::step(&mut pad, &mut m);
+        }
+        assert_eq!(pad.pc, 0x08804000);
+        assert_eq!(m.read_u8(STATUS + 9), 1);
+        assert_eq!(m.read_u32(0x0bfc0004) & 1, 0);
+        tick(&mut m);
+        assert_eq!(m.read_u32(manager + 0x5c), 1);
     }
 }

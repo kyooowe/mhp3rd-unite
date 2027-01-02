@@ -609,7 +609,15 @@ impl Overlay {
             for event in &i.events {
                 if let egui::Event::Touch { id, phase, pos, .. } = event {
                     if *phase == TouchPhase::Start && shared.return_prompt.visible()
-                        && crate::quest_actions::skip_rect(area).contains(*pos)
+                        && (if shared.native_skip {
+                            let game = self.viewport.unwrap_or(area);
+                            egui::Rect::from_center_size(
+                                game.center_top() + egui::vec2(0., game.height() * 14. / 272.),
+                                egui::vec2(game.width() * 128. / 480., (game.height() * 16. / 272.).max(38.)),
+                            )
+                        } else {
+                            crate::quest_actions::skip_rect(area)
+                        }).contains(*pos)
                     {
                         shared.return_prompt.request();
                         continue;

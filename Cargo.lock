@@ -1981,6 +1981,7 @@ dependencies = [
  "psp-iso",
  "rfd",
  "serde",
+ "sha1",
  "toml",
 ]
 

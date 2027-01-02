@@ -1,4 +1,5 @@
 mod android_perf;
+mod cheats;
 mod config;
 #[cfg(not(target_os = "android"))]
 mod controller;
@@ -6,6 +7,7 @@ mod dev_play;
 use dev_play::Launch;
 mod g_rank;
 mod guild;
+mod iso_patch;
 mod frame_interpolation;
 #[cfg(any(test,target_os="android"))]
 mod mobile_policy;
@@ -115,6 +117,7 @@ struct RuntimeShared {
     #[cfg(any(test, target_os = "android"))]
     guard_tap: touch::guard::GuardTap,
     visibility: scene::Visibility,
+    native_skip: bool,
     return_prompt: quest_actions::ReturnPrompt,
     guild: Mutex<guild::Desk>,
     adhoc: bool,
@@ -162,6 +165,7 @@ impl RuntimeShared {
             #[cfg(any(test, target_os = "android"))]
             guard_tap: Default::default(),
             visibility: Default::default(),
+            native_skip: false,
             return_prompt: Default::default(),
             guild: Mutex::default(),
             adhoc: false,
@@ -785,10 +789,11 @@ fn spawn_emulation_worker(
                 cpu.ctrl_ly = if controls_enabled { shared.ctrl_ly.load(Ordering::Relaxed) } else { 128 };
                 if launch == Launch::Normal && !shared.adhoc && cpu.is_portable_3rd_hd() {
                     shared.guild.lock().unwrap().frame(&mut mem);
+                    if hunting { cheats::one_hit(&mut mem); }
                 }
                 let select = buttons & 1 != 0;
                 if !select { consume_select = false; }
-                if select && !select_down && shared.return_prompt.visible() {
+                if !shared.native_skip && select && !select_down && shared.return_prompt.visible() {
                     shared.return_prompt.request();
                     consume_select = true;
                 }
@@ -797,7 +802,11 @@ fn spawn_emulation_worker(
                 // The launcher has no synchronized ad-hoc ready messages.
                 // Never shorten a timer when networking is enabled.
                 let solo = !shared.adhoc && hunting && shared.visibility.get() == scene::Scene::Controls;
-                shared.return_prompt.update(&mut mem, solo);
+                if shared.native_skip {
+                    shared.return_prompt.forward_touch(&mut mem, solo);
+                } else {
+                    shared.return_prompt.update(&mut mem, solo);
+                }
                 let gathering = playing && buttons == 0x2000
                     && cpu.ctrl_lx.abs_diff(128) <= 24 && cpu.ctrl_ly.abs_diff(128) <= 24
                     && mem.read_u32(GUEST_TASK_NAME_ADDR) == u32::from_le_bytes(*b"game")
@@ -892,8 +901,8 @@ fn spawn_emulation_worker(
                 let lists_before = cpu.ge.list_count;
                 let work_started = Instant::now();
                 psp_hle::interp::run_frame(&mut cpu, &mut mem, 1_500_000);
-                if let Some(hunt) = &challenge {
-                    if let Some(outcome) = hunt.outcome(&mem) {
+                if let Some(hunt) = &mut challenge {
+                    if let Some(outcome) = hunt.outcome(&mut mem) {
                         *shared.dev_status.lock().unwrap() = Some((outcome, 0));
                         break;
                     }
@@ -1385,6 +1394,7 @@ struct LauncherApp {
     lab_filter: String,
     game_running_since: Option<Instant>,
     runtime: Option<RuntimeSession>,
+    patch_dialog: Option<(PathBuf, bool)>,
     extract_rx: Option<Receiver<ExtractProgress>>,
     extract_progress: Option<(f32, String)>,
     dev_logs: Vec<String>,
@@ -1447,6 +1457,7 @@ impl LauncherApp {
             lab_filter: String::new(),
             game_running_since: None,
             runtime: None,
+            patch_dialog: None,
             extract_rx: None,
             extract_progress: None,
             dev_logs: vec!["[INFO] MHP3rd Unite Launcher initialized".to_string()],
@@ -1535,6 +1546,67 @@ impl LauncherApp {
                 self.disc = None;
                 self.log("ERROR", format!("Failed to load {path_disp}: {err}"));
                 self.error_msg = Some(format!("Failed to load disc image: {err}"));
+            }
+        }
+    }
+
+    fn patch_button(&mut self, ui: &mut egui::Ui, width: f32) {
+        let Some(disc) = &self.disc else { return };
+        let undo = disc.eboot.as_ref().is_some_and(|e| e.size_bytes == iso_patch::ELF_LEN
+            && matches!(e.format, EbootFormat::DecryptedElf { .. }));
+        let available = !disc.is_cso && disc.disc_id == "NPJB40001"
+            && self.runtime.is_none() && self.extract_rx.is_none();
+        let button = egui::Button::new(if undo { "Unpatch ISO" } else { "Patch ISO" })
+            .min_size(egui::vec2(width, 34.));
+        if ui.add_enabled(available, button)
+            .on_disabled_hover_text("Requires an idle launcher and an NPJB40001 HD ISO.")
+            .on_hover_text(if undo {
+                "Remove the Unite patch and restore the original ISO in place."
+            } else {
+                "Add Skip Quest and G-Rank to the selected ISO in place. No second ISO is created."
+            })
+            .clicked()
+        {
+            self.patch_dialog = self.config.iso_path.clone().map(|path| (path, undo));
+        }
+    }
+
+    fn show_patch_dialog(&mut self, ctx: &egui::Context) {
+        let Some((path, undo)) = self.patch_dialog.clone() else { return };
+        if self.config.iso_path.as_ref() != Some(&path) || self.runtime.is_some() {
+            self.patch_dialog = None;
+            return;
+        }
+        let mut confirm = false;
+        let response = egui::Modal::new(egui::Id::new("iso_patch")).show(ctx, |ui| {
+            ui.set_max_width(420.);
+            ui.heading(if undo { "Unpatch ISO?" } else { "Patch ISO in place?" });
+            ui.label(path.display().to_string());
+            ui.separator();
+            ui.label(if undo {
+                "Restore the original executable and remove the G-Rank and Skip Quest patch."
+            } else {
+                "Add Suzu's 22 G-Rank hunts and the Skip Quest tab. This modifies the selected file directly. No second ISO will be created."
+            });
+            ui.label("Keep the game and other emulators closed while writing.");
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() { self.patch_dialog = None; }
+                confirm = ui.button(if undo { "Unpatch ISO" } else { "Patch ISO" }).clicked();
+            });
+        });
+        if response.should_close() { self.patch_dialog = None; }
+        if confirm {
+            self.patch_dialog = None;
+            match iso_patch::apply(&path, undo) {
+                Ok(()) => {
+                    self.load_iso(ctx, path);
+                    if self.error_msg.is_none() {
+                        self.status_msg = Some(if undo { "ISO unpatched. Original executable and file size restored." } else {
+                            "G-Rank and Skip Quest installed. Ready to play."
+                        }.into());
+                    }
+                }
+                Err(e) => self.error_msg = Some(format!("ISO update failed: {e}")),
             }
         }
     }
@@ -1702,7 +1774,13 @@ impl LauncherApp {
             .join("PSP_GAME/SYSDIR/EBOOT.BIN");
         let disc_id = disc.disc_id.clone();
 
-        let target = if dec_path.exists() {
+        // A modded ISO may share the disc ID of a previously extracted game.
+        let direct = matches!(disc.eboot.as_ref().map(|e| &e.format),
+            Some(EbootFormat::DecryptedElf { .. }));
+        let target = if direct {
+            let Some(path) = self.config.iso_path.clone() else { return };
+            path
+        } else if dec_path.exists() {
             dec_path.clone()
         } else if raw_path.exists() {
             raw_path
@@ -1713,7 +1791,14 @@ impl LauncherApp {
             return;
         };
 
-        match fs::read(&target) {
+        let executable = if direct {
+            IsoReader::open(&target)
+                .and_then(|mut iso| iso.read_file("PSP_GAME/SYSDIR/EBOOT.BIN"))
+                .map_err(|e| e.to_string())
+        } else {
+            fs::read(&target).map_err(|e| e.to_string())
+        };
+        match executable {
             Ok(bytes) => {
                 let elf_bytes = if bytes.starts_with(b"~PSP") {
                     self.log(
@@ -1751,6 +1836,10 @@ impl LauncherApp {
                         cpu.logging_enabled = false;
                         cpu.load_elf(&elf, &mut mem);
                         cpu.configure_disc(&disc_id);
+                        if direct && guild::native(&mem) {
+                            mem.write_u8(guild::STATUS + 4,
+                                (launch != Launch::Normal || self.config.adhoc.enabled) as u8);
+                        }
                         let dev_save = if launch != Launch::Normal {
                             match dev_play::DevSave::copy_from(&saves::savedata_dir()) {
                                 Ok(save) => Some(save),
@@ -1884,6 +1973,8 @@ impl LauncherApp {
                             .sfx_volume_bits
                             .store(self.config.sfx_volume.to_bits(), Ordering::Relaxed);
                         shared.adhoc = self.config.adhoc.enabled;
+                        shared.native_skip = guild::native(&mem) && mem.read_u8(guild::STATUS+4)==0
+                            && mem.read_u32(0x088a_49a0)==0x0e20_0f80;
                         let shared = Arc::new(shared);
                         shared
                             .capture_geometry
@@ -2002,6 +2093,7 @@ impl eframe::App for LauncherApp {
         }
         #[cfg(not(target_os = "android"))]
         self.desktop(ctx);
+        self.show_patch_dialog(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2265,7 +2357,7 @@ impl LauncherApp {
                                 if rt.launch == Launch::GRank {
                                     ui.heading(g_rank::TITLE);
                                     ui.label("Slay Amatsu at Sacred Pinnacle. One faint ends the hunt.");
-                                    ui.label("150% health  |  Your equipment and pouch  |  Temporary save");
+                                    ui.label("150% health, 120% attack  |  Your equipment and pouch  |  Temporary save");
                                 } else {
                                     ui.heading("Dev Play");
                                 }
@@ -2440,7 +2532,7 @@ impl LauncherApp {
                         }
                         rt.wheel.paint(ui.painter(), rect, self.config.item_hud_percent);
                     }
-                    if show_overlay && text_request.is_none() && rt.shared.return_prompt.visible() {
+                    if !rt.shared.native_skip && show_overlay && text_request.is_none() && rt.shared.return_prompt.visible() {
                         let button = quest_actions::skip_rect(ctx.screen_rect());
                         let label = if cfg!(target_os = "android") {
                             "Skip".to_owned()
@@ -2721,9 +2813,11 @@ impl LauncherApp {
                         )
                         .fill(egui::Color32::from_rgb(44, 96, 178))
                         .min_size(egui::vec2(inner_w, 40.0));
-                        if ui.add(play_btn).clicked() {
+                        if ui.add_enabled(self.extract_rx.is_none(), play_btn).clicked() {
                             self.boot_builtin_runtime(Launch::Normal);
                         }
+                        ui.add_space(6.0);
+                        self.patch_button(ui, inner_w);
                         ui.add_space(6.0);
                         let dev_btn = egui::Button::new("Dev Play - Amatsu + Full Buffs")
                             .min_size(egui::vec2(inner_w, 34.0));
@@ -2732,7 +2826,7 @@ impl LauncherApp {
                             .min_size(egui::vec2(inner_w, 34.0));
                         if ui.add_enabled(supported && !self.config.adhoc.enabled, quest)
                             .on_disabled_hover_text("Requires NPJB40001 with Ad-Hoc disabled.")
-                            .on_hover_text("Solo challenge. Amatsu has 150% health. One faint ends the hunt. Uses a temporary copy of your default hunter. No rewards transfer.")
+                            .on_hover_text("Solo challenge. Amatsu has 150% health and 120% attack. One faint ends the hunt. Uses a temporary copy of your default hunter. No rewards transfer.")
                             .clicked()
                         {
                             self.boot_builtin_runtime(Launch::GRank);

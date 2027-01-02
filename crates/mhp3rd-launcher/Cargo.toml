@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+sha1 = "0.10"
 psp-iso = { path = "../psp-iso" }
 psp-elf = { path = "../psp-elf" }
 psp-decrypt = { path = "../psp-decrypt" }

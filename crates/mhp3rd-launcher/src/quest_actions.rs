@@ -60,6 +60,18 @@ impl ReturnPrompt {
             .compare_exchange(AVAILABLE, REQUESTED, Relaxed, Relaxed);
     }
 
+    // The patched ISO draws the tab and owns Select and the countdown.
+    // Only the touchscreen needs a host-to-guest request.
+    pub fn forward_touch(&self, m: &mut PspMemory, eligible: bool) {
+        let status = crate::guild::STATUS;
+        if !eligible || m.read_u8(status + 8) != 1 {
+            self.0.store(0, Relaxed);
+        } else if self.0.swap(AVAILABLE, Relaxed) == REQUESTED {
+            m.write_u8(status + 9, 1);
+            self.0.store(0, Relaxed);
+        }
+    }
+
     pub fn update(&self, m: &mut PspMemory, eligible: bool) -> bool {
         let Some(timer) = eligible.then(|| return_timer(m)).flatten() else {
             self.0.store(0, Relaxed);

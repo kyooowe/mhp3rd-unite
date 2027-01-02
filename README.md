@@ -43,7 +43,7 @@ MHP3rd Unite is an independent Rust-based launcher, PSP disc and ELF inspector, 
 | Smooth presentation | Native 30 FPS and interpolated 60/90/120 FPS modes at normal game speed, plus separate fast-forward modes and 1 ms Windows timer pacing. |
 | Game audio | Real-time 44.1 kHz stereo audio (`sceAudio`), pure-Rust ATRAC3 (`0x0270`) BGM decoding (`sceAtrac3plus`), 32-voice VAG ADPCM SFX synthesis (`__sceSasCore`), Windows `waveOut` + Android `AAudio` output, and live Master/BGM/SFX volume sliders. |
 | Quest interactions | With your weapon sheathed, stand still and hold **Interact** (default **E** or controller **Circle/B**) to repeat gathering, mining or carving while the action is available. Release to stop. |
-| Offline quest return | After victory, tap **Skip** or press the mapped **Select** key (default **Tab**, controller **View/Share/?**) to end the return countdown. Finish carving first. The game handles rewards and saving. Skip is unavailable when Ad-Hoc is enabled. |
+| Offline quest return | After victory, tap **Skip Quest** on the patched ISO or press **Select** (default **Tab** on keyboard) to end the return countdown. Finish carving first. The game handles rewards and saving. Skip is unavailable when Ad-Hoc is enabled. |
 | Vulkan world textures | The renderer uses anisotropic mipmap filtering on distant surfaces and sharper interpolation on close surfaces across maps. Screen-space menus and text stay at mip level zero. |
 | Modern controls | Captured mouse camera, left-click attack, right-stick analog camera, keyboard/gamepad remapping, and Yukumo-themed pointer navigation with left-click confirm and right-click back in menus and boxes. |
 | Target camera | In NPJB40001 hunts on PC, use a controller to show monster icons above the combo guide. **R3** cycles targets and clears selection after the last monster. Tap **L** to center or hold it for items. Custom R3 bindings take priority. Keyboard or mouse input hides the icons and disables targeting. **Follow selected monster** enables continuous tracking. |
@@ -81,6 +81,10 @@ See the [Android installation, touch controls, and APK build guide](android/READ
 
 ### Gathering Hall - G-Rank quests
 
+**Patch ISO** on desktop Home or Android **Game files** adds the 22 hunts and the Skip Quest tab to the selected NPJB40001 HD ISO. Run **Extract System** first. Close other emulators, check the path in the confirmation dialog, and confirm **Patch ISO**. The launcher appends about 2.2 MiB to the same file and keeps the original executable inside it. **Unpatch ISO** restores the original executable and file length. Android updates the game already imported into app storage. CSO and other revisions are unsupported.
+
+Suzu's rank picker uses the game's font and shows only G1 Single, G2 Dual and G3 Special. The ordinary receptionists retain their original menus. Unite also supports the original ISO through its existing runtime G-Rank mode, so undoing the disc patch does not disable that feature in Unite.
+
 Use **Play** with the **NPJB40001** edition and Ad-Hoc disabled. Reach **HR 6**, then in the Gathering Hall walk up to **Suzu**, the middle receptionist between the pink and green handlers. She uses the pink handler's 3D model. Target her until **Suzu / G-Rank** appears, then use **Interact** (Circle). Finish the Guild introduction on your first visit.
 
 | Rank | Hunts |
@@ -93,11 +97,11 @@ Use up/down to choose G1, G2, or G3 in the Hall quest picker. Browse hunts with 
 
 G3 uses **Deviljho Stronghold**. The G1 Deviljho hunt remains available separately.
 
-These solo variants give each target **50% more health**. They use your current hunter and the original Hall quest's objectives, time limit, rewards, and save system. Jhen Mohran can be slain or repelled. All three ranks unlock together at **HR 6**. There is no separate G-Rank completion record.
+These solo variants give each target **50% more health and 20% more attack power**. They use your current hunter and the original Hall quest's objectives, time limit, rewards, and save system. Jhen Mohran can be slain or repelled. All three ranks unlock together at **HR 6**. There is no separate G-Rank completion record.
 
 ### Standalone G3 trial - Eye of the Tempest
 
-For a one-faint Amatsu challenge, choose **G3 - Eye of the Tempest** on the Windows home page or **G3 Trial** on Android. Equip your default hunter, pack supplies and save before launching. The trial skips the village and uses a temporary copy of your hunter without Dev Play buffs. Items spent, rewards and results are discarded when the session ends.
+For a one-faint Amatsu challenge with the same health and attack boosts, choose **G3 - Eye of the Tempest** on the Windows home page or **G3 Trial** on Android. Equip your default hunter, pack supplies and save before launching. The trial skips the village and uses a temporary copy of your hunter without Dev Play buffs. Items spent, rewards and results are discarded when the session ends.
 
 ## Development Status
 

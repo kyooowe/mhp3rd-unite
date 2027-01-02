@@ -276,6 +276,7 @@ pub struct GeState {
     texture_dump: Option<crate::texture_pack::TextureDumper>,
     in_execute_list: bool,
     synced_surfaces: HashSet<(u32, u32, u32)>,
+    reward_buffers: HashSet<(u32, u32, u32)>,
     scratch_row: Vec<u32>,
     scratch_cov: Vec<bool>,
     scratch_verts: Vec<Vertex3D>,
@@ -436,6 +437,7 @@ impl GeState {
             texture_dump: None,
             in_execute_list: false,
             synced_surfaces: HashSet::default(),
+            reward_buffers: HashSet::default(),
             scratch_row: Vec::new(),
             scratch_cov: Vec::new(),
             scratch_verts: Vec::new(),
@@ -983,6 +985,57 @@ impl GeState {
         mem.read_slice(0x0a1b_b020, 11) == Some(b"result.ovl\0")
     }
 
+    // The game copies its final scene from PSP video memory. Buffered
+    // rendering normally leaves that memory holding old texture/atlas data.
+    // Resolve each presented buffer once during victory, before result.ovl.
+    pub(crate) fn resolve_victory_frame(&mut self, mem: &mut PspMemory, fb: u32, stride: u32, fmt: u32) {
+        if !self.buffered_rendering || self.skip_render {
+            return;
+        }
+        let manager = mem.read_u32(0x09fb_e874);
+        if !(0x0880_0000..=0x0bff_ffa0).contains(&manager) || manager & 3 != 0
+            || mem.read_slice(0x0a05_e620, 14) != Some(b"game_task.ovl\0")
+            || mem.read_u32(manager + 16) != manager + 20
+            || mem.read_u32(manager + 0x34) != 3
+        {
+            self.reward_buffers.clear();
+            return;
+        }
+        let addr = fb & 0x1fff_ffff;
+        let key = (addr, stride, fmt);
+        if Self::in_result_overlay(mem) || stride != 512 || fmt > 3
+            || addr < VRAM_BASE || addr + stride * 272 * (if fmt == 3 { 4 } else { 2 }) > VRAM_BASE + crate::memory::VRAM_SIZE as u32
+            || self.reward_buffers.contains(&key) || !self.scaled_surfaces.contains_key(&key)
+        {
+            return;
+        }
+        self.flush_queued_3d();
+        let Some(surface) = self.scaled_surfaces.get_mut(&key) else { return };
+        if let Some(gpu) = self.vulkan.as_mut() {
+            if !gpu.readback_color(key, &mut surface.pixels, true) { return; }
+        }
+        let scale = self.resolution_scale as usize;
+        for y in 0..272 {
+            let row = (y * scale + scale / 2) * 480 * scale;
+            for x in 0..480 {
+                let color = surface.pixels[row + x * scale + scale / 2];
+                write_fb_pixel(mem, addr, stride, fmt, x as u32, y as u32, color);
+            }
+        }
+        self.reward_buffers.insert(key);
+    }
+
+    fn stale_result_texture(&self, mem: &PspMemory) -> bool {
+        let addr = self.tex_addr & 0x1fff_ffff;
+        // Include the PSP's mirrored VRAM banks. Preserve indexed UI atlases.
+        (VRAM_BASE..VRAM_BASE + 0x0080_0000).contains(&addr)
+            && self.tex_format <= 3 && Self::in_result_overlay(mem)
+            && !self.reward_buffers.iter().any(|&(base, stride, fmt)| {
+                fmt == self.tex_format && stride == self.tex_buf_width
+                    && (base..base + stride * 272 * if fmt == 3 { 4 } else { 2 }).contains(&addr)
+            })
+    }
+
     fn sync_scaled_surface(&mut self, mem: &PspMemory, fb: u32, stride: u32, fmt: u32) {
         if !self.buffered_rendering {
             return;
@@ -1509,6 +1562,11 @@ impl GeState {
             self.iaddr = self.iaddr.wrapping_add((count * idx_fmt as usize) as u32);
         }
         let textured = self.tex_enable && tex_size > 0 && self.tex_addr != 0;
+        // Apply the guard before the sprite and triangle paths diverge.
+        // Consume the stream even when suppressing an invalid result backdrop.
+        if textured && !self.clear_mode && self.vulkan.is_some() && self.stale_result_texture(mem) {
+            return;
+        }
         // Consume the vertex stream before suppressing mobile shortcut ribbons.
         if (self.touch_menu || self.track_interaction) && through && textured && !self.clear_mode
             && (self.tex_width, self.tex_height) == (256, 256)
@@ -2061,22 +2119,6 @@ impl GeState {
                                 let end = y * width + cx1 as usize * scale;
                                 depth[start..end].fill(clear_z);
                             }
-                        }
-                    }
-                    idx += 2;
-                    continue;
-                }
-                let tex_in_vram = {
-                    let paddr = self.tex_addr & 0x1fff_ffff;
-                    paddr >= VRAM_BASE && paddr < VRAM_BASE + crate::memory::VRAM_SIZE as u32
-                };
-                if self.vulkan.is_some() && textured && tex_in_vram && Self::in_result_overlay(mem) {
-                    if let Some(surface) = scaled_surface.as_mut().filter(|_| cx0 < cx1 && cy0 < cy1) {
-                        let width = 480 * scale as usize;
-                        for y in cy0 * scale..cy1 * scale {
-                            let start = y as usize * width + (cx0 * scale) as usize;
-                            let end = y as usize * width + (cx1 * scale) as usize;
-                            surface.pixels[start..end].fill(0xFF00_0000);
                         }
                     }
                     idx += 2;
@@ -6378,6 +6420,42 @@ mod tests {
         ge.scissor_x1 = 10;
         ge.scissor_x2 = 20;
         ge.draw_prim(&mut mem, 6, 2);
+    }
+
+    #[test]
+    fn victory_resolves_scaled_pixels_once_and_guards_result_aliases() {
+        let mut mem = PspMemory::new();
+        let mut ge = GeState::new();
+        ge.set_resolution_scale(2);
+        let manager = 0x09fb_2ca0;
+        mem.write_bytes(0x0a05_e620, b"game_task.ovl\0");
+        mem.write_u32(0x09fb_e874, manager);
+        mem.write_u32(manager + 16, manager + 20);
+        mem.write_u32(VRAM_BASE, 0xff11_2233);
+        ge.sync_scaled_surface(&mem, VRAM_BASE, 512, 3);
+        let key = (VRAM_BASE, 512, 3);
+        ge.scaled_surfaces.get_mut(&key).unwrap().pixels.fill(0xff44_5566);
+        ge.resolve_victory_frame(&mut mem, VRAM_BASE, 512, 3);
+        assert_eq!(mem.read_u32(VRAM_BASE), 0xff11_2233);
+        mem.write_u32(manager + 0x34, 3);
+        ge.resolve_victory_frame(&mut mem, VRAM_BASE, 512, 3);
+        assert_eq!(mem.read_u32(VRAM_BASE + (271*512+479)*4), 0xff44_5566);
+        assert_eq!(mem.read_u32(VRAM_BASE + 480*4), 0);
+        ge.scaled_surfaces.get_mut(&key).unwrap().pixels.fill(0);
+        ge.resolve_victory_frame(&mut mem, VRAM_BASE, 512, 3);
+        assert_eq!(mem.read_u32(VRAM_BASE), 0xff44_5566);
+        mem.write_bytes(0x0a1b_b020, b"result.ovl\0");
+        ge.tex_addr = VRAM_BASE;
+        ge.tex_buf_width = 512;
+        ge.tex_format = 3;
+        assert!(!ge.stale_result_texture(&mem));
+        ge.tex_addr = 0x4420_0000;
+        assert!(ge.stale_result_texture(&mem));
+        ge.tex_format = 5;
+        assert!(!ge.stale_result_texture(&mem));
+        mem.write_u32(manager + 0x34, 1);
+        ge.resolve_victory_frame(&mut mem, VRAM_BASE, 512, 3);
+        assert!(ge.reward_buffers.is_empty());
     }
 
     #[test]

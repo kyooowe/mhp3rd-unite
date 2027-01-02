@@ -6,6 +6,21 @@ pub const TITLE: &str = "G3 - Eye of the Tempest";
 const ACTORS: u32 = 0x0a1b_0ae0;
 const STAGE: u32 = 0x0a05_5ea0;
 const HP: u32 = 0x246;
+// NPJB40001 loads quest attack from the second stat index into this float.
+// The adjacent +0x1e4 is defense and must stay unchanged.
+const ATTACK: u32 = 0x1e0;
+// The game rebuilds this stat after spawn and on monster state changes.
+pub fn boost_attack(m: &mut PspMemory, monster: u32, applied: &mut u32) {
+    if m.read_u32(monster + ATTACK) == *applied {
+        return;
+    }
+    let rate = f32::from_bits(m.read_u32(monster + ATTACK));
+    if rate.is_finite() && rate > 0. {
+        *applied = (rate * 1.2).to_bits();
+        m.write_u32(monster + ATTACK, *applied);
+    }
+}
+
 const MAX_HP: u32 = 0x288;
 const INVALID: &str = "Could not verify Amatsu at Sacred Pinnacle. No changes were saved.";
 const FAILED: &str = "Quest failed. Your hunter fainted.";
@@ -15,6 +30,7 @@ const ENDED: &str = "Hunt ended without a clear.";
 pub struct Hunt {
     monster: u32,
     hunter: u32,
+    attack: u32,
 }
 
 fn arena(m: &PspMemory) -> bool {
@@ -48,10 +64,16 @@ impl Hunt {
         let health = base + base / 2;
         m.write_u16(monster + MAX_HP, health);
         m.write_u16(monster + HP, health);
-        Ok(Self { monster, hunter })
+        let mut attack = 0;
+        boost_attack(m, monster, &mut attack);
+        Ok(Self {
+            monster,
+            hunter,
+            attack,
+        })
     }
 
-    pub fn outcome(&self, m: &PspMemory) -> Option<&'static str> {
+    pub fn outcome(&mut self, m: &mut PspMemory) -> Option<&'static str> {
         if !arena(m) || matches_at(m, 0x0a1b_b020, b"result.ovl\0") {
             return Some(ENDED);
         }
@@ -61,6 +83,7 @@ impl Hunt {
         if m.read_u32(ACTORS) != self.monster || m.read_u8(self.monster + 0x62) != 41 {
             return Some(ENDED);
         }
+        boost_attack(m, self.monster, &mut self.attack);
         (m.read_u16(self.monster + HP) as i16 <= 0).then_some(CLEAR)
     }
 }
@@ -79,6 +102,7 @@ mod tests {
         m.write_u32(ACTORS, BOSS);
         m.write_u32(BOSS + 4, 7);
         m.write_u8(BOSS + 0x62, 41);
+        m.write_u32(BOSS + ATTACK, 3.2f32.to_bits());
         m.write_u16(BOSS + MAX_HP, 9_400);
         m.write_u16(BOSS + HP, 9_400);
         m.write_u16(PLAYER + HP, 100);
@@ -88,17 +112,18 @@ mod tests {
     #[test]
     fn scaling_is_once_only_and_faint_takes_priority() {
         let mut m = fixture();
-        let hunt = Hunt::scale(&mut m, PLAYER).unwrap();
+        let mut hunt = Hunt::scale(&mut m, PLAYER).unwrap();
         assert_eq!(m.read_u16(BOSS + HP), 14_100);
         assert_eq!(m.read_u16(BOSS + MAX_HP), 14_100);
         assert_eq!(m.read_u16(PLAYER + HP), 100);
         assert!(Hunt::scale(&mut m, PLAYER).is_err());
+        assert_eq!(m.read_u32(BOSS + ATTACK), (3.2f32 * 1.2).to_bits());
         m.write_u16(BOSS + HP, 1);
-        assert_eq!(hunt.outcome(&m), None);
+        assert_eq!(hunt.outcome(&mut m), None);
         m.write_u16(BOSS + HP, 0);
-        assert_eq!(hunt.outcome(&m), Some(CLEAR));
+        assert_eq!(hunt.outcome(&mut m), Some(CLEAR));
         m.write_u16(PLAYER + HP, 0);
-        assert_eq!(hunt.outcome(&m), Some(FAILED));
+        assert_eq!(hunt.outcome(&mut m), Some(FAILED));
     }
 
     #[test]
@@ -111,10 +136,10 @@ mod tests {
         assert!(Hunt::scale(&mut m, PLAYER).is_err());
         assert_eq!(m.read_u16(BOSS + MAX_HP), 9_400);
         m.write_u16(BOSS + HP, 9_400);
-        let hunt = Hunt::scale(&mut m, PLAYER).unwrap();
+        let mut hunt = Hunt::scale(&mut m, PLAYER).unwrap();
         m.write_bytes(crate::GUEST_TASK_NAME_ADDR, b"lobby_task.ovl\0");
         m.write_u16(BOSS + HP, 0);
-        assert_eq!(hunt.outcome(&m), Some(ENDED));
+        assert_eq!(hunt.outcome(&mut m), Some(ENDED));
     }
 
     #[test]
@@ -151,12 +176,18 @@ mod tests {
             arena(&m),
             psp_hle::weapon::hunter(&m)
         );
-        let hunt = Hunt::start(&mut m).unwrap();
-        for _ in 0..900 {
+        assert_eq!(m.read_u32(actor + ATTACK), 3.2f32.to_bits());
+        let mut hunt = Hunt::start(&mut m).unwrap();
+        for frame in 0..900 {
             cpu.ge.skip_render = true;
             psp_hle::interp::run_frame(&mut cpu, &mut m, 1_500_000);
-            assert_eq!(hunt.outcome(&m), None);
+            assert_eq!(hunt.outcome(&mut m), None);
             assert_eq!(m.read_u16(actor + MAX_HP), base + base / 2);
+            assert_eq!(
+                m.read_u32(actor + ATTACK),
+                (3.2f32 * 1.2).to_bits(),
+                "frame {frame}"
+            );
         }
         eprintln!(
             "After 900 frames: {} / {}",
@@ -166,6 +197,6 @@ mod tests {
         assert!(m.read_u16(actor + HP) > base);
         assert!(crate::quest_hud::Tracker::default().sample(&m).is_some());
         m.write_u16(hunt.hunter + HP, 0);
-        assert_eq!(hunt.outcome(&m), Some(FAILED));
+        assert_eq!(hunt.outcome(&mut m), Some(FAILED));
     }
 }

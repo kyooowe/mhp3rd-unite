@@ -591,6 +591,7 @@ pub fn dispatch(nid: u32, cpu: &mut CpuState, mem: &mut PspMemory) {
             let buf_width = cpu.gpr[5];
             let pixel_fmt = cpu.gpr[6];
             if addr != 0 {
+                cpu.ge.resolve_victory_frame(mem, addr, buf_width, pixel_fmt);
                 cpu.display_fb_addr = addr;
                 cpu.display_flip_count = cpu.display_flip_count.wrapping_add(1);
             }

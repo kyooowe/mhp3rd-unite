@@ -152,7 +152,8 @@ fn files(app: &mut LauncherApp, ui: &mut Ui) {
         app.pick_iso(ui.ctx());
     }
     card(ui, "Local storage", |ui| {
-        ui.label("Extract the system again after changing games. Your original disc image stays unchanged.");
+        app.patch_button(ui, ui.available_width());
+        ui.label("Extract system files after changing games.");
         ui.horizontal_wrapped(|ui| {
             if ui.button("Extract system").clicked() {
                 app.extract_files(false);
