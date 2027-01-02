@@ -34,7 +34,6 @@ fn moves(c: Combat) -> [Hint; 4] {
             Bow => "Draw Bow",
             DualBlades => "Draw Dual Blades",
             HuntingHorn => "Draw Hunting Horn",
-            ChargeBlade => "Draw Charge Blade",
         };
         return [(draw, T), ("Use Item", S), ("Sprint", R), ("Evade", X)];
     }
@@ -208,31 +207,6 @@ fn moves(c: Combat) -> [Hint; 4] {
             ),
             ("Perform", R),
         ],
-        ChargeBlade => match c.state {
-            WeaponState::ChargeBlade {
-                axe: true,
-                phials,
-                shield_secs,
-                ..
-            } => [
-                ("Rising / Overhead", T),
-                ("Element Discharge", O),
-                (if shield_secs > 0 && phials > 0 { "SAED" } else { "AED" }, T | O),
-                ("Morph to Sword", R),
-            ],
-            _ if r => [
-                ("Morph to Axe", R | T),
-                ("Charge Phials", R | O),
-                ("Guard", R),
-                ("Evade", X),
-            ],
-            _ => [
-                ("Weak Slash", T),
-                ("Tap / Hold Double Slash", O),
-                ("Shield Thrust / AED", T | O),
-                ("Guard / Phials", R),
-            ],
-        },
     }
 }
 
@@ -423,12 +397,6 @@ fn timed_rows(c: Combat, slots: [Hint; 4]) -> Option<[GuideRow; 4]> {
             offer("Smash / Back Strike", T | O, &[5, 13, 14]);
             offer("Perform", R, &[6, 8]);
         }
-        ChargeBlade => {
-            offer("Slash", T, &[0, 1, 2]);
-            offer("Charged / ED", O, &[3, 4]);
-            offer("AED / SAED", T | O, &[5, 6]);
-            offer("Morph / Phials", R, &[7, 8]);
-        }
         Gunlance => {
             offer("Thrust", T, &[1, 8]);
             offer("Overhead Smash", T, &[16]);
@@ -522,7 +490,6 @@ impl Input<'_> {
 enum Readout {
     Gauge(&'static str, u8),
     Charge(u8),
-    Phials { loaded: u8, energy: u8, seconds: u16, guarding: bool, axe: bool },
     Ammo(&'static str, u8, u8),
 }
 
@@ -542,10 +509,6 @@ fn readout(config: &LauncherConfig, c: Combat) -> Option<Readout> {
             Some(Readout::Ammo(name, loaded, capacity))
         }
         WeaponState::Charging { level } if config.weapon_gauges => Some(Readout::Charge(level)),
-        WeaponState::ChargeBlade { phials, energy, shield_secs, guard_point, axe }
-            if config.weapon_gauges => Some(Readout::Phials {
-                loaded:phials, energy, seconds:shield_secs, guarding:guard_point, axe,
-            }),
         _ if config.weapon_gauges => {
             let name = match c.weapon {
                 LongSword => "Spirit",
@@ -564,28 +527,6 @@ fn paint_readout(p: &Painter, status: Readout, end: egui::Pos2, line: f32, opaci
     let mint = Color32::from_rgb(110, 234, 201);
     let red = Color32::from_rgb(255, 140, 118);
     let (name, value, fill, color) = match status {
-        Readout::Phials { loaded, energy, seconds, guarding, axe } => {
-            let tint = |c: Color32| c.gamma_multiply(opacity);
-            let panel = Rect::from_min_size(end - vec2(10.4*line,0.5*line),vec2(10.4*line,line));
-            p.rect_filled(panel,3.,tint(Color32::from_black_alpha(198)));
-            let font = FontId::proportional(line*0.58);
-            let mode = if guarding { "Guard" } else if axe { "Axe" } else { "Sword" };
-            p.text(panel.left_center()+vec2(line*0.25,0.),Align2::LEFT_CENTER,mode,font.clone(),tint(if guarding {mint} else {Color32::WHITE}));
-            let heat = match energy { 0..=24 => mint, 25..=49 => gold, _ => red };
-            for i in 0..5 {
-                let center=end-vec2((6.9-i as f32*0.72)*line,line*0.08);
-                let color=tint(if i<loaded {gold} else {Color32::from_gray(88)});
-                p.rect_filled(Rect::from_center_size(center,vec2(line*0.48,line*0.46)),1.,color);
-                p.rect_filled(Rect::from_center_size(center-vec2(0.,line*0.26),vec2(line*0.28,line*0.12)),1.,color);
-            }
-            let start=end+vec2(-7.14*line,line*0.24);
-            for (ratio,col) in [(1.,Color32::from_gray(66)),(energy as f32/100.,heat)] {
-                p.rect_filled(Rect::from_min_size(start,vec2(3.36*line*ratio,line*0.12)),1.,tint(col));
-            }
-            let label=if energy>=100 {"Load!".to_owned()} else if seconds>0 {format!("{}:{:02}",seconds/60,seconds%60)} else {format!("{loaded}/5")};
-            p.text(end-vec2(line*0.25,0.),Align2::RIGHT_CENTER,label,font,tint(if seconds>0 || energy>=100 {red} else {gold}));
-            return;
-        }
         Readout::Ammo(_, _, 0) => ("Ammo", "None".to_string(), None, red),
         Readout::Ammo(label, loaded, capacity) => (
             label,
@@ -923,7 +864,7 @@ mod tests {
     use super::*;
     use crate::{KeyBindings, ResolvedKeyBindings};
     use psp_hle::weapon::{Followups, Weapon};
-    const ALL: [Weapon; 13] = [
+    const ALL: [Weapon; 12] = [
         GreatSword,
         SwordShield,
         Hammer,
@@ -936,7 +877,6 @@ mod tests {
         Bow,
         DualBlades,
         HuntingHorn,
-        ChargeBlade,
     ];
     fn combat(weapon: Weapon) -> Combat {
         Combat {

@@ -16,11 +16,10 @@ pub enum Weapon {
     Bow,
     DualBlades,
     HuntingHorn,
-    ChargeBlade,
 }
 
 impl Weapon {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 12] = [
         Self::GreatSword,
         Self::LongSword,
         Self::SwordShield,
@@ -30,7 +29,6 @@ impl Weapon {
         Self::Lance,
         Self::Gunlance,
         Self::SwitchAxe,
-        Self::ChargeBlade,
         Self::Bow,
         Self::LightBowgun,
         Self::HeavyBowgun,
@@ -44,7 +42,6 @@ impl Weapon {
             Self::DualBlades => "Dual Blades",
             Self::Hammer => "Hammer",
             Self::HuntingHorn => "Hunting Horn",
-            Self::ChargeBlade => "Charge Blade",
             Self::Lance => "Lance",
             Self::Gunlance => "Gunlance",
             Self::SwitchAxe => "Switch Axe",
@@ -68,7 +65,6 @@ impl Weapon {
             Self::Bow => 9,
             Self::LightBowgun => 10,
             Self::HeavyBowgun => 11,
-            Self::ChargeBlade => 12,
         }
     }
 
@@ -79,7 +75,6 @@ impl Weapon {
             7 => Self::Hammer,
             8 => Self::Lance,
             9 => Self::HeavyBowgun,
-            10 => Self::ChargeBlade,
             11 => Self::LightBowgun,
             12 => Self::LongSword,
             13 => Self::SwitchAxe,
@@ -123,13 +118,6 @@ pub enum WeaponState {
     },
     Charging {
         level: u8,
-    },
-    ChargeBlade {
-        axe: bool,
-        phials: u8,
-        energy: u8,
-        shield_secs: u16,
-        guard_point: bool,
     },
 }
 
@@ -253,14 +241,12 @@ pub fn sample(m: &PspMemory, buttons: u32, moving: bool) -> Option<Combat> {
     if record & 0xff == 0 || record >> 16 == 0 {
         return None;
     }
-    let kind = (record >> 8) as u8;
-    let weapon = Weapon::from_kind(kind)?;
+    let weapon = Weapon::from_kind((record >> 8) as u8)?;
     let actor = hunter(m)?;
     let drawn = m.read_u32(actor + 0x27c) & 8 != 0;
     let mut state = WeaponState::Unknown;
     let mut gauge = None;
-    let expected_class = crate::charge_blade::weapon_class_for_kind(kind);
-    let followups = if drawn && m.read_u8(actor + 0x62) == expected_class {
+    let followups = if drawn && m.read_u8(actor + 0x62) == (record >> 8) as u8 - 5 {
         state = weapon_state(m, actor, weapon);
         // Spirit and Demon share a signed meter clamped by the game to 0..100.
         gauge = match (weapon, state) {
@@ -403,7 +389,7 @@ mod tests {
         let (mut m, a) = quest();
         for kind in 0..=18 {
             m.write_u32(0x09f4_fce4, 0x10001 | kind << 8);
-            assert_eq!(sample(&m, 0, false).is_some(), matches!(kind, 5..=17));
+            assert_eq!(sample(&m, 0, false).is_some(), matches!(kind,5..=9|11..=17));
         }
         m.write_u32(0x09f4_fce4, 0x10601);
         assert!(!sample(&m, 0, false).unwrap().drawn);

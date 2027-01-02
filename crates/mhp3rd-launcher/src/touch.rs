@@ -46,7 +46,6 @@ impl Attack {
             Bow => ("Melee", "Coating", "Aim"),
             DualBlades => ("Spin Slash", "Lunge", "Demon"),
             HuntingHorn => ("Right Swing", "Smash", "Perform"),
-            ChargeBlade => ("Charged Slash", "Shield Thrust", "Morph"),
         };
         Some(match slot {
             3 if self.gun() => (SECONDARY, "Fire"),
@@ -65,14 +64,12 @@ impl Attack {
                 GreatSword => (R | PRIMARY, "Kick"),
                 Lance => (0x3200, "Dash Attack"),
                 Gunlance => (0x3200, "Wyvern's Fire"),
-                ChargeBlade => (R | PRIMARY, "Morph Axe"),
                 _ => return None,
             },
             13 => match self.weapon {
                 SwordShield => (R | SECONDARY, "Guard Slash"),
                 Lance => (R | SECONDARY, "Counter"),
                 Gunlance => (R | SECONDARY, "Reload"),
-                ChargeBlade => (R | SECONDARY, "Charge Phials"),
                 _ => return None,
             },
             _ => return None,
@@ -117,19 +114,6 @@ impl Default for Placement {
     }
 }
 
-const WEAPON_COUNT: usize = Weapon::ALL.len();
-
-fn de_weapon_positions<'de, D: serde::Deserializer<'de>>(
-    de: D,
-) -> Result<[[Placement; 8]; WEAPON_COUNT], D::Error> {
-    let rows: Vec<[Placement; 8]> = serde::Deserialize::deserialize(de)?;
-    let mut out = [[Placement::default(); 8]; WEAPON_COUNT];
-    for (dst, src) in out.iter_mut().zip(rows.into_iter()) {
-        *dst = src;
-    }
-    Ok(out)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -137,8 +121,7 @@ pub struct Settings {
     pub opacity: u8,
     positions: [Placement; TOTAL],
     combos: [u32; SLOTS],
-    #[serde(deserialize_with = "de_weapon_positions")]
-    weapon_positions: [[Placement; 8]; WEAPON_COUNT],
+    weapon_positions: [[Placement; 8]; 12],
 }
 
 impl Default for Settings {
@@ -148,7 +131,7 @@ impl Default for Settings {
             opacity: 82,
             positions: [Placement::default(); TOTAL],
             combos: [0; SLOTS],
-            weapon_positions: [[Placement::default(); 8]; WEAPON_COUNT],
+            weapon_positions: [[Placement::default(); 8]; 12],
         }
     }
 }
@@ -200,7 +183,7 @@ impl Settings {
     }
     fn reset_all_layouts(&mut self) {
         self.positions = [Placement::default(); TOTAL];
-        self.weapon_positions = [[Placement::default(); 8]; WEAPON_COUNT];
+        self.weapon_positions = [[Placement::default(); 8]; 12];
     }
 }
 
@@ -945,7 +928,6 @@ mod tests {
             (SwitchAxe, true, &[3, 4, 5, 8]),
             (HuntingHorn, true, &[3, 4, 5, 8]),
             (DualBlades, true, &[3, 4, 5, 8]),
-            (ChargeBlade, true, &[3, 4, 5, 8, 9, 13]),
         ] {
             let icon = psp_hle::ge::WeaponIcon {
                 weapon,
@@ -1153,7 +1135,6 @@ mod tests {
             Bow,
             DualBlades,
             HuntingHorn,
-            ChargeBlade,
         ] {
             for drawn in [false, true] {
                 let profile = Attack { weapon, drawn };

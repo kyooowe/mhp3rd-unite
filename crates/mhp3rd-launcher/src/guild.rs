@@ -107,7 +107,7 @@ impl Active {
 }
 
 // Offline Hall layout for NPJB40001. Keep the village and other stages' tables
-// intact. Keep the table above the Charge Blade code and outside volatile RAM.
+// intact. Keep the table inside valid user RAM and outside volatile RAM.
 const LAYOUT: u32 = 0x0a1a_d1a8;
 const ORIGINAL: u32 = 0x0a1a_d22c;
 const EXTENDED: u32 = psp_hle::memory::RAM_BASE + 0x800;
